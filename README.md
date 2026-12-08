@@ -1,0 +1,126 @@
+# cache_server
+
+`cache_server` 是一个用 C++17 实现的内存键值缓存服务。它使用 Redis 的 RESP2 协议处理客户端请求，支持字符串、哈希、集合、有序集合，以及键过期、游标扫描和异步主从复制。客户端应使用下文列出的命令子集。缓存数据保存在进程内存中，进程重启后从空缓存开始。
+
+## 构建
+
+需要 Git、GNU Make、CMake 3.16 或以上版本，以及支持 C++17 的编译工具链。子模块地址使用 GitHub SSH，首次拉取时需要配置相应的 SSH 访问。
+
+```sh
+make init
+make build
+```
+
+构建生成 `build/cache_server` 和 `build/cache_tests`。默认关闭 jemalloc。启用时，先在 `thirdparty/jemalloc/obj` 下构建出 `lib/libjemalloc.a`，再用 `cmake -S . -B build -DCACHE_SERVER_USE_JEMALLOC=ON` 配置并运行 `cmake --build build -j`。此配置需要链接器支持 `--whole-archive` 和 `--no-whole-archive`。
+
+## 快速开始
+
+在仓库根目录启动服务，默认监听 `127.0.0.1:6399`。
+
+```sh
+./build/cache_server
+```
+
+在另一个终端使用 `redis-cli` 写入一个 60 秒后过期的键，再读取值和剩余存活时间。`GET` 返回 `hello`，`TTL` 以秒为单位。
+
+```sh
+redis-cli -p 6399 SET greeting hello EX 60
+redis-cli -p 6399 GET greeting
+redis-cli -p 6399 TTL greeting
+```
+
+## 支持的命令
+
+| 类别 | 命令 |
+| --- | --- |
+| 字符串 | `SET`、`GET`、`MGET`、`SETNX`、`GETSET`、`STRLEN`、`APPEND`、`INCR`、`DECR`、`INCRBY`、`DECRBY` |
+| 哈希 | `HSET`、`HGET`、`HDEL`、`HEXISTS`、`HLEN`、`HSTRLEN`、`HMGET`、`HMSET`、`HGETALL`、`HKEYS`、`HVALS`、`HINCRBY` |
+| 集合 | `SADD`、`SISMEMBER`、`SREM`、`SCARD`、`SMEMBERS`、`SMISMEMBER`、`SPOP`、`SRANDMEMBER` |
+| 有序集合 | `ZADD`、`ZSCORE`、`ZREM`、`ZCARD`、`ZRANK`、`ZREVRANK`、`ZCOUNT`、`ZINCRBY`、`ZRANGE` |
+| 键与过期 | `EXISTS`、`TYPE`、`SCAN`、`DEL`、`EXPIRE`、`TTL`、`PTTL` |
+
+扫描从 `SCAN 0` 开始。每次用响应中的游标继续，直到游标再次为 `0`。`SCAN` 支持 `MATCH`、`COUNT` 和 `TYPE`。
+
+## 启动参数
+
+```text
+./build/cache_server [端口 [工作线程数 [每线程连接协程数]]] [选项...]
+```
+
+使用选项时，先按顺序填齐三个位置参数。监听地址固定为 `127.0.0.1`。
+
+| 参数 | 默认值 | 用途 |
+| --- | --- | --- |
+| 端口 | `6399` | 本地 TCP 监听端口 |
+| 工作线程数 | `2` | 处理客户端连接的工作线程数 |
+| 每线程连接协程数 | `1024` | 每个工作线程预建的连接协程数 |
+| `--replica` | 默认启动为主节点 | 将当前进程启动为副本 |
+| `--master=<IPv4 地址>:<端口>` | `127.0.0.1:0`（未配置复制来源） | 指定副本的复制来源 |
+| `--replica-reads` | 关闭 | 允许副本读取已同步的槽 |
+| `--replica-id=<标识>` | `127.0.0.1:<监听端口>` | 为同一主节点上的各副本指定不同标识 |
+| `--binlog-budget=<字节数>` | `67108864`（64 MiB） | 设置主节点复制日志的保留预算 |
+
+## 主从复制
+
+副本在后台轮询主节点，按哈希槽同步数据。可用的复制日志用于增量追赶，缺少所需日志时使用槽快照。写请求由主节点处理。开启副本读之后，读取仍在同步的槽会收到 `TRYAGAIN`。
+
+在两个终端分别启动主节点和副本。
+
+```sh
+./build/cache_server 7401 1 64
+```
+
+```sh
+./build/cache_server 7402 1 64 --replica --master=127.0.0.1:7401 --replica-id=replica-a --replica-reads
+```
+
+向主节点写入，然后从副本读取。复制是异步的，副本尚未读到 `hello` 时稍后重试。
+
+```sh
+redis-cli -p 7401 SET replica:demo hello
+redis-cli -p 7402 GET replica:demo
+```
+
+### 比对两个实例
+
+使用 Python 3.10 或以上版本运行比对脚本。它双向扫描两个实例，报告缺失键、类型差异、值差异，以及键集合和数据内容的 Jaccard 相似度。脚本按扫描时读到的数据比较。比较结果可能随并发写入和键过期而变化。
+
+```sh
+python3 tests/compare_cache_servers.py 127.0.0.1:7401 127.0.0.1:7402
+```
+
+## 测试
+
+完整测试需要 Bash 和 `tclsh`。先按快速开始启动一个专用的本地实例，再在另一个终端执行以下命令。Redis 兼容用例会读写实例中的键，默认连接 `127.0.0.1:6399`。
+
+```sh
+make test
+```
+
+复制集成测试会自行启动主节点和两个副本，默认使用 `7401`、`7402`、`7403`，运行前应释放这三个端口。用 `CACHE_SERVER_MASTER_PORT`、`CACHE_SERVER_REPLICA_A_PORT` 和 `CACHE_SERVER_REPLICA_B_PORT` 可以指定其他端口。
+
+单独跑 Redis 兼容用例时，可将测试实例的地址传给脚本。用例选自 Redis 6.2，取舍记录见测试清单。[测试清单](tests/redis/unit/manifest.json)
+
+```sh
+bash tests/redis/run_unit_tests.sh 127.0.0.1 6399
+```
+
+运行数据比对脚本的单元测试。
+
+```sh
+python3 -B tests/compare_cache_servers_test.py
+```
+
+## 单线程压测
+
+安装 `redis-benchmark` 后，用一个工作线程启动独立实例，在另一终端运行压测。下面以流水线深度 64 分别执行 10000 次 `SET` 和 `GET`。
+
+```sh
+./build/cache_server 6380 1 1024
+```
+
+```sh
+./bench/run_single_worker_qps.sh 6380 10000
+```
+
+`redis-benchmark` 可能提示 `Could not fetch server CONFIG`。这是它读取 Redis 配置时产生的提示，实际吞吐量见 `SET` 和 `GET` 的输出。
