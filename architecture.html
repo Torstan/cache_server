@@ -1,0 +1,513 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="cache_server 的客户端请求、槽内存储、过期与主从复制架构">
+  <title>cache_server · 中文架构图</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='5' fill='%230d1520'/%3E%3Cpath d='M7 9h18v6H7zm0 9h18v6H7z' fill='none' stroke='%237cc0f0' stroke-width='2'/%3E%3C/svg%3E">
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f2f6fa;
+      --surface: #fff;
+      --grid: #e9eff5;
+      --border: #d6e0ea;
+      --line: #687b8d;
+      --text: #0f1a26;
+      --dim: #4d6074;
+      --accent: #a34700;
+      --info: #145f99;
+      --focus-fill: #e9f3fb;
+      --mono: "IBM Plex Mono", ui-monospace, Menlo, monospace;
+      --sans: "IBM Plex Sans", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+      --radius: .5rem;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0d1520;
+        --surface: #132031;
+        --grid: #19283b;
+        --border: #283c55;
+        --line: #8196ae;
+        --text: #e3ecf5;
+        --dim: #adbfd1;
+        --accent: #ffb547;
+        --info: #8bcaf5;
+        --focus-fill: #1b344d;
+      }
+    }
+    * { box-sizing: border-box; }
+    html { font-size: 17px; scroll-padding-top: 4.5rem; }
+    body { margin: 0; background: var(--bg); color: var(--text); font: 1rem/1.6 var(--sans); }
+    a { color: var(--info); text-underline-offset: .2em; }
+    a:focus-visible, [tabindex]:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: .2rem;
+    }
+    h1, h2, h3, p, figure { margin: 0; }
+    h1 { font-size: clamp(2rem, 4.5vw, 3.5rem); line-height: 1.12; letter-spacing: -.035em; }
+    h1 code { color: var(--text); font-size: .86em; font-weight: 600; }
+    h2 { font-size: 1.65rem; line-height: 1.25; letter-spacing: -.015em; }
+    h3 { font-size: 1rem; }
+    code, .mono { font-family: var(--mono); }
+    code { font-size: .88em; overflow-wrap: anywhere; }
+    .wrap { max-width: 67rem; margin-inline: auto; padding-inline: 1.5rem; }
+    .topbar { position: sticky; top: 0; z-index: 1; background: var(--bg); border-bottom: 1px solid var(--border); }
+    .topbar .wrap { display: flex; gap: 1.5rem; align-items: center; justify-content: space-between; }
+    .brand { font-size: .88rem; font-weight: 600; color: var(--text); text-decoration: none; }
+    nav { display: flex; gap: .25rem; align-items: stretch; flex-wrap: wrap; }
+    nav a { color: var(--dim); padding: .7rem .6rem .6rem; border-bottom: 2px solid transparent; text-decoration: none; font-size: .82rem; }
+    nav a:hover, nav a[aria-current] { color: var(--accent); border-bottom-color: currentColor; }
+    .lead { padding-top: 1.6rem; }
+    .lead p { max-width: 54rem; margin: .65rem 0 1.2rem; color: var(--dim); }
+    section + section { margin-top: 3.5rem; border-top: 1px solid var(--border); padding-top: 1.6rem; }
+    section > h2 + p { max-width: 52rem; margin: .65rem 0 1rem; color: var(--dim); }
+    .diagram {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background-color: var(--surface);
+      background-image: linear-gradient(var(--grid) 1px, transparent 1px), linear-gradient(90deg, var(--grid) 1px, transparent 1px);
+      background-size: 24px 24px;
+    }
+    svg { display: block; width: 100%; height: auto; }
+    .diagram svg { min-width: 62rem; }
+    svg text { fill: var(--text); font: 16px var(--sans); }
+    svg .title { font-size: 18px; font-weight: 600; }
+    svg .copy, svg .edge { font-size: 14px; fill: var(--dim); }
+    svg .edge { paint-order: stroke; stroke: var(--surface); stroke-width: 5px; stroke-linejoin: round; }
+    svg .technical { font-family: var(--mono); }
+    svg .tier { fill: var(--dim); font-size: 14px; font-weight: 600; }
+    svg .node { fill: var(--surface); stroke: var(--line); stroke-width: 1; rx: 7; }
+    svg .primary { fill: var(--focus-fill); stroke: var(--info); }
+    svg .background { stroke-dasharray: 5 4; }
+    svg .rule { fill: none; stroke: var(--border); stroke-width: 1; stroke-dasharray: 3 5; }
+    svg .arrow, svg .return { fill: none; stroke: var(--line); stroke-width: 1.7; marker-end: url(#arrow); }
+    svg .return { stroke-dasharray: 2 4; }
+    svg .async { fill: none; stroke: var(--info); stroke-width: 1.7; stroke-dasharray: 6 4; marker-end: url(#async-arrow); }
+    svg .arrow-tip { fill: var(--line); }
+    svg .async-tip { fill: var(--info); }
+    svg a:hover .node, svg a:focus-visible .node { stroke: var(--accent); stroke-width: 2; }
+    figcaption { color: var(--dim); font-size: .85rem; margin: .55rem 0 0; }
+    .legend { display: flex; flex-wrap: wrap; gap: .35rem 1.25rem; }
+    .legend span { display: inline-flex; align-items: center; gap: .4rem; }
+    .legend i { width: 1.6rem; border-top: 2px solid var(--line); }
+    .legend .reply { border-top-style: dotted; }
+    .legend .side { border-top: 2px dashed var(--info); }
+    .notes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.5rem; margin-top: 1.15rem; }
+    .notes > div { min-width: 0; padding: .65rem 0 0; border-top: 1px solid var(--border); }
+    .notes p { margin-top: .25rem; color: var(--dim); font-size: .92rem; }
+    .refs { margin-top: .9rem; color: var(--dim); font-size: .82rem; }
+    .refs a { display: inline-block; margin-right: .9rem; }
+    .flow-wrap { overflow-x: auto; }
+    .flow {
+      display: grid;
+      grid-auto-flow: column;
+      grid-auto-columns: minmax(0, 1fr);
+      gap: 1.8rem;
+      align-items: stretch;
+      list-style: none;
+      margin: 0;
+      padding: 1.3rem;
+      min-width: 53rem;
+    }
+    .flow li { position: relative; padding: .75rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+    .flow li + li::before { content: "→"; position: absolute; color: var(--info); top: 50%; left: -1.45rem; transform: translateY(-50%); }
+    .flow strong { display: block; font-size: .92rem; }
+    .flow small { display: block; margin-top: .3rem; color: var(--dim); font-size: .82rem; line-height: 1.45; }
+    .flow .active { border-color: var(--info); background: var(--focus-fill); }
+    .state-title { margin-top: 1.3rem; margin-bottom: .5rem; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; min-width: 45rem; border-collapse: collapse; background: var(--surface); }
+    th, td { padding: .65rem .8rem; border: 1px solid var(--border); text-align: left; vertical-align: top; }
+    th { font-weight: 600; background: var(--focus-fill); }
+    td:first-child { width: 24%; }
+    footer { border-top: 1px solid var(--border); margin: 3.5rem 0 1.6rem; padding-top: 1rem; font-size: .85rem; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="wrap">
+      <a class="brand mono" href="#overview">cache_server</a>
+      <nav aria-label="架构导航">
+        <a href="#overview" aria-current="location">总图</a>
+        <a href="#request">请求</a>
+        <a href="#storage">槽存储</a>
+        <a href="#expiry">过期</a>
+        <a href="#replication">复制</a>
+        <a href="#dependencies">运行时依赖</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section id="overview" aria-labelledby="overview-title">
+      <div class="lead">
+        <h1 id="overview-title"><code>cache_server</code> 架构图</h1>
+        <p>RESP2 客户端读写进程内缓存。工作线程处理请求，哈希槽保存数据，副本按槽从主节点异步拉取更新。</p>
+      </div>
+
+      <figure>
+        <div class="diagram" tabindex="0" aria-label="分层总图，可横向滚动">
+          <svg viewBox="0 0 1060 451" role="group" aria-label="分层总图及模块详情链接">
+            <defs>
+              <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path class="arrow-tip" d="M0 0l8 4-8 4z"/>
+              </marker>
+              <marker id="async-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path class="async-tip" d="M0 0l8 4-8 4z"/>
+              </marker>
+            </defs>
+
+            <path class="rule" d="M24 96h1012M24 198h1012M24 316h1012"/>
+            <text class="tier" x="24" y="53">调用方</text>
+            <text class="tier" x="24" y="151">接入</text>
+            <text class="tier" x="24" y="254">命令与复制</text>
+            <text class="tier" x="24" y="373">状态与维护</text>
+
+            <path class="arrow" d="M213 76v41"/>
+            <text class="edge" x="225" y="103">TCP 命令</text>
+            <path class="return" d="M442 117V76"/>
+            <text class="edge" x="455" y="103">RESP2 响应</text>
+            <path class="arrow" d="M336 175v48"/>
+            <text class="edge" x="348" y="207">已解码参数</text>
+            <path class="return" d="M203 223v-48"/>
+            <text class="edge technical" x="214" y="207">Response</text>
+            <path class="arrow" d="M336 282v61"/>
+            <text class="edge" x="350" y="316">按键或槽读写</text>
+
+            <path class="async" d="M715 76v56H548"/>
+            <text class="edge technical" x="560" y="124">CACHE.REPL HELLO</text>
+            <path class="async" d="M548 154h369V76"/>
+            <text class="edge technical" x="738" y="147">BEGIN → 数据帧 → DONE</text>
+            <path class="async" d="M548 174h72v77h79"/>
+            <text class="edge" x="632" y="244">规划批次</text>
+            <path class="async" d="M699 268h-46v91H548"/>
+            <text class="edge" x="560" y="351">取日志或快照</text>
+            <path class="async" d="M907 343v-61"/>
+            <text class="edge" x="921" y="312">推进日志回收</text>
+            <path class="async" d="M699 385H548"/>
+            <text class="edge" x="561" y="378">清理过期键</text>
+
+            <a href="#request" aria-label="查看 RESP2 客户端请求">
+              <rect class="node" x="142" y="20" width="406" height="56"/>
+              <text class="title" x="162" y="44">客户端</text>
+              <text class="copy" x="162" y="64">Redis 客户端或直接发送 RESP2 的程序</text>
+            </a>
+            <a href="#replication" aria-label="查看副本轮询与应用">
+              <rect class="node background" x="699" y="20" width="332" height="56"/>
+              <text class="title" x="719" y="44">副本进程</text>
+              <text class="copy" x="719" y="64">配置主节点后轮询，逐帧应用到本地槽</text>
+            </a>
+            <a href="#request" aria-label="查看网络和 RESP 解码">
+              <rect class="node" x="142" y="117" width="406" height="58"/>
+              <text class="title technical" x="162" y="142">Server / RespCodec</text>
+              <text class="copy" x="162" y="163">IPv4 回环 TCP · libco 协程 · 同端口分流</text>
+            </a>
+            <a href="#request" aria-label="查看命令分派和副本读检查">
+              <rect class="node" x="142" y="223" width="406" height="59"/>
+              <text class="title technical" x="162" y="248">CommandDispatcher</text>
+              <text class="copy" x="162" y="269">副本先检查角色、读开关与槽状态</text>
+            </a>
+            <a href="#replication" aria-label="查看主节点复制器">
+              <rect class="node background" x="699" y="223" width="332" height="59"/>
+              <text class="title technical" x="719" y="248">MasterReplicator</text>
+              <text class="copy" x="719" y="269">管理会话与确认位置 · 选择增量或快照</text>
+            </a>
+            <a href="#storage" aria-label="查看缓存引擎与哈希槽存储">
+              <rect class="node primary" x="142" y="343" width="406" height="59"/>
+              <text class="title technical" x="162" y="368">CacheEngine / HashSlot</text>
+              <text class="copy" x="162" y="389">各进程保存对象根和序号 · 主节点追加内存日志</text>
+            </a>
+            <a href="#expiry" aria-label="查看主节点后台清理">
+              <rect class="node background" x="699" y="343" width="332" height="59"/>
+              <text class="title" x="719" y="368">主节点后台维护</text>
+              <text class="copy technical" x="719" y="389">ExpireSweeper / Maintain</text>
+            </a>
+            <text class="copy" x="142" y="429">主请求等待本地槽操作。复制停顿使副本变旧，清理停顿使过期对象滞留内存。</text>
+          </svg>
+        </div>
+        <figcaption class="legend">
+          <span><i aria-hidden="true"></i>客户端主链路，落在本地进程</span>
+          <span><i class="reply" aria-hidden="true"></i>返回数据</span>
+          <span><i class="side" aria-hidden="true"></i>复制或后台维护，可能竞争同一槽的锁</span>
+        </figcaption>
+      </figure>
+    </section>
+
+    <section id="request" aria-labelledby="request-title">
+      <h2 id="request-title">一个 TCP 连接沿协程执行并回写命令</h2>
+      <p>客户端向 <code>127.0.0.1</code> 的监听端口发送由 bulk string 构成的 RESP2 数组。命令可以分段到达，也可以通过流水线连续发送。</p>
+      <figure>
+        <div class="diagram flow-wrap" tabindex="0" aria-label="客户端请求流程，可横向滚动">
+          <ol class="flow">
+            <li><strong>接收连接</strong><small><code>AcceptRoutine</code> 将非阻塞 fd 轮询分配到工作线程。</small></li>
+            <li><strong>分配协程</strong><small>工作线程把队列中的 fd 交给空闲 <code>ConnectionRoutine</code>。</small></li>
+            <li><strong>拆出命令</strong><small><code>RespCodec</code> 按连接缓存半包，依次交出完整参数数组。</small></li>
+            <li class="active"><strong>执行并生成响应</strong><small>按主副本角色分派，校验命令和参数，访问本地槽。</small></li>
+            <li><strong>回写字节</strong><small><code>PackResponse</code> 编码结果，<code>WriteAll</code> 沿同一连接回写。</small></li>
+          </ol>
+        </div>
+        <figcaption>队列满时服务端关闭新连接。协议解析错误会回写错误并关闭连接，普通命令错误随响应返回。</figcaption>
+      </figure>
+      <div class="notes">
+        <div>
+          <h3>命令职责</h3>
+          <p><code>CommandDispatcher</code> 归一化命令名、检查参数数量并查找处理器。字符串、哈希、集合、有序集合与键命令处理各自语义。<code>SCAN</code> 按槽游标遍历活跃对象，再应用 <code>MATCH</code> 和 <code>TYPE</code>，游标归零时结束。</p>
+        </div>
+        <div>
+          <h3>副本入口</h3>
+          <p>写入和关闭副本读时返回 <code>READONLY</code>。开启 <code>--replica-reads</code> 后，<code>MGET</code>、<code>EXISTS</code> 检查每个目标键的槽，<code>SCAN</code> 检查本页遍历到的槽。遇到未上线的槽返回 <code>TRYAGAIN</code>。</p>
+        </div>
+      </div>
+      <p class="refs">
+        <a href="src/net/server.cpp">网络入口</a>
+        <a href="src/protocol/resp_codec.cpp">RESP 编解码</a>
+        <a href="src/command/command_dispatcher.cpp">命令分派</a>
+        <a href="src/command/scan_cmd.cpp">SCAN 游标</a>
+        <a href="src/repl/slave_replicator.cpp">副本读检查</a>
+        <a href="tests/integration_resp_test.cpp">RESP 集成用例</a>
+      </p>
+    </section>
+
+    <section id="storage" aria-labelledby="storage-title">
+      <h2 id="storage-title">对象根与槽序号一起发布</h2>
+      <p><code>CacheEngine</code> 用 <code>FNV-1a 64 % 100003</code> 定位键的 <code>HashSlot</code>。同一个槽服务客户端读写、过期清理和复制读取。</p>
+      <figure>
+        <div class="diagram" tabindex="0" aria-label="槽写入和读取图，可横向滚动">
+          <svg viewBox="0 0 1060 285" role="img" aria-labelledby="storage-svg-title storage-svg-desc">
+            <title id="storage-svg-title">一次主节点槽写入</title>
+            <desc id="storage-svg-desc">拿到槽写锁后，生成不可变对象根和日志，先写入内存日志，再在值锁下发布对象根和序号。客户端按写入结果响应，复制按已发布的序号读取。</desc>
+
+            <rect class="node background" x="24" y="23" width="1012" height="135"/>
+            <text class="tier" x="44" y="49">同槽写锁串行化</text>
+            <rect class="node" x="44" y="65" width="269" height="69"/>
+            <text class="title" x="60" y="93">计算对象变更</text>
+            <text class="copy" x="60" y="117">用当前对象生成新根与日志参数</text>
+            <rect class="node" x="395" y="65" width="269" height="69"/>
+            <text class="title" x="411" y="93">追加内存日志</text>
+            <text class="copy" x="411" y="117">记录槽序号、参数、写入与截止时刻</text>
+            <rect class="node primary" x="746" y="65" width="269" height="69"/>
+            <text class="title" x="762" y="93">在值锁下发布</text>
+            <text class="copy technical" x="762" y="117">ObjectMap + published_seq</text>
+            <path class="arrow" d="M313 102h82"/>
+            <path class="arrow" d="M664 102h82"/>
+            <text class="edge" x="327" y="93">分配序号</text>
+            <text class="edge" x="677" y="93">提交变更</text>
+
+            <rect class="node" x="44" y="204" width="269" height="58"/>
+            <text class="title" x="60" y="228">实时读取</text>
+            <text class="copy" x="60" y="249">返回活跃对象或缺失结果</text>
+            <rect class="node" x="395" y="204" width="269" height="58"/>
+            <text class="title" x="411" y="228">主节点复制读取</text>
+            <text class="copy" x="411" y="249">截取已发布日志，或捕获根与序号</text>
+            <rect class="node" x="746" y="204" width="269" height="58"/>
+            <text class="title technical" x="762" y="228">WriteResult</text>
+            <text class="copy" x="762" y="249">由命令处理器转换为客户端响应</text>
+            <path class="arrow" d="M179 204v-32h607v-38"/>
+            <text class="edge" x="191" y="164">查询已发布对象</text>
+            <path class="async" d="M530 204v-28m0-8v-34"/>
+            <text class="edge" x="543" y="193">复制日志</text>
+            <path class="async" d="M664 215h45v-39m0-8v-13h103v-21"/>
+            <text class="edge" x="723" y="198">抓取快照</text>
+            <path class="return" d="M911 134v70"/>
+            <text class="edge" x="924" y="185">返回结果</text>
+          </svg>
+        </div>
+        <figcaption>图中写入表示产生变更的主节点操作。槽快照的根与序号取自同一次读取。跨槽请求逐键或逐槽执行，各槽分别发布。</figcaption>
+      </figure>
+      <div class="notes">
+        <div>
+          <h3>对象和值</h3>
+          <p><code>RedisObject</code> 保存字符串、哈希、集合或有序集合，并携带绝对截止时刻。键和值使用 <code>cpp_util</code> 的 <code>PackedString</code> 与不可变容器。</p>
+        </div>
+        <div>
+          <h3>日志记录实际变更</h3>
+          <p>日志用于复制重放，保存在内存。<code>SPOP</code> 在槽内确定弹出的成员，再记录对应的 <code>SREM</code>。多键 <code>DEL</code> 为每个成功删除的键写一条日志。</p>
+        </div>
+      </div>
+      <p class="refs">
+        <a href="src/common/hash.h">槽映射</a>
+        <a href="src/cache/cache_engine.cpp">缓存引擎</a>
+        <a href="src/cache/hash_slot.cpp">槽写入与快照</a>
+        <a href="src/cache/redis_object.h">值模型</a>
+        <a href="src/cache/binlog.cpp">日志缓冲</a>
+        <a href="src/command/set_cmd.cpp">SPOP 日志</a>
+        <a href="tests/hash_slot_test.cpp">槽回归用例</a>
+      </p>
+    </section>
+
+    <section id="expiry" aria-labelledby="expiry-title">
+      <h2 id="expiry-title">读取按截止时刻过滤，主节点后台回收</h2>
+      <p>带过期选项的 <code>SET</code> 和成功设置的 <code>EXPIRE</code> 写入绝对截止时刻。<code>GET</code>、键查询和 <code>SCAN</code> 按本次请求的时间判断对象是否有效。</p>
+      <figure>
+        <div class="diagram flow-wrap" tabindex="0" aria-label="过期对象的回收流程，可横向滚动">
+          <ol class="flow">
+            <li><strong>到达截止时刻</strong><small>读取将对象视为缺失，<code>TTL</code> 和 <code>PTTL</code> 返回 <code>−2</code>。</small></li>
+            <li><strong>轮转扫描槽</strong><small>主节点的 <code>ExpireSweeper</code> 从对象根收集本轮的过期候选。</small></li>
+            <li class="active"><strong>写锁下复查</strong><small>检查当前对象仍已过期。已续期或已移除的候选跳过。</small></li>
+            <li><strong>发布删除</strong><small>删除对象，追加单键 <code>DEL</code>。副本在复制轮询中重放。</small></li>
+          </ol>
+        </div>
+        <figcaption>活跃判断使用 Unix 纪元微秒。后台扫描进度决定物理回收时刻，读取过期键的结果由对象截止时刻决定。</figcaption>
+      </figure>
+      <p class="refs">
+        <a href="src/main.cpp">主节点维护线程</a>
+        <a href="src/common/time.h">时钟</a>
+        <a href="src/expire/expire_sweeper.cpp">轮转清理</a>
+        <a href="src/cache/hash_slot.cpp">到期判断与删除</a>
+        <a href="src/command/key_cmd.cpp">TTL 与 PTTL 响应</a>
+        <a href="tests/expire_test.cpp">过期用例</a>
+      </p>
+    </section>
+
+    <section id="replication" aria-labelledby="replication-title">
+      <h2 id="replication-title">副本按槽拉取日志，缺口由快照补齐</h2>
+      <p>副本配置 <code>--master</code> 后，后台线程为每轮拉取建立 TCP 连接。复制使用封装在 RESP2 数组内的 <code>CACHE.REPL</code> 协议 v2，共用主节点监听端口。</p>
+      <figure>
+        <div class="diagram" tabindex="0" aria-label="复制时序，可横向滚动">
+          <svg viewBox="0 0 1060 355" role="img" aria-labelledby="repl-svg-title repl-svg-desc">
+            <title id="repl-svg-title">副本拉取一个复制批次的时序</title>
+            <desc id="repl-svg-desc">副本上报会话与槽位置，主节点查询日志或快照，发送 BEGIN、数据和 DONE，副本应用并在下轮上报结果。</desc>
+            <rect class="node" x="24" y="20" width="258" height="51"/>
+            <text class="title" x="42" y="42">副本轮询线程</text>
+            <text class="copy technical" x="42" y="60">PollReplicaOnce</text>
+            <rect class="node" x="424" y="20" width="258" height="51"/>
+            <text class="title" x="442" y="42">主节点连接协程</text>
+            <text class="copy technical" x="442" y="60">MasterReplicator::Poll</text>
+            <rect class="node primary" x="810" y="20" width="226" height="51"/>
+            <text class="title" x="828" y="42">主节点槽状态</text>
+            <text class="copy technical" x="828" y="60">HashSlot / BinlogBuffer</text>
+
+            <path class="rule" d="M153 71v263M553 71v263M923 71v107"/>
+            <path class="arrow" d="M153 112h400"/>
+            <text class="edge technical" x="173" y="104">CACHE.REPL HELLO</text>
+            <text class="copy" x="173" y="132">副本 ID、协议版本、前次会话和各槽应用位置</text>
+            <path class="arrow" d="M553 151h370"/>
+            <text class="edge" x="572" y="143">读取发布序号和可用日志，必要时抓取快照</text>
+            <path class="return" d="M923 177H553"/>
+            <text class="edge" x="572" y="169">返回连续日志或槽镜像及对应序号</text>
+            <path class="return" d="M553 202H153"/>
+            <text class="edge" x="173" y="194">BEGIN · 会话和重置标记</text>
+            <path class="return" d="M553 243H153"/>
+            <text class="edge" x="173" y="235">LOG · 增量记录　/　SNAPSHOT · 槽镜像</text>
+            <path class="return" d="M553 284H153"/>
+            <text class="edge" x="173" y="276">DONE · 逐槽目标序号</text>
+            <path class="async" d="M153 331h400"/>
+            <text class="edge" x="173" y="323">下轮 HELLO 上报应用位置</text>
+            <text class="copy" x="573" y="223">批次在复制互斥锁内构造</text>
+            <text class="copy" x="573" y="243">连接协程在锁外依次发送</text>
+            <text class="copy" x="573" y="263">发送结束后关闭本轮连接</text>
+          </svg>
+        </div>
+        <figcaption>主节点按会话识别连续进度。复制批次受数据帧数与负载预算限制，首个超预算数据帧可以单独前进。</figcaption>
+      </figure>
+
+      <h3 class="state-title">副本槽状态决定客户端是否可读</h3>
+      <figure>
+        <div class="diagram" tabindex="0" aria-label="副本槽状态，可横向滚动">
+          <svg viewBox="0 0 1060 246" role="img" aria-labelledby="state-svg-title state-svg-desc">
+            <title id="state-svg-title">副本槽的状态转换</title>
+            <desc id="state-svg-desc">离线槽在收到快照时开始安装，也可通过连续增量直接追赶。追赶槽在 DONE 确认目标后可读。空槽可直接被 DONE 确认。</desc>
+            <path class="arrow" d="M132 105V42h531v63"/>
+            <text class="edge" x="151" y="34">有连续日志时直接应用</text>
+            <path class="arrow" d="M210 134h87"/>
+            <text class="edge" x="218" y="125">收到快照</text>
+            <path class="arrow" d="M483 134h87"/>
+            <text class="edge" x="491" y="125">安装成功</text>
+            <path class="arrow" d="M756 134h87"/>
+            <text class="edge" x="764" y="125">达到目标</text>
+            <path class="arrow" d="M935 165v25H663v-25"/>
+            <text class="edge" x="692" y="184">应用新的连续日志</text>
+            <path class="arrow" d="M117 165v57h868v-57"/>
+            <text class="edge" x="136" y="214">空槽已有目标序号 0 时，由 DONE 直接确认</text>
+
+            <rect class="node" x="24" y="105" width="186" height="60"/>
+            <text class="title technical" x="41" y="130">Offline</text>
+            <text class="copy" x="41" y="151">初始或等待重新同步</text>
+            <rect class="node" x="297" y="105" width="186" height="60"/>
+            <text class="title technical" x="314" y="130">Snapshotting</text>
+            <text class="copy" x="314" y="151">核验快照并安装槽根</text>
+            <rect class="node" x="570" y="105" width="186" height="60"/>
+            <text class="title technical" x="587" y="130">CatchingUp</text>
+            <text class="copy" x="587" y="151">等待 DONE 确认进度</text>
+            <rect class="node primary" x="843" y="105" width="186" height="60"/>
+            <text class="title technical" x="860" y="130">Online</text>
+            <text class="copy" x="860" y="151">启用副本读时可查询</text>
+          </svg>
+        </div>
+        <figcaption><code>DONE</code> 确认已达到目标且槽无需快照时，槽进入 <code>Online</code>。会话重置会清空各槽。日志缺口、重放失败或快照校验失败会使对应槽回到 <code>Offline</code>，下轮请求快照。</figcaption>
+      </figure>
+
+      <div class="notes">
+        <div>
+          <h3>应用与读取共用一把副本锁</h3>
+          <p><code>SlaveReplicator</code> 逐帧应用并忽略已应用的增量序号。用主节点写入时刻重放，恢复原绝对截止时刻。快照保留尚未物理删除的过期对象，为写入时刻早于到期的后续日志提供输入。副本读仍按本地当前时刻过滤。</p>
+        </div>
+        <div>
+          <h3>保留窗口与链路中断</h3>
+          <p>主节点按各槽的最小副本确认位置回收日志，全局预算压力可提前裁剪。缺少所需日志的槽从快照追赶。轮询失败后稍等再试，已上线且状态未变的槽可能继续返回旧值。</p>
+        </div>
+      </div>
+      <p class="refs">
+        <a href="src/repl/repl_frame.cpp">五种复制帧</a>
+        <a href="src/repl/replication_link.cpp">TCP 轮询</a>
+        <a href="src/repl/master_replicator.cpp">批次与日志回收</a>
+        <a href="src/repl/slave_replicator.cpp">应用与读状态</a>
+        <a href="src/repl/snapshot_codec.cpp">快照编码</a>
+        <a href="tests/replication_regression_test.cpp">一致性回归用例</a>
+        <a href="tests/replication_integration_test.sh">主从集成用例</a>
+      </p>
+    </section>
+
+    <section id="dependencies" aria-labelledby="dependencies-title">
+      <h2 id="dependencies-title">进程依赖本地系统资源与子模块</h2>
+      <p><code>main</code> 按启动角色装配复制器和后台线程，并将同一进程的缓存引擎传给网络服务。进程重启时创建空槽。</p>
+      <div class="table-wrap" tabindex="0" aria-label="运行时依赖表，可横向滚动">
+        <table>
+          <thead><tr><th scope="col">依赖</th><th scope="col">调用方与用途</th><th scope="col">启用条件或故障影响</th></tr></thead>
+          <tbody>
+            <tr><td>系统 IPv4 TCP、线程和时钟</td><td><code>Server</code> 收发请求，<code>PollReplicaOnce</code> 连接主节点，<code>NowMicros</code> 提供过期与复制时间。</td><td>监听失败时启动退出。副本连接或 I/O 失败会结束本轮拉取。键的可见性随读取节点的系统时钟判断。</td></tr>
+            <tr><td><a href="thirdparty/libco/">libco</a></td><td><code>Server</code> 使用 <code>ThreadWorker</code>、连接协程和 <code>co_poll</code> 调度接收及读写。</td><td>构建时静态链接。监听协程和工作线程复用事件循环，空闲连接在协程中等待 I/O。</td></tr>
+            <tr><td><a href="thirdparty/cpp_util/">cpp_util</a></td><td><code>conn_util</code> 提供地址和 socket 工具，<code>redis</code> 提供 RESP 编解码，<code>immutable_container</code> 保存槽内对象和值。</td><td>构建时引入。命令协议、复制协议与存储各复用对应组件。</td></tr>
+            <tr><td><a href="thirdparty/jemalloc/">jemalloc</a></td><td>CMake 可将预先构建的 <code>libjemalloc.a</code> 链接进产物。</td><td>仅在 <code>CACHE_SERVER_USE_JEMALLOC=ON</code> 时启用。缺少静态库时配置失败。</td></tr>
+            <tr><td>主节点进程</td><td>副本经配置的地址发送 <code>CACHE.REPL HELLO</code>，把返回帧应用到自有内存槽。</td><td>配置主节点后拉取。普通主节点命令所需的数据都在本地缓存中。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="refs">
+        <a href="src/main.cpp">进程装配</a>
+        <a href="src/net/server.h">服务配置</a>
+        <a href="CMakeLists.txt">构建与链接</a>
+        <a href="README.md">命令、参数和验证</a>
+        <a href="tests/redis/unit/manifest.json">Redis 兼容用例清单</a>
+      </p>
+    </section>
+    <footer><a href="AGENTS.md">仓库指南</a> · <a href="#overview">回到总图</a></footer>
+  </main>
+  <script>
+    const sections = [...document.querySelectorAll("main > section")];
+    const links = [...document.querySelectorAll("nav a")];
+    const topbar = document.querySelector(".topbar");
+    function updateNavigation() {
+      const navBottom = topbar.getBoundingClientRect().bottom;
+      let current = sections[0].id;
+      for (const section of sections) {
+        if (section.getBoundingClientRect().top > navBottom + 48) break;
+        current = section.id;
+      }
+      if (window.scrollY > 0 && window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 2) {
+        current = sections[sections.length - 1].id;
+      }
+      for (const link of links) {
+        if (link.hash === "#" + current) link.setAttribute("aria-current", "location");
+        else link.removeAttribute("aria-current");
+      }
+    }
+    window.addEventListener("scroll", updateNavigation, { passive: true });
+    window.addEventListener("resize", updateNavigation);
+    updateNavigation();
+  </script>
+</body>
+</html>
