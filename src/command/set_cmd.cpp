@@ -157,8 +157,7 @@ protocol::Response SIsMemberCmd::ExecCmd(
     const std::vector<std::string_view>& args, cache::CacheEngine& engine,
     std::uint64_t now_us) const {
   return ReadSet(engine, args[1], now_us, [&](const cache::SetValue* set) {
-    bool is_member =
-        set != nullptr && set->Contains(cache::PackedString(args[2]));
+    bool is_member = set != nullptr && set->ContainsAs(args[2]);
     return protocol::Response::Integer(is_member ? 1 : 0);
   });
 }
@@ -274,8 +273,7 @@ protocol::Response SMIsMemberCmd::ExecCmd(
     std::vector<protocol::Response> flags;
     flags.reserve(args.size() - 2);
     for (std::size_t i = 2; i < args.size(); ++i) {
-      bool is_member =
-          set != nullptr && set->Contains(cache::PackedString(args[i]));
+      bool is_member = set != nullptr && set->ContainsAs(args[i]);
       flags.push_back(protocol::Response::Integer(is_member ? 1 : 0));
     }
     return protocol::Response::Array(std::move(flags));

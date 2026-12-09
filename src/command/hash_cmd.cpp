@@ -165,7 +165,7 @@ protocol::Response HGetCmd::ExecCmd(
   if (hash == nullptr) {
     return protocol::Response::NullBulk();
   }
-  const cache::PackedString* found = hash->Find(cache::PackedString(args[2]));
+  const cache::PackedString* found = hash->FindAs(args[2]);
   if (!found) {
     return protocol::Response::NullBulk();
   }
@@ -240,8 +240,7 @@ protocol::Response HExistsCmd::ExecCmd(
   if (wrong_type) {
     return protocol::Response::Error(kWrongTypeError);
   }
-  const bool exists =
-      hash != nullptr && hash->Find(cache::PackedString(args[2])) != nullptr;
+  const bool exists = hash != nullptr && hash->FindAs(args[2]) != nullptr;
   return protocol::Response::Integer(exists ? 1 : 0);
 }
 
@@ -280,7 +279,7 @@ protocol::Response HStrLenCmd::ExecCmd(
   if (hash == nullptr) {
     return protocol::Response::Integer(0);
   }
-  const cache::PackedString* found = hash->Find(cache::PackedString(args[2]));
+  const cache::PackedString* found = hash->FindAs(args[2]);
   return protocol::Response::Integer(
       found == nullptr ? 0 : static_cast<std::int64_t>(found->Size()));
 }
@@ -303,8 +302,7 @@ protocol::Response HMGetCmd::ExecCmd(
   std::vector<protocol::Response> values;
   values.reserve(args.size() - 2);
   for (std::size_t index = 2; index < args.size(); ++index) {
-    const cache::PackedString* found =
-        hash == nullptr ? nullptr : hash->Find(cache::PackedString(args[index]));
+    const cache::PackedString* found = hash == nullptr ? nullptr : hash->FindAs(args[index]);
     if (found == nullptr) {
       values.push_back(protocol::Response::NullBulk());
     } else {

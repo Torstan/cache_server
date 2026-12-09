@@ -20,6 +20,7 @@ using immutable_container::AtomicRefCount;
 using immutable_container::ImtMap;
 using immutable_container::ImtSet;
 using immutable_container::PackedString;
+using immutable_container::PackedStringLess;
 
 enum class Status { kOk, kNotFound, kWrongType, kInvalidArgument };
 
@@ -37,8 +38,8 @@ struct WriteResult {
 };
 
 using HashValue =
-    ImtMap<PackedString, PackedString, std::less<PackedString>, AtomicRefCount>;
-using SetValue = ImtSet<PackedString, std::less<PackedString>, AtomicRefCount>;
+    ImtMap<PackedString, PackedString, PackedStringLess, AtomicRefCount>;
+using SetValue = ImtSet<PackedString, PackedStringLess, AtomicRefCount>;
 using ZSetValue =
     ImtMap<PackedString, double, std::less<PackedString>, AtomicRefCount>;
 

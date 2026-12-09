@@ -320,7 +320,7 @@
       <div class="notes">
         <div>
           <h3>对象和值</h3>
-          <p><code>RedisObject</code> 保存字符串、哈希、集合或有序集合，并携带绝对截止时刻。键和值使用 <code>cpp_util</code> 的 <code>PackedString</code> 与不可变容器。</p>
+          <p><code>RedisObject</code> 保存字符串、哈希、集合或有序集合，并携带绝对截止时刻。键和值使用 <code>cpp_util</code> 的 <code>PackedString</code> 与不可变容器。AVL 点查在当前版本持有根时借用子节点指针。哈希字段和集合成员的点读直接比较请求中的 <code>string_view</code>。</p>
         </div>
         <div>
           <h3>日志记录实际变更</h3>
@@ -332,6 +332,7 @@
         <a href="src/cache/cache_engine.cpp">缓存引擎</a>
         <a href="src/cache/hash_slot.cpp">槽写入与快照</a>
         <a href="src/cache/redis_object.h">值模型</a>
+        <a href="thirdparty/cpp_util/immutable_container/include/immutable_container/immutable_tree.h">不可变树查找</a>
         <a href="src/cache/binlog.cpp">日志缓冲</a>
         <a href="src/command/set_cmd.cpp">SPOP 日志</a>
         <a href="tests/hash_slot_test.cpp">槽回归用例</a>
