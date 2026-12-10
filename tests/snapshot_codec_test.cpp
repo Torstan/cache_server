@@ -128,3 +128,24 @@ CACHE_TEST(SnapshotPreservesScientificNotationZSetScores) {
   test::Require(*obj->ZSet()->Find("small") == 1.5e-10, "1.5e-10 preserved");
   test::Require(*obj->ZSet()->Find("huge") == 1.25e100, "1.25e100 preserved");
 }
+
+CACHE_TEST(SnapshotCodecDecodesMoreThanOneMillionElements) {
+  constexpr std::size_t kMembers = 1'000'000;
+  std::string payload;
+  payload.reserve(kMembers * 7 + 128);
+  redis::PackArrayHeader(kMembers + 6, &payload);
+  redis::PackBulkString("CACHE.SNAPSHOT.V1", &payload);
+  redis::PackBulkString("1", &payload);
+  redis::PackBulkString("bigset", &payload);
+  redis::PackBulkString("0", &payload);
+  redis::PackBulkString("set", &payload);
+  redis::PackBulkString("1000000", &payload);
+  for (std::size_t i = 0; i < kMembers; ++i) {
+    payload.append("$1\r\na\r\n", 7);
+  }
+  const auto decoded = repl::DecodeSnapshotPayload(payload);
+  test::Require(decoded.has_value(), "snapshot with >1M RESP elements decodes");
+  const auto* obj = decoded->Find("bigset");
+  test::Require(obj != nullptr && obj->Set() != nullptr && obj->Set()->Contains("a"),
+                "decoded >1M-element set preserves member");
+}

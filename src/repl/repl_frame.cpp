@@ -11,25 +11,28 @@
 namespace repl {
 namespace {
 
-constexpr std::size_t kMaxFrameElements = 1'000'000;
-
-void PackUint(std::uint64_t value, std::string* out) {
-  char buf[32];
-  auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), value);
-  (void)ec;
-  redis::PackBulkString(std::string_view(buf, static_cast<std::size_t>(ptr - buf)), out);
-}
+constexpr std::size_t kMaxFrameElements = 256 * 1024 * 1024 / 6;
 
 void PackPositions(const std::vector<std::pair<std::size_t, std::uint64_t>>& slots,
                    std::string* out) {
-  PackUint(slots.size(), out);
+  PackUintBulk(slots.size(), out);
   for (const auto& [slot, seq] : slots) {
-    PackUint(slot, out);
-    PackUint(seq, out);
+    PackUintBulk(slot, out);
+    PackUintBulk(seq, out);
   }
 }
 
-bool ParsePositions(const std::vector<std::string>& args, std::size_t start,
+bool ParseSlot(std::string_view text, std::size_t* out) {
+  std::uint64_t slot = 0;
+  if (!common::ParseUint64(text, &slot) ||
+      slot > std::numeric_limits<std::size_t>::max()) {
+    return false;
+  }
+  *out = static_cast<std::size_t>(slot);
+  return true;
+}
+
+bool ParsePositions(const std::vector<std::string_view>& args, std::size_t start,
                     std::vector<std::pair<std::size_t, std::uint64_t>>* out) {
   std::uint64_t count = 0;
   if (start >= args.size() || !common::ParseUint64(args[start], &count) ||
@@ -39,66 +42,72 @@ bool ParsePositions(const std::vector<std::string>& args, std::size_t start,
   }
   out->reserve(static_cast<std::size_t>(count));
   for (std::size_t i = start + 1; i < args.size(); i += 2) {
-    std::uint64_t slot = 0, seq = 0;
-    if (!common::ParseUint64(args[i], &slot) ||
-        !common::ParseUint64(args[i + 1], &seq) ||
-        slot > std::numeric_limits<std::size_t>::max()) {
+    std::size_t slot = 0;
+    std::uint64_t seq = 0;
+    if (!ParseSlot(args[i], &slot) || !common::ParseUint64(args[i + 1], &seq)) {
       return false;
     }
-    out->emplace_back(static_cast<std::size_t>(slot), seq);
+    out->emplace_back(slot, seq);
   }
   return true;
 }
 
 }  // namespace
 
+void PackUintBulk(std::uint64_t value, std::string* out) {
+  char buf[32];
+  auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), value);
+  (void)ec;
+  redis::PackBulkString(std::string_view(buf, static_cast<std::size_t>(ptr - buf)), out);
+}
+
 Frame Frame::Hello(std::string replica_id, std::uint64_t proto_version,
                    std::string previous_session_id,
                    std::vector<std::pair<std::size_t, std::uint64_t>> slots) {
-  Frame frame;
-  frame.subcmd = Subcmd::kHello;
-  frame.replica_id = std::move(replica_id);
-  frame.proto_version = proto_version;
-  frame.session_id = std::move(previous_session_id);
-  frame.slot_positions = std::move(slots);
-  return frame;
+  Frame f;
+  f.subcmd = Subcmd::kHello;
+  f.replica_id = std::move(replica_id);
+  f.proto_version = proto_version;
+  f.session_id = std::move(previous_session_id);
+  f.slot_positions = std::move(slots);
+  return f;
 }
 
 Frame Frame::Snapshot(std::string session, std::size_t slot, std::uint64_t seq,
                       std::string payload) {
-  Frame frame;
-  frame.subcmd = Subcmd::kSnapshot;
-  frame.session_id = std::move(session);
-  frame.slot_id = slot;
-  frame.base_seq = seq;
-  frame.snapshot_payload = std::move(payload);
-  return frame;
+  Frame f;
+  f.subcmd = Subcmd::kSnapshot;
+  f.session_id = std::move(session);
+  f.slot_id = slot;
+  f.base_seq = seq;
+  f.snapshot_payload = std::move(payload);
+  return f;
 }
 
 Frame Frame::Log(std::string session, std::size_t slot, cache::BinlogRecord record) {
-  Frame frame;
-  frame.subcmd = Subcmd::kLog;
-  frame.session_id = std::move(session);
-  frame.slot_id = slot;
-  frame.record = std::move(record);
-  return frame;
+  Frame f;
+  f.subcmd = Subcmd::kLog;
+  f.session_id = std::move(session);
+  f.slot_id = slot;
+  f.record = std::move(record);
+  return f;
 }
 
 Frame Frame::Begin(std::string session, bool reset) {
-  Frame frame;
-  frame.subcmd = Subcmd::kBegin;
-  frame.session_id = std::move(session);
-  frame.reset = reset;
-  return frame;
+  Frame f;
+  f.subcmd = Subcmd::kBegin;
+  f.session_id = std::move(session);
+  f.reset = reset;
+  return f;
 }
 
 Frame Frame::Done(std::string session,
                   std::vector<std::pair<std::size_t, std::uint64_t>> slots) {
-  Frame frame;
-  frame.subcmd = Subcmd::kDone;
-  frame.session_id = std::move(session);
-  frame.slot_positions = std::move(slots);
-  return frame;
+  Frame f;
+  f.subcmd = Subcmd::kDone;
+  f.session_id = std::move(session);
+  f.slot_positions = std::move(slots);
+  return f;
 }
 
 std::string EncodeFrame(const Frame& frame) {
@@ -112,25 +121,25 @@ std::string EncodeFrame(const Frame& frame) {
     case Subcmd::kHello:
       header(6 + frame.slot_positions.size() * 2, "HELLO");
       redis::PackBulkString(frame.replica_id, &out);
-      PackUint(frame.proto_version, &out);
+      PackUintBulk(frame.proto_version, &out);
       redis::PackBulkString(frame.session_id, &out);
       PackPositions(frame.slot_positions, &out);
       break;
     case Subcmd::kSnapshot:
       header(6, "SNAPSHOT");
       redis::PackBulkString(frame.session_id, &out);
-      PackUint(frame.slot_id, &out);
-      PackUint(frame.base_seq, &out);
+      PackUintBulk(frame.slot_id, &out);
+      PackUintBulk(frame.base_seq, &out);
       redis::PackBulkString(frame.snapshot_payload, &out);
       break;
     case Subcmd::kLog:
       header(8 + frame.record.args.size(), "LOG");
       redis::PackBulkString(frame.session_id, &out);
-      PackUint(frame.slot_id, &out);
-      PackUint(frame.record.seq, &out);
-      PackUint(frame.record.written_at_us, &out);
-      PackUint(frame.record.deadline_us, &out);
-      PackUint(frame.record.args.size(), &out);
+      PackUintBulk(frame.slot_id, &out);
+      PackUintBulk(frame.record.seq, &out);
+      PackUintBulk(frame.record.written_at_us, &out);
+      PackUintBulk(frame.record.deadline_us, &out);
+      PackUintBulk(frame.record.args.size(), &out);
       for (const auto& arg : frame.record.args) redis::PackBulkString(arg, &out);
       break;
     case Subcmd::kBegin:
@@ -147,33 +156,32 @@ std::string EncodeFrame(const Frame& frame) {
   return out;
 }
 
-std::optional<Frame> DecodeFrame(const std::vector<std::string>& args) {
+std::optional<Frame> DecodeFrame(const std::vector<std::string_view>& args) {
   if (args.size() < 3 || args[0] != "CACHE.REPL") return std::nullopt;
   Frame frame;
-  frame.session_id = args[2];
   if (args[1] == "HELLO") {
-    if (args.size() < 6 || !common::ParseUint64(args[3], &frame.proto_version) ||
+    if (args.size() < 6 || args[2].empty() ||
+        !common::ParseUint64(args[3], &frame.proto_version) ||
         frame.proto_version != kProtocolVersion ||
         !ParsePositions(args, 5, &frame.slot_positions)) {
       return std::nullopt;
     }
     frame.subcmd = Subcmd::kHello;
-    frame.replica_id = args[2];
-    frame.session_id = args[4];
-  } else if (args[1] == "SNAPSHOT") {
-    std::uint64_t slot = 0;
-    if (args.size() != 6 || !common::ParseUint64(args[3], &slot) ||
-        slot > std::numeric_limits<std::size_t>::max() ||
+    frame.replica_id = std::string(args[2]);
+    frame.session_id = std::string(args[4]);
+    return frame;
+  }
+  frame.session_id = std::string(args[2]);
+  if (args[1] == "SNAPSHOT") {
+    if (args.size() != 6 || !ParseSlot(args[3], &frame.slot_id) ||
         !common::ParseUint64(args[4], &frame.base_seq)) {
       return std::nullopt;
     }
     frame.subcmd = Subcmd::kSnapshot;
-    frame.slot_id = static_cast<std::size_t>(slot);
-    frame.snapshot_payload = args[5];
+    frame.snapshot_payload = std::string(args[5]);
   } else if (args[1] == "LOG") {
-    std::uint64_t slot = 0, count = 0;
-    if (args.size() < 8 || !common::ParseUint64(args[3], &slot) ||
-        slot > std::numeric_limits<std::size_t>::max() ||
+    std::uint64_t count = 0;
+    if (args.size() < 8 || !ParseSlot(args[3], &frame.slot_id) ||
         !common::ParseUint64(args[4], &frame.record.seq) ||
         !common::ParseUint64(args[5], &frame.record.written_at_us) ||
         !common::ParseUint64(args[6], &frame.record.deadline_us) ||
@@ -181,8 +189,8 @@ std::optional<Frame> DecodeFrame(const std::vector<std::string>& args) {
       return std::nullopt;
     }
     frame.subcmd = Subcmd::kLog;
-    frame.slot_id = static_cast<std::size_t>(slot);
-    frame.record.args.assign(args.begin() + 8, args.end());
+    frame.record.args.reserve(args.size() - 8);
+    for (std::size_t i = 8; i < args.size(); ++i) frame.record.args.emplace_back(args[i]);
   } else if (args[1] == "BEGIN") {
     if (args.size() != 4 || (args[3] != "0" && args[3] != "1") || args[2].empty()) {
       return std::nullopt;
@@ -201,9 +209,9 @@ std::optional<Frame> DecodeFrame(const std::vector<std::string>& args) {
 std::optional<Frame> DecodeFrame(std::string_view wire) {
   protocol::RespCodec codec(wire.size(), wire.size(), kMaxFrameElements);
   if (!codec.AppendBytes(wire)) return std::nullopt;
-  auto args = codec.NextCommand();
-  if (!args || codec.BufferedBytes() != 0) return std::nullopt;
-  return DecodeFrame(args->args);
+  std::vector<std::string_view> args;
+  if (!codec.NextCommandViews(&args) || codec.BufferedBytes() != 0) return std::nullopt;
+  return DecodeFrame(args);
 }
 
 }  // namespace repl

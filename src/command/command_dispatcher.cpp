@@ -98,13 +98,30 @@ const CommandSpec* FindCommand(std::string_view raw_name) {
   return (it != kCommands.end() && it->upper_name == key) ? &*it : nullptr;
 }
 
-std::optional<std::string> CheckArity(const CommandSpec& spec, std::size_t argc) {
-  if (argc < spec.min_arity || (spec.max_arity != 0 && argc > spec.max_arity) ||
-      (spec.even_arity && argc % 2 != 0)) {
-    return std::string("ERR wrong number of arguments for '") + spec.lower_name +
-           "' command";
+const CommandSpec* ResolveCommand(const std::vector<std::string_view>& args,
+                                  bool read_only, protocol::Response* error) {
+  if (args.empty()) {
+    *error = protocol::Response::Error("ERR empty command");
+    return nullptr;
   }
-  return std::nullopt;
+  const CommandSpec* spec = FindCommand(args[0]);
+  if (spec == nullptr) {
+    *error = protocol::Response::Error("ERR unknown command '" +
+                                       common::ToUpperAscii(args[0]) + "'");
+    return nullptr;
+  }
+  if (read_only && spec->write_cmd) {
+    *error = protocol::Response::Error("READONLY replica does not accept writes");
+    return nullptr;
+  }
+  const std::size_t argc = args.size();
+  if (argc < spec->min_arity || (spec->max_arity != 0 && argc > spec->max_arity) ||
+      (spec->even_arity && argc % 2 != 0)) {
+    *error = protocol::Response::Error(std::string("ERR wrong number of arguments for '") +
+                                       spec->lower_name + "' command");
+    return nullptr;
+  }
+  return spec;
 }
 
 }  // namespace
@@ -115,27 +132,11 @@ bool CommandDispatcher::IsWriteCommand(std::string_view command) const {
 }
 
 protocol::Response CommandDispatcher::ExecuteReadOnly(
-    const std::vector<std::string>& args, cache::CacheEngine& engine,
-    std::uint64_t now_us, const std::function<bool(std::size_t)>& can_read) const {
-  return ExecuteReadOnly(std::vector<std::string_view>(args.begin(), args.end()),
-                         engine, now_us, can_read);
-}
-
-protocol::Response CommandDispatcher::ExecuteReadOnly(
     const std::vector<std::string_view>& args, cache::CacheEngine& engine,
     std::uint64_t now_us, const std::function<bool(std::size_t)>& can_read) const {
-  if (args.empty()) return protocol::Response::Error("ERR empty command");
-  const CommandSpec* spec = FindCommand(args[0]);
-  if (spec == nullptr) {
-    return protocol::Response::Error("ERR unknown command '" +
-                                     common::ToUpperAscii(args[0]) + "'");
-  }
-  if (spec->write_cmd) {
-    return protocol::Response::Error("READONLY replica does not accept writes");
-  }
-  if (auto error = CheckArity(*spec, args.size())) {
-    return protocol::Response::Error(*error);
-  }
+  protocol::Response error;
+  const CommandSpec* spec = ResolveCommand(args, true, &error);
+  if (spec == nullptr) return error;
   if (spec->handler == ExecScan) return ExecuteScan(args, engine, now_us, can_read);
   const std::size_t end = spec->multi_key ? args.size() : std::size_t{2};
   for (std::size_t i = 1; i < end; ++i) {
@@ -155,15 +156,9 @@ protocol::Response CommandDispatcher::Execute(
 protocol::Response CommandDispatcher::Execute(
     const std::vector<std::string_view>& args, cache::CacheEngine& engine,
     std::uint64_t now_us) const {
-  if (args.empty()) return protocol::Response::Error("ERR empty command");
-  const CommandSpec* spec = FindCommand(args[0]);
-  if (spec == nullptr) {
-    return protocol::Response::Error("ERR unknown command '" +
-                                     common::ToUpperAscii(args[0]) + "'");
-  }
-  if (auto error = CheckArity(*spec, args.size())) {
-    return protocol::Response::Error(*error);
-  }
+  protocol::Response error;
+  const CommandSpec* spec = ResolveCommand(args, false, &error);
+  if (spec == nullptr) return error;
   return spec->handler(args, engine, now_us);
 }
 

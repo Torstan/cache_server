@@ -24,7 +24,6 @@ class BinlogBuffer {
   std::vector<BinlogRecord> CopyAfter(
       std::uint64_t seq, std::size_t limit,
       std::size_t max_bytes = std::numeric_limits<std::size_t>::max()) const;
-  void AckThrough(std::uint64_t seq) { (void)AckThroughAndCountBytes(seq); }
   std::size_t AckThroughAndCountBytes(std::uint64_t seq);
   void Clear() {
     std::deque<BinlogRecord>().swap(records_);

@@ -16,6 +16,7 @@ namespace command {
 namespace {
 
 constexpr const char* kOutOfRangeError = "ERR value is out of range";
+constexpr std::int64_t kMaxSRandMemberNegativeCount = 1'000'000;
 
 std::mt19937_64& RandomEngine() {
   static thread_local std::mt19937_64 engine(std::random_device{}());
@@ -50,16 +51,12 @@ protocol::Response ExecSAdd(CommandArgsView args, cache::CacheEngine& engine,
   engine.MutateKey(
       args[1],
       [&](const cache::RedisObject* existing) -> cache::MutationResult {
-        static const cache::SetValue kEmptySet;
-        const cache::SetValue* current = &kEmptySet;
         std::uint64_t deadline_us = 0;
-        if (existing != nullptr) {
-          current = existing->Set();
-          if (existing->Type() != cache::RedisObjectType::kSet || current == nullptr) {
-            wrong_type = true;
-            return {false, std::nullopt};
-          }
-          deadline_us = existing->DeadlineUs();
+        const auto* current = CurrentOrEmpty<cache::SetValue, cache::RedisObjectType::kSet>(
+            existing, &cache::RedisObject::Set, &deadline_us);
+        if (current == nullptr) {
+          wrong_type = true;
+          return {false, std::nullopt};
         }
         if (args.size() == 3) {
           auto next = current->InsertView(args[2]);
@@ -76,7 +73,7 @@ protocol::Response ExecSAdd(CommandArgsView args, cache::CacheEngine& engine,
         return {true, WithOptionalDeadline(cache::RedisObject::MakeSet(std::move(next)),
                                            deadline_us)};
       },
-      [&]() { return MakeRecord("SADD", args); }, now_us);
+      [&]() { return MakeRecord(args); }, now_us);
 
   return wrong_type ? protocol::Response::Error(kWrongTypeError)
                     : protocol::Response::Integer(added_count);
@@ -84,28 +81,20 @@ protocol::Response ExecSAdd(CommandArgsView args, cache::CacheEngine& engine,
 
 protocol::Response ExecSIsMember(CommandArgsView args, cache::CacheEngine& engine,
                                  std::uint64_t now_us) {
-  return ReadTyped<cache::RedisObjectType::kSet>(
-      engine, args[1], now_us, &cache::RedisObject::Set,
-      [&](const cache::SetValue* set) {
-        return protocol::Response::Integer(set && set->ContainsAs(args[2]) ? 1 : 0);
-      });
+  return CollectionContains<cache::RedisObjectType::kSet>(
+      args, engine, now_us, &cache::RedisObject::Set);
 }
 
 protocol::Response ExecSRem(CommandArgsView args, cache::CacheEngine& engine,
                             std::uint64_t now_us) {
   return EraseCollectionMembers<cache::RedisObjectType::kSet>(
-      args, engine, now_us, "SREM", &cache::RedisObject::Set,
-      &cache::RedisObject::MakeSet);
+      args, engine, now_us, &cache::RedisObject::Set, &cache::RedisObject::MakeSet);
 }
 
 protocol::Response ExecSCard(CommandArgsView args, cache::CacheEngine& engine,
                              std::uint64_t now_us) {
-  return ReadTyped<cache::RedisObjectType::kSet>(
-      engine, args[1], now_us, &cache::RedisObject::Set,
-      [](const cache::SetValue* set) {
-        return protocol::Response::Integer(
-            set ? static_cast<std::int64_t>(set->Size()) : 0);
-      });
+  return CollectionSize<cache::RedisObjectType::kSet>(
+      args, engine, now_us, &cache::RedisObject::Set);
 }
 
 protocol::Response ExecSMembers(CommandArgsView args, cache::CacheEngine& engine,
@@ -171,16 +160,17 @@ protocol::Response ExecSPop(CommandArgsView args, cache::CacheEngine& engine,
 
         PickUniqueViews(views, has_count ? static_cast<std::size_t>(parsed_count) : 1);
         picked.reserve(views.size());
+        for (std::string_view m : views) picked.emplace_back(m);
+        auto next = current->EraseBatch(views.begin(), views.end());
         cache::BinlogRecord removal;
-        removal.args.reserve(views.size() + 2);
+        if (next.Empty()) {
+          removal.args = {"DEL", std::string(args[1])};
+          return {true, std::nullopt, std::move(removal)};
+        }
+        removal.args.reserve(picked.size() + 2);
         removal.args.push_back("SREM");
         removal.args.emplace_back(args[1]);
-        for (std::string_view m : views) {
-          picked.emplace_back(m);
-          removal.args.emplace_back(m);
-        }
-        auto next = current->EraseBatch(views.begin(), views.end());
-        if (next.Empty()) return {true, std::nullopt, std::move(removal)};
+        for (const std::string& m : picked) removal.args.push_back(m);
         return {true,
                 WithOptionalDeadline(cache::RedisObject::MakeSet(std::move(next)),
                                      existing->DeadlineUs()),
@@ -206,7 +196,7 @@ protocol::Response ExecSRandMember(CommandArgsView args, cache::CacheEngine& eng
   if (has_count && !common::ParseInt64(args[2], &parsed_count)) {
     return protocol::Response::Error(kIntegerError);
   }
-  if (has_count && parsed_count == std::numeric_limits<std::int64_t>::min()) {
+  if (has_count && parsed_count < -kMaxSRandMemberNegativeCount) {
     return protocol::Response::Error(kOutOfRangeError);
   }
 

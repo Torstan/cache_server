@@ -37,9 +37,8 @@ std::optional<cache::RedisObjectType> ParseTypeFilter(std::string_view text) {
   return std::nullopt;
 }
 
-std::optional<std::string> ParseOptions(CommandArgsView args,
-                                        cache::CacheEngine& engine,
-                                        ScanOptions* options) {
+const char* ParseOptions(CommandArgsView args, cache::CacheEngine& engine,
+                         ScanOptions* options) {
   if (!ParseNonNegativeSize(args[1], &options->cursor)) return kIntegerError;
   if (options->cursor >= engine.SlotCount()) return "ERR invalid cursor";
 
@@ -60,7 +59,7 @@ std::optional<std::string> ParseOptions(CommandArgsView args,
       return kSyntaxError;
     }
   }
-  return std::nullopt;
+  return nullptr;
 }
 
 }  // namespace
@@ -74,8 +73,8 @@ protocol::Response ExecuteScan(
     CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
     const std::function<bool(std::size_t)>& can_read) {
   ScanOptions options;
-  if (auto error = ParseOptions(args, engine, &options)) {
-    return protocol::Response::Error(*error);
+  if (const char* error = ParseOptions(args, engine, &options)) {
+    return protocol::Response::Error(error);
   }
 
   std::vector<protocol::Response> keys;

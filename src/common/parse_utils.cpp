@@ -11,21 +11,18 @@
 
 namespace common {
 
-bool ParseInt64(std::string_view text, std::int64_t* out) {
+namespace {
+template <typename T>
+bool ParseInt(std::string_view text, T* out) {
   if (text.empty()) return false;
-  const char* begin = text.data();
-  const char* end = begin + text.size();
-  const auto res = std::from_chars(begin, end, *out);
+  const char* end = text.data() + text.size();
+  const auto res = std::from_chars(text.data(), end, *out);
   return res.ec == std::errc() && res.ptr == end;
 }
+}  // namespace
 
-bool ParseUint64(std::string_view text, std::uint64_t* out) {
-  if (text.empty()) return false;
-  const char* begin = text.data();
-  const char* end = begin + text.size();
-  const auto res = std::from_chars(begin, end, *out);
-  return res.ec == std::errc() && res.ptr == end;
-}
+bool ParseInt64(std::string_view text, std::int64_t* out) { return ParseInt(text, out); }
+bool ParseUint64(std::string_view text, std::uint64_t* out) { return ParseInt(text, out); }
 
 bool ParseFiniteDouble(std::string_view text, double* out) {
   if (text.empty() || std::isspace(static_cast<unsigned char>(text.front()))) {

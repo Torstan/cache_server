@@ -839,3 +839,42 @@ CACHE_TEST(ZSetScientificNotationScoresDoNotTruncateExponentZero) {
   test::Require(small.type == protocol::ResponseType::kBulkString && std::stod(small.text) == 1.5e-10,
                 "ZSCORE preserves 1.5e-10");
 }
+
+CACHE_TEST(SRandMemberRejectsHugeNegativeCountWithoutCrashing) {
+  cache::CacheEngine engine;
+  command::CommandDispatcher dispatcher;
+  auto run = [&](std::initializer_list<std::string_view> args) {
+    return dispatcher.Execute(std::vector<std::string_view>(args), engine, 1000);
+  };
+  RequireInteger(run({"SADD", "s", "a", "b"}), 2, "seed set");
+  auto res = run({"SRANDMEMBER", "s", "-9223372036854775807"});
+  test::Require(res.type == protocol::ResponseType::kError,
+                "huge negative SRANDMEMBER returns error instead of throwing");
+}
+
+CACHE_TEST(SPopEmptyingSetLogsDelInsteadOfSrem) {
+  cache::CacheEngine engine;
+  command::CommandDispatcher dispatcher;
+  auto run = [&](std::initializer_list<std::string_view> args) {
+    return dispatcher.Execute(std::vector<std::string_view>(args), engine, 1000);
+  };
+  RequireInteger(run({"SADD", "s", "a", "b", "c"}), 3, "seed set");
+  auto res = run({"SPOP", "s", "5"});
+  test::Require(res.type == protocol::ResponseType::kArray && res.elements.size() == 3,
+                "SPOP pops all members");
+  auto logs = engine.SlotForKey("s").CopyLogsAfter(1, 10);
+  test::Require(logs.size() == 1 && logs[0].args == std::vector<std::string>{"DEL", "s"},
+                "SPOP emptying set logs compact DEL instead of listing all members");
+}
+
+CACHE_TEST(ZRangeByLexRejectsWithScores) {
+  cache::CacheEngine engine;
+  command::CommandDispatcher dispatcher;
+  auto run = [&](std::initializer_list<std::string_view> args) {
+    return dispatcher.Execute(std::vector<std::string_view>(args), engine, 1000);
+  };
+  RequireInteger(run({"ZADD", "z", "0", "a", "0", "b"}), 2, "seed zset");
+  auto res = run({"ZRANGE", "z", "-", "+", "BYLEX", "WITHSCORES"});
+  test::Require(res.type == protocol::ResponseType::kError,
+                "ZRANGE BYLEX WITHSCORES returns syntax error");
+}

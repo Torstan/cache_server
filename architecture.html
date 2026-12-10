@@ -326,7 +326,7 @@
         </div>
         <div>
           <h3>日志记录实际变更</h3>
-          <p>日志用于复制重放，保存在内存；通过 <code>HashSlot::MutateKey</code> 仅在开启日志且写入确实生效时延迟构造。<code>SPOP</code> 在槽内确定弹出的成员，再记录对应的 <code>SREM</code>。多键 <code>DEL</code> 为每个成功删除的键写一条日志。</p>
+          <p>日志用于复制重放，保存在内存；通过 <code>HashSlot::MutateKey</code> 仅在开启日志且写入确实生效时延迟构造。<code>SPOP</code> 在槽内确定弹出的成员，弹空时记 <code>DEL</code>，否则记录对应的 <code>SREM</code>。多键 <code>DEL</code> 为每个成功删除的键写一条日志。</p>
         </div>
       </div>
       <figure>

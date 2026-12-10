@@ -88,7 +88,6 @@ bool SlaveReplicator::ApplyRecord(const cache::BinlogRecord& record,
 
 bool SlaveReplicator::ApplySnapshot(const Frame& frame) {
   auto& state = slots_[frame.slot_id];
-  state.state = SlotState::kSnapshotting;
   auto map = DecodeSnapshotPayload(frame.snapshot_payload);
   bool valid = map.has_value();
   if (map) map->ForEach([&](const cache::PackedString& key, const cache::RedisObject&) {
@@ -116,9 +115,12 @@ protocol::Response SlaveReplicator::ExecuteReadViews(
     const std::vector<std::string_view>& args, std::uint64_t now, bool enabled) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!engine_) return protocol::Response::Error("TRYAGAIN replica is unavailable");
-  if (!args.empty() && dispatcher_.IsWriteCommand(args[0]))
-    return protocol::Response::Error("READONLY replica does not accept writes");
-  if (!enabled) return protocol::Response::Error("READONLY replica reads are disabled");
+  if (!enabled) {
+    if (!args.empty() && dispatcher_.IsWriteCommand(args[0])) {
+      return protocol::Response::Error("READONLY replica does not accept writes");
+    }
+    return protocol::Response::Error("READONLY replica reads are disabled");
+  }
   return dispatcher_.ExecuteReadOnly(args, *engine_, now, [&](std::size_t slot) {
     return slot < slots_.size() && slots_[slot].state == SlotState::kOnline;
   });
@@ -128,7 +130,6 @@ bool SlaveReplicator::CanReadSlot(std::size_t slot) const {
   std::lock_guard<std::mutex> lock(mutex_);
   return slot < slots_.size() && slots_[slot].state == SlotState::kOnline;
 }
-std::size_t SlaveReplicator::SlotCount() const { return slots_.size(); }
 std::string SlaveReplicator::CurrentSessionId() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return session_id_;

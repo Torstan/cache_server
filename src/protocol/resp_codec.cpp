@@ -10,9 +10,21 @@ namespace {
 
 constexpr std::size_t kMaxRetainedStreamBytes = 64 * 1024;
 
-const char* FindLf(const char* begin, const char* end) noexcept {
-  return static_cast<const char*>(
-      std::memchr(begin, '\n', static_cast<std::size_t>(end - begin)));
+redis::RespStatus ReadCrlfLine(std::string_view input, std::size_t start,
+                               std::string_view* line_out, std::size_t* next_pos_out,
+                               const char** error_out) noexcept {
+  const char* data = input.data();
+  const char* lf = static_cast<const char*>(
+      std::memchr(data + start, '\n', input.size() - start));
+  if (lf == nullptr) return redis::RespStatus::kNeedMore;
+  const std::size_t lf_idx = static_cast<std::size_t>(lf - data);
+  if (lf_idx < start + 1 || data[lf_idx - 1] != '\r') {
+    *error_out = "expected CRLF";
+    return redis::RespStatus::kError;
+  }
+  *line_out = std::string_view(data + start, lf_idx - start - 1);
+  *next_pos_out = lf_idx + 1;
+  return redis::RespStatus::kOk;
 }
 
 redis::RespStatus ParseBulkElement(std::string_view input, std::size_t pos,
@@ -25,16 +37,12 @@ redis::RespStatus ParseBulkElement(std::string_view input, std::size_t pos,
     *error_out = "expected RESP array of bulk strings";
     return redis::RespStatus::kError;
   }
-  const char* data = input.data();
-  const char* end = data + input.size();
-  const char* lf = FindLf(data + pos + 1, end);
-  if (lf == nullptr) return redis::RespStatus::kNeedMore;
-  const std::size_t lf_idx = static_cast<std::size_t>(lf - data);
-  if (lf_idx < pos + 2 || data[lf_idx - 1] != '\r') {
-    *error_out = "expected CRLF";
-    return redis::RespStatus::kError;
+  std::string_view len_str;
+  std::size_t body = 0;
+  if (const auto st = ReadCrlfLine(input, pos + 1, &len_str, &body, error_out);
+      st != redis::RespStatus::kOk) {
+    return st;
   }
-  const std::string_view len_str(data + pos + 1, lf_idx - (pos + 1) - 1);
   if (len_str == "-1") {
     *error_out = "expected RESP array of bulk strings";
     return redis::RespStatus::kError;
@@ -49,66 +57,49 @@ redis::RespStatus ParseBulkElement(std::string_view input, std::size_t pos,
     *error_out = "bulk length limit";
     return redis::RespStatus::kError;
   }
-  const std::size_t body = lf_idx + 1;
   const std::size_t avail = input.size() - body;
   if (bulk_len > avail || avail - static_cast<std::size_t>(bulk_len) < 2) {
     return redis::RespStatus::kNeedMore;
   }
   const std::size_t trailer = body + static_cast<std::size_t>(bulk_len);
-  if (data[trailer] != '\r' || data[trailer + 1] != '\n') {
+  if (input[trailer] != '\r' || input[trailer + 1] != '\n') {
     *error_out = "invalid bulk trailer";
     return redis::RespStatus::kError;
   }
-  *text_out = std::string_view(data + body, static_cast<std::size_t>(bulk_len));
+  *text_out = input.substr(body, static_cast<std::size_t>(bulk_len));
   *next_pos_out = trailer + 2;
   return redis::RespStatus::kOk;
 }
 
-template <typename OnSize, typename OnElement>
-redis::RespStatus ParseFlatBulkArray(
-    std::string_view input, redis::RespLimits limits,
-    const std::function<bool(std::string_view, std::size_t)>& accept,
-    OnSize&& on_size, OnElement&& on_element, std::size_t* consumed_out,
-    std::size_t* count_out, const char** error_out) {
-  *consumed_out = 0;
-  *count_out = 0;
-  *error_out = "";
-  if (input.empty()) return redis::RespStatus::kNeedMore;
+BulkArrayResult ParseFlatBulkArray(
+    std::string_view input, std::vector<std::string_view>* out,
+    redis::RespLimits limits,
+    const std::function<bool(std::string_view, std::size_t)>& accept) {
+  out->clear();
+  if (input.empty()) return {redis::RespStatus::kNeedMore, 0, ""};
   if (input[0] != '*') {
-    *error_out = "invalid command array length";
-    return redis::RespStatus::kError;
+    return {redis::RespStatus::kError, 0, "invalid command array length"};
   }
-  const char* data = input.data();
-  const char* end = data + input.size();
-  const char* lf = FindLf(data + 1, end);
-  if (lf == nullptr) return redis::RespStatus::kNeedMore;
-  const std::size_t lf_idx = static_cast<std::size_t>(lf - data);
-  if (lf_idx < 2 || data[lf_idx - 1] != '\r') {
-    *error_out = "expected CRLF";
-    return redis::RespStatus::kError;
+  std::string_view count_str;
+  std::size_t pos = 0;
+  const char* error = "";
+  if (const auto st = ReadCrlfLine(input, 1, &count_str, &pos, &error);
+      st != redis::RespStatus::kOk) {
+    return {st, 0, error};
   }
   std::uint64_t count = 0;
-  if (!common::ParseUint64(std::string_view(data + 1, lf_idx - 2), &count) ||
-      count > limits.max_array_elements) {
-    *error_out = "invalid command array length";
-    return redis::RespStatus::kError;
+  if (!common::ParseUint64(count_str, &count) || count > limits.max_array_elements) {
+    return {redis::RespStatus::kError, 0, "invalid command array length"};
   }
-  std::size_t pos = lf_idx + 1;
-  if (count == 0) {
-    on_size(0);
-    *consumed_out = pos;
-    *count_out = 0;
-    return redis::RespStatus::kOk;
-  }
+  if (count == 0) return {redis::RespStatus::kOk, pos, ""};
 
   std::string_view first;
   std::size_t next_pos = pos;
   const redis::RespStatus first_st = ParseBulkElement(
-      input, pos, limits.max_bulk_bytes, &first, &next_pos, error_out);
-  if (first_st != redis::RespStatus::kOk) return first_st;
+      input, pos, limits.max_bulk_bytes, &first, &next_pos, &error);
+  if (first_st != redis::RespStatus::kOk) return {first_st, 0, error};
   if (accept && !accept(first, static_cast<std::size_t>(count))) {
-    *error_out = "command array length or name rejected";
-    return redis::RespStatus::kError;
+    return {redis::RespStatus::kError, 0, "command array length or name rejected"};
   }
   pos = next_pos;
 
@@ -117,51 +108,33 @@ redis::RespStatus ParseFlatBulkArray(
   // while still parsing small arrays immediately so short invalid trailing
   // elements (e.g. "$-1\r\n", ":1\r\n") return kError instead of kNeedMore.
   if (count > 16 && count - 1 > (input.size() - pos) / 6) {
-    return redis::RespStatus::kNeedMore;
+    return {redis::RespStatus::kNeedMore, 0, ""};
   }
 
   const std::size_t elem_count = static_cast<std::size_t>(count);
-  on_size(elem_count);
-  on_element(0, first);
+  out->reserve(elem_count);
+  out->push_back(first);
   for (std::size_t i = 1; i < elem_count; ++i) {
     std::string_view elem;
     const redis::RespStatus st = ParseBulkElement(
-        input, pos, limits.max_bulk_bytes, &elem, &next_pos, error_out);
-    if (st != redis::RespStatus::kOk) return st;
-    on_element(i, elem);
+        input, pos, limits.max_bulk_bytes, &elem, &next_pos, &error);
+    if (st != redis::RespStatus::kOk) {
+      out->clear();
+      return {st, 0, error};
+    }
+    out->push_back(elem);
     pos = next_pos;
   }
-  *consumed_out = pos;
-  *count_out = elem_count;
-  return redis::RespStatus::kOk;
+  return {redis::RespStatus::kOk, pos, ""};
 }
 
 }  // namespace
 
 BulkArrayResult UnpackBulkArray(
-    std::string_view input, std::vector<redis::RespValue>* scratch,
+    std::string_view input, std::vector<std::string_view>* out,
     redis::RespLimits limits,
     const std::function<bool(std::string_view, std::size_t)>& accept) {
-  std::size_t consumed = 0;
-  std::size_t count = 0;
-  const char* error = "";
-  const redis::RespStatus st = ParseFlatBulkArray(
-      input, limits, accept,
-      [scratch](std::size_t n) { scratch->resize(n); },
-      [scratch](std::size_t i, std::string_view text) {
-        redis::RespValue& slot = (*scratch)[i];
-        slot.type = redis::RespType::kBulkString;
-        slot.text = text;
-        slot.integer = 0;
-        slot.elements = nullptr;
-        slot.element_count = 0;
-      },
-      &consumed, &count, &error);
-  if (st != redis::RespStatus::kOk) {
-    return {st, 0, nullptr, 0, error};
-  }
-  return {redis::RespStatus::kOk, consumed, count > 0 ? scratch->data() : nullptr,
-          count, ""};
+  return ParseFlatBulkArray(input, out, limits, accept);
 }
 
 RespCodec::RespCodec(std::size_t max_stream_bytes, std::size_t max_bulk_bytes,
@@ -200,45 +173,28 @@ bool RespCodec::NextCommandViews(
   if (protocol_error_) return false;
   const std::string_view unread(stream_.data() + read_offset_,
                                 stream_.size() - read_offset_);
-  std::size_t consumed = 0;
-  std::size_t count = 0;
-  const char* error = "";
-  const redis::RespStatus st = ParseFlatBulkArray(
-      unread, limits_, accept,
-      [args_out](std::size_t n) { args_out->reserve(n); },
-      [args_out](std::size_t, std::string_view text) { args_out->push_back(text); },
-      &consumed, &count, &error);
-  if (st == redis::RespStatus::kNeedMore) {
-    args_out->clear();
-    return false;
-  }
-  if (st != redis::RespStatus::kOk) {
-    args_out->clear();
+  const BulkArrayResult res = ParseFlatBulkArray(unread, args_out, limits_, accept);
+  if (res.status == redis::RespStatus::kNeedMore) return false;
+  if (res.status != redis::RespStatus::kOk) {
     protocol_error_ = true;
-    protocol_error_text_ = error;
+    protocol_error_text_ = res.error;
     return false;
   }
-  read_offset_ += consumed;
+  read_offset_ += res.consumed;
   return true;
 }
 
 void RespCodec::Compact() {
-  if (read_offset_ == 0) {
-    if (stream_.empty() && stream_.capacity() > kMaxRetainedStreamBytes) {
-      std::string().swap(stream_);
-    }
-    return;
-  }
   if (read_offset_ >= stream_.size()) {
     stream_.clear();
     read_offset_ = 0;
-    if (stream_.capacity() > kMaxRetainedStreamBytes) {
-      std::string().swap(stream_);
-    }
-    return;
+  } else if (read_offset_ > 0) {
+    stream_.erase(0, read_offset_);
+    read_offset_ = 0;
   }
-  stream_.erase(0, read_offset_);
-  read_offset_ = 0;
+  if (stream_.empty() && stream_.capacity() > kMaxRetainedStreamBytes) {
+    std::string().swap(stream_);
+  }
 }
 
 std::optional<CommandArgs> RespCodec::NextCommand(

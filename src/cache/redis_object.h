@@ -22,10 +22,7 @@ using immutable_container::ImtSet;
 using immutable_container::PackedString;
 using immutable_container::PackedStringLess;
 
-enum class Status { kOk, kNotFound, kWrongType, kInvalidArgument };
-
 struct WriteResult {
-  Status status = Status::kOk;
   bool changed = false;
   bool created = false;
   std::uint64_t seq = 0;
@@ -77,8 +74,6 @@ class RedisObject {
     deadline_us_ = deadline_us;
     return std::move(*this);
   }
-  RedisObject ClearDeadline() const& { return WithDeadline(0); }
-  RedisObject ClearDeadline() && noexcept { return std::move(*this).WithDeadline(0); }
 
   const PackedString* StringValue() const { return std::get_if<PackedString>(&value_); }
   const HashValue* Hash() const { return std::get_if<HashValue>(&value_); }

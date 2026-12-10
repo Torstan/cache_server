@@ -25,22 +25,6 @@ class CacheEngine {
       const std::function<void(const PackedString&, const RedisObject&)>& visitor) const {
     SlotById(slot_id).ForEachLiveObject(now_us, visitor);
   }
-  WriteResult Set(std::string_view key, RedisObject obj, BinlogRecord record,
-                  std::uint64_t now_us) {
-    return SlotForKey(key).Set(key, std::move(obj), std::move(record), now_us);
-  }
-  WriteResult Update(
-      std::string_view key,
-      std::function<std::optional<RedisObject>(std::optional<RedisObject>)> updater,
-      BinlogRecord record, std::uint64_t now_us) {
-    return SlotForKey(key).Update(key, std::move(updater), std::move(record), now_us);
-  }
-  WriteResult Mutate(
-      std::string_view key,
-      std::function<MutationResult(std::optional<RedisObject>)> mutator,
-      BinlogRecord record, std::uint64_t now_us) {
-    return SlotForKey(key).Mutate(key, std::move(mutator), std::move(record), now_us);
-  }
   template <typename Mutator, typename RecordBuilder>
   WriteResult MutateKey(std::string_view key, Mutator&& mutator,
                         RecordBuilder&& build_record, std::uint64_t now_us) {

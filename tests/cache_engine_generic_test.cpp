@@ -19,16 +19,26 @@ cache::BinlogRecord MakeRecord(std::vector<std::string> args) {
   return record;
 }
 
+cache::WriteResult PutObject(cache::CacheEngine& engine, std::string_view key,
+                             cache::RedisObject obj, std::vector<std::string> args,
+                             std::uint64_t now_us) {
+  return engine.MutateKey(
+      key,
+      [&](const cache::RedisObject*) {
+        return cache::MutationResult{true, std::move(obj)};
+      },
+      [&]() { return MakeRecord(std::move(args)); }, now_us);
+}
+
 }  // namespace
 
 CACHE_TEST(GenericSetAndGet) {
   cache::CacheEngine engine;
   const std::uint64_t now = 1'000'000;
 
-  auto r = engine.Set("k", cache::RedisObject::MakeString("v"),
-                      MakeRecord({"SET", "k", "v"}),
-                      now);
-  test::Require(r.status == cache::Status::kOk, "set ok");
+  auto r = PutObject(engine, "k", cache::RedisObject::MakeString("v"),
+                     {"SET", "k", "v"}, now);
+  test::Require(r.changed, "set changed");
   test::Require(r.created, "created");
 
   auto obj = engine.Get("k", now);
@@ -48,11 +58,13 @@ CACHE_TEST(GenericUpdateCreates) {
   cache::CacheEngine engine;
   const std::uint64_t now = 1'000'000;
 
-  auto r = engine.Update("k", [](std::optional<cache::RedisObject> existing)
-      -> std::optional<cache::RedisObject> {
-    test::Require(!existing.has_value(), "no existing");
-    return cache::RedisObject::MakeString("new");
-  }, MakeRecord({"SET", "k", "new"}), now);
+  auto r = engine.MutateKey(
+      "k",
+      [](const cache::RedisObject* existing) -> cache::MutationResult {
+        test::Require(existing == nullptr, "no existing");
+        return {true, cache::RedisObject::MakeString("new")};
+      },
+      []() { return MakeRecord({"SET", "k", "new"}); }, now);
 
   test::Require(r.created, "created");
   auto obj = engine.Get("k", now);
@@ -64,14 +76,16 @@ CACHE_TEST(GenericUpdateCreates) {
 CACHE_TEST(GenericUpdateModifies) {
   cache::CacheEngine engine;
   const std::uint64_t now = 1'000'000;
-  engine.Set("k", cache::RedisObject::MakeString("old"),
-             MakeRecord({"SET", "k", "old"}), now);
+  PutObject(engine, "k", cache::RedisObject::MakeString("old"),
+            {"SET", "k", "old"}, now);
 
-  auto r = engine.Update("k", [](std::optional<cache::RedisObject> existing)
-      -> std::optional<cache::RedisObject> {
-    test::Require(existing.has_value(), "has existing");
-    return cache::RedisObject::MakeString("new");
-  }, MakeRecord({"SET", "k", "new"}), now);
+  auto r = engine.MutateKey(
+      "k",
+      [](const cache::RedisObject* existing) -> cache::MutationResult {
+        test::Require(existing != nullptr, "has existing");
+        return {true, cache::RedisObject::MakeString("new")};
+      },
+      []() { return MakeRecord({"SET", "k", "new"}); }, now);
 
   test::Require(!r.created, "not created");
   auto obj = engine.Get("k", now);
@@ -83,17 +97,18 @@ CACHE_TEST(GenericUpdateModifies) {
 CACHE_TEST(GenericUpdateCancels) {
   cache::CacheEngine engine;
   const std::uint64_t now = 1'000'000;
-  engine.Set("k", cache::RedisObject::MakeString("v"),
-             MakeRecord({"SET", "k", "v"}), now);
+  PutObject(engine, "k", cache::RedisObject::MakeString("v"),
+            {"SET", "k", "v"}, now);
   const std::size_t before_logs =
       engine.SlotForKey("k").CopyLogsAfter(0, 10).size();
 
-  auto r = engine.Update("k", [](std::optional<cache::RedisObject>)
-      -> std::optional<cache::RedisObject> {
-    return std::nullopt;
-  }, MakeRecord({"SET", "k", "ignored"}), now);
+  auto r = engine.MutateKey(
+      "k",
+      [](const cache::RedisObject*) -> cache::MutationResult {
+        return {false, std::nullopt};
+      },
+      []() { return MakeRecord({"SET", "k", "ignored"}); }, now);
 
-  test::Require(r.status == cache::Status::kOk, "cancelled cleanly");
   test::Require(!r.changed, "not changed");
   const std::size_t after_logs =
       engine.SlotForKey("k").CopyLogsAfter(0, 10).size();
@@ -103,56 +118,56 @@ CACHE_TEST(GenericUpdateCancels) {
 CACHE_TEST(GenericMutateDeletesExistingKey) {
   cache::CacheEngine engine;
   const std::uint64_t now = 10;
-  engine.Set("k", cache::RedisObject::MakeString("v"),
-             MakeRecord({"SET", "k", "v"}), now);
+  PutObject(engine, "k", cache::RedisObject::MakeString("v"),
+            {"SET", "k", "v"}, now);
 
-  auto result = engine.Mutate(
+  auto result = engine.MutateKey(
       "k",
-      [](std::optional<cache::RedisObject>) {
+      [](const cache::RedisObject*) {
         return cache::MutationResult{true, std::nullopt};
       },
-      MakeRecord({"CUSTOMDEL", "k"}), now);
+      []() { return MakeRecord({"CUSTOMDEL", "k"}); }, now);
 
-  test::Require(result.changed, "Mutate delete changes key");
-  test::Require(!engine.Get("k", now).has_value(), "Mutate deletes key");
+  test::Require(result.changed, "MutateKey delete changes key");
+  test::Require(!engine.Get("k", now).has_value(), "MutateKey deletes key");
 }
 
 CACHE_TEST(GenericMutateNoOpDoesNotAppendLog) {
   cache::CacheEngine engine;
   const std::uint64_t now = 10;
 
-  auto result = engine.Mutate(
+  auto result = engine.MutateKey(
       "missing",
-      [](std::optional<cache::RedisObject>) {
+      [](const cache::RedisObject*) {
         return cache::MutationResult{false, std::nullopt};
       },
-      MakeRecord({"NOOP", "missing"}), now);
+      []() { return MakeRecord({"NOOP", "missing"}); }, now);
 
-  test::Require(!result.changed, "Mutate no-op reports unchanged");
+  test::Require(!result.changed, "MutateKey no-op reports unchanged");
   test::Require(engine.SlotForKey("missing").CopyLogsAfter(0, 10).empty(),
-                "Mutate no-op does not append binlog");
+                "MutateKey no-op does not append binlog");
 }
 
 CACHE_TEST(GenericMutateDeleteExpiredKeyIsNoOp) {
   cache::CacheEngine engine;
   const std::uint64_t now = 10;
-  engine.Set("k", cache::RedisObject::MakeString("v").WithDeadline(now + 1),
-             MakeRecord({"SET", "k", "v"}), now);
+  PutObject(engine, "k", cache::RedisObject::MakeString("v").WithDeadline(now + 1),
+            {"SET", "k", "v"}, now);
   const std::size_t before_logs =
       engine.SlotForKey("k").CopyLogsAfter(0, 10).size();
 
-  auto result = engine.Mutate(
+  auto result = engine.MutateKey(
       "k",
-      [](std::optional<cache::RedisObject> existing) {
-        test::Require(!existing.has_value(),
+      [](const cache::RedisObject* existing) {
+        test::Require(existing == nullptr,
                       "expired object is not passed to mutator");
         return cache::MutationResult{true, std::nullopt};
       },
-      MakeRecord({"CUSTOMDEL", "k"}), now + 2);
+      []() { return MakeRecord({"CUSTOMDEL", "k"}); }, now + 2);
 
-  test::Require(!result.changed, "Mutate delete expired key is unchanged");
+  test::Require(!result.changed, "MutateKey delete expired key is unchanged");
   const std::size_t after_logs =
       engine.SlotForKey("k").CopyLogsAfter(0, 10).size();
   test::Require(after_logs == before_logs,
-                "Mutate delete expired key does not append binlog");
+                "MutateKey delete expired key does not append binlog");
 }

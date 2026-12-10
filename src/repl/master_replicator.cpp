@@ -58,8 +58,13 @@ std::string MasterReplicator::OnHelloUnlocked(const Frame& hello) {
     slot.acked_seq = replica->reset ? 0 : item.second;
     slot.sent_seq = slot.acked_seq;
     const auto published = engine_->SlotById(item.first).Snapshot().published_seq;
-    slot.need_snapshot = slot.sent_seq > published || !HasBacklog(item.first, slot.sent_seq + 1);
-    if (slot.sent_seq > published) slot.acked_seq = slot.sent_seq = 0;
+    if (slot.sent_seq == published) {
+      slot.need_snapshot = false;
+    } else {
+      slot.need_snapshot =
+          slot.sent_seq > published || !HasBacklog(item.first, slot.sent_seq + 1);
+      if (slot.sent_seq > published) slot.acked_seq = slot.sent_seq = 0;
+    }
   }
   return replica->session_id;
 }
@@ -109,7 +114,8 @@ std::vector<Frame> MasterReplicator::BuildFrames(
     auto& slot = engine_->SlotById(slot_id);
     auto target = slot.Snapshot().published_seq;
     if (!full && frames.size() < max_frames) {
-      if (state.need_snapshot || !HasBacklog(slot_id, state.sent_seq + 1)) {
+      if (state.need_snapshot ||
+          (state.sent_seq != target && !HasBacklog(slot_id, state.sent_seq + 1))) {
         auto frame = BuildSnapshotFrame(replica, slot_id);
         const auto bytes = frame.snapshot_payload.size();
         if (!fits(bytes)) {
@@ -122,7 +128,7 @@ std::vector<Frame> MasterReplicator::BuildFrames(
           state.need_snapshot = false;
           frames.push_back(std::move(frame));
         }
-      } else {
+      } else if (state.sent_seq < target) {
         auto logs = slot.CopyLogsAfter(state.sent_seq,
                                       std::min<std::size_t>(128, max_frames - frames.size()),
                                       kMaxBatchPayloadBytes - payload_bytes);
@@ -189,9 +195,7 @@ void MasterReplicator::CollectGarbage() {
     for (const ReplicaSession& replica : replicas_) {
       min_ack = std::min(min_ack, replica.slots[slot_id].acked_seq);
     }
-    if (min_ack != std::numeric_limits<std::uint64_t>::max()) {
-      engine_->SlotById(slot_id).AckLogsThrough(min_ack);
-    }
+    if (min_ack > 0) engine_->SlotById(slot_id).AckLogsThrough(min_ack);
   }
 }
 
@@ -210,7 +214,8 @@ void MasterReplicator::EnforceBudget() {
        slot_id < engine_->SlotCount() && total > global_binlog_budget_bytes_;
        ++slot_id) {
     auto& slot = engine_->SlotById(slot_id);
-    const auto through = slot.MaxRetainedLogSeq();
+    const auto through = slot.RetainedLogSeqRange().second;
+    if (through == 0) continue;
     const auto removed = slot.AckLogsThroughAndCountBytes(through);
     total -= std::min(total, removed);
     for (auto& replica : replicas_) {

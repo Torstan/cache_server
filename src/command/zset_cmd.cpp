@@ -51,7 +51,6 @@ struct ZAddInput {
   std::string_view member;
 };
 
-enum class ZAddParseStatus { kOk, kSyntax, kInvalidFloat };
 enum class RangeMode { kRank, kScore, kLex };
 
 struct ZRangeOptions {
@@ -174,8 +173,8 @@ protocol::Response SliceToResponse(const std::vector<ZEntryView>& entries,
   return protocol::Response::Array(std::move(elements));
 }
 
-ZAddParseStatus ParseZAddArgs(CommandArgsView args, ZAddOptions* options,
-                              std::vector<ZAddInput>* inputs) {
+const char* ParseZAddArgs(CommandArgsView args, ZAddOptions* options,
+                          std::vector<ZAddInput>* inputs) {
   auto set_flag = [](bool& flag) {
     if (flag) return false;
     flag = true;
@@ -192,25 +191,25 @@ ZAddParseStatus ParseZAddArgs(CommandArgsView args, ZAddOptions* options,
     else if (opt == "CH") ok = set_flag(options->ch);
     else if (opt == "INCR") ok = set_flag(options->incr);
     else break;
-    if (!ok) return ZAddParseStatus::kSyntax;
+    if (!ok) return kSyntaxError;
   }
 
   if ((options->nx && (options->xx || options->gt || options->lt)) ||
       (options->gt && options->lt)) {
-    return ZAddParseStatus::kSyntax;
+    return kSyntaxError;
   }
   const std::size_t remaining = args.size() - index;
   if (remaining < 2 || remaining % 2 != 0 || (options->incr && remaining != 2)) {
-    return ZAddParseStatus::kSyntax;
+    return kSyntaxError;
   }
   inputs->clear();
   inputs->reserve(remaining / 2);
   for (; index < args.size(); index += 2) {
     double score = 0.0;
-    if (!ParseFiniteScore(args[index], &score)) return ZAddParseStatus::kInvalidFloat;
+    if (!ParseFiniteScore(args[index], &score)) return kInvalidFloatError;
     inputs->push_back(ZAddInput{score, args[index + 1]});
   }
-  return ZAddParseStatus::kOk;
+  return nullptr;
 }
 
 protocol::Response IncrementZSetMember(CommandArgsView args,
@@ -225,16 +224,12 @@ protocol::Response IncrementZSetMember(CommandArgsView args,
   engine.MutateKey(
       key,
       [&](const cache::RedisObject* existing) -> cache::MutationResult {
-        static const cache::ZSetValue kEmptyZSet;
-        const cache::ZSetValue* current = &kEmptyZSet;
         std::uint64_t deadline_us = 0;
-        if (existing != nullptr) {
-          current = existing->ZSet();
-          if (existing->Type() != cache::RedisObjectType::kZSet || current == nullptr) {
-            error = kWrongTypeError;
-            return {false, std::nullopt};
-          }
-          deadline_us = existing->DeadlineUs();
+        const auto* current = CurrentOrEmpty<cache::ZSetValue, cache::RedisObjectType::kZSet>(
+            existing, &cache::RedisObject::ZSet, &deadline_us);
+        if (current == nullptr) {
+          error = kWrongTypeError;
+          return {false, std::nullopt};
         }
         const double* found = current->FindAs(member);
         const bool exists = found != nullptr;
@@ -291,7 +286,8 @@ bool ParseZRangeOptions(CommandArgsView args, ZRangeOptions* options) {
       return false;
     }
   }
-  return !(options->has_limit && options->mode == RangeMode::kRank);
+  return !(options->has_limit && options->mode == RangeMode::kRank) &&
+         !(options->with_scores && options->mode == RangeMode::kLex);
 }
 
 protocol::Response RankResponse(cache::CacheEngine& engine, std::uint64_t now_us,
@@ -320,10 +316,8 @@ protocol::Response ExecZAdd(CommandArgsView args, cache::CacheEngine& engine,
                             std::uint64_t now_us) {
   ZAddOptions options;
   std::vector<ZAddInput> inputs;
-  const ZAddParseStatus status = ParseZAddArgs(args, &options, &inputs);
-  if (status == ZAddParseStatus::kSyntax) return protocol::Response::Error(kSyntaxError);
-  if (status == ZAddParseStatus::kInvalidFloat) {
-    return protocol::Response::Error(kInvalidFloatError);
+  if (const char* err = ParseZAddArgs(args, &options, &inputs)) {
+    return protocol::Response::Error(err);
   }
   if (options.incr) {
     return IncrementZSetMember(args, engine, now_us, args[1], inputs[0].score,
@@ -347,16 +341,12 @@ protocol::Response ExecZAdd(CommandArgsView args, cache::CacheEngine& engine,
   engine.MutateKey(
       args[1],
       [&](const cache::RedisObject* existing) -> cache::MutationResult {
-        static const cache::ZSetValue kEmptyZSet;
-        const cache::ZSetValue* current = &kEmptyZSet;
         std::uint64_t deadline_us = 0;
-        if (existing != nullptr) {
-          current = existing->ZSet();
-          if (existing->Type() != cache::RedisObjectType::kZSet || current == nullptr) {
-            wrong_type = true;
-            return {false, std::nullopt};
-          }
-          deadline_us = existing->DeadlineUs();
+        const auto* current = CurrentOrEmpty<cache::ZSetValue, cache::RedisObjectType::kZSet>(
+            existing, &cache::RedisObject::ZSet, &deadline_us);
+        if (current == nullptr) {
+          wrong_type = true;
+          return {false, std::nullopt};
         }
         if (filter_existing) {
           if (!current->Empty()) {
@@ -404,11 +394,8 @@ protocol::Response ExecZAdd(CommandArgsView args, cache::CacheEngine& engine,
                 ? std::move(*single_next)
                 : (updates.size() == 1
                        ? current->SetView(updates[0].first, updates[0].second)
-                       : (updates.empty()
-                              ? *current
-                              : current->SetBatchViews(
-                                    updates.size(),
-                                    [&](std::size_t i) { return updates[i]; })));
+                       : current->SetBatchViews(
+                             updates.size(), [&](std::size_t i) { return updates[i]; }));
         return {true,
                 WithOptionalDeadline(cache::RedisObject::MakeZSet(std::move(next)),
                                      deadline_us)};
@@ -434,18 +421,13 @@ protocol::Response ExecZScore(CommandArgsView args, cache::CacheEngine& engine,
 protocol::Response ExecZRem(CommandArgsView args, cache::CacheEngine& engine,
                             std::uint64_t now_us) {
   return EraseCollectionMembers<cache::RedisObjectType::kZSet>(
-      args, engine, now_us, "ZREM", &cache::RedisObject::ZSet,
-      &cache::RedisObject::MakeZSet);
+      args, engine, now_us, &cache::RedisObject::ZSet, &cache::RedisObject::MakeZSet);
 }
 
 protocol::Response ExecZCard(CommandArgsView args, cache::CacheEngine& engine,
                              std::uint64_t now_us) {
-  return ReadTyped<cache::RedisObjectType::kZSet>(
-      engine, args[1], now_us, &cache::RedisObject::ZSet,
-      [](const cache::ZSetValue* zset) {
-        return protocol::Response::Integer(
-            zset ? static_cast<std::int64_t>(zset->Size()) : 0);
-      });
+  return CollectionSize<cache::RedisObjectType::kZSet>(
+      args, engine, now_us, &cache::RedisObject::ZSet);
 }
 
 protocol::Response ExecZRank(CommandArgsView args, cache::CacheEngine& engine,
@@ -521,16 +503,9 @@ protocol::Response ExecZRange(CommandArgsView args, cache::CacheEngine& engine,
         std::vector<ZEntryView> entries;
         if (options.mode == RangeMode::kRank) {
           entries.reserve(zset->Size());
-          zset->ForEachView(
-              [&](std::string_view m, double s) { entries.push_back({m, s}); });
+          zset->ForEachView([&](std::string_view m, double s) { entries.push_back({m, s}); });
           std::sort(entries.begin(), entries.end(), ByScore);
-          if (options.rev) std::reverse(entries.begin(), entries.end());
-          const auto [begin, end] =
-              ClampRankRange(entries.size(), rank_start, rank_stop);
-          return SliceToResponse(entries, begin, end, options.with_scores);
-        }
-
-        if (options.mode == RangeMode::kScore) {
+        } else if (options.mode == RangeMode::kScore) {
           zset->ForEachView([&](std::string_view m, double s) {
             if (ScoreInRange(s, score_lower, score_upper)) entries.push_back({m, s});
           });
@@ -540,15 +515,15 @@ protocol::Response ExecZRange(CommandArgsView args, cache::CacheEngine& engine,
             if (LexInRange(m, lex_lower, lex_upper)) entries.push_back({m, s});
           });
           std::sort(entries.begin(), entries.end(),
-                    [](const ZEntryView& a, const ZEntryView& b) {
-                      return a.member < b.member;
-                    });
+                    [](const ZEntryView& a, const ZEntryView& b) { return a.member < b.member; });
         }
         if (options.rev) std::reverse(entries.begin(), entries.end());
         const auto [begin, end] =
-            options.has_limit
-                ? ClampLimitRange(entries.size(), options.offset, options.count)
-                : std::pair<std::size_t, std::size_t>{0, entries.size()};
+            options.mode == RangeMode::kRank
+                ? ClampRankRange(entries.size(), rank_start, rank_stop)
+                : (options.has_limit
+                       ? ClampLimitRange(entries.size(), options.offset, options.count)
+                       : std::pair<std::size_t, std::size_t>{0, entries.size()});
         return SliceToResponse(entries, begin, end, options.with_scores);
       });
 }

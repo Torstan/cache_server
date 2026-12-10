@@ -18,16 +18,14 @@ struct CommandArgs {
 struct BulkArrayResult {
   redis::RespStatus status = redis::RespStatus::kError;
   std::size_t consumed = 0;
-  const redis::RespValue* elements = nullptr;
-  std::size_t count = 0;
   const char* error = "";
 };
 
 // Unpacks one top-level RESP array of bulk strings into zero-copy views backed
-// by `input` and `scratch`. Optional `accept` runs once the first element
-// arrives, before sizing `scratch` to the full array.
+// by `input`. Optional `accept` runs once the first element arrives, before
+// sizing `out` to the full array.
 BulkArrayResult UnpackBulkArray(
-    std::string_view input, std::vector<redis::RespValue>* scratch,
+    std::string_view input, std::vector<std::string_view>* out,
     redis::RespLimits limits,
     const std::function<bool(std::string_view, std::size_t)>& accept = {});
 

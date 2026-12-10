@@ -16,7 +16,7 @@ namespace repl {
 // entire command, so readiness, data and sequence cannot change mid-read.
 class SlaveReplicator {
  public:
-  enum class SlotState { kOffline, kSnapshotting, kCatchingUp, kOnline };
+  enum class SlotState { kOffline, kCatchingUp, kOnline };
   explicit SlaveReplicator(cache::CacheEngine* engine);
   bool EnqueueFrame(Frame frame);
   protocol::Response ExecuteRead(const std::vector<std::string>& args,
@@ -24,7 +24,6 @@ class SlaveReplicator {
   protocol::Response ExecuteReadViews(const std::vector<std::string_view>& args,
                                       std::uint64_t now_us, bool reads_enabled);
   bool CanReadSlot(std::size_t slot_id) const;
-  std::size_t SlotCount() const;
   std::string CurrentSessionId() const;
   std::vector<std::pair<std::size_t, std::uint64_t>> Positions() const;
 

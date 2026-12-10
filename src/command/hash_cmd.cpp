@@ -12,24 +12,19 @@ namespace command {
 namespace {
 
 protocol::Response ExecHashSet(CommandArgsView args, cache::CacheEngine& engine,
-                               std::uint64_t now_us, std::string_view cmd_name,
-                               bool return_ok) {
+                               std::uint64_t now_us, bool return_ok) {
   std::int64_t added = 0;
   bool wrong_type = false;
 
   engine.MutateKey(
       args[1],
       [&](const cache::RedisObject* existing) -> cache::MutationResult {
-        static const cache::HashValue kEmptyHash;
-        const cache::HashValue* current = &kEmptyHash;
         std::uint64_t deadline_us = 0;
-        if (existing != nullptr) {
-          current = existing->Hash();
-          if (existing->Type() != cache::RedisObjectType::kHash || current == nullptr) {
-            wrong_type = true;
-            return {false, std::nullopt};
-          }
-          deadline_us = existing->DeadlineUs();
+        const auto* current = CurrentOrEmpty<cache::HashValue, cache::RedisObjectType::kHash>(
+            existing, &cache::RedisObject::Hash, &deadline_us);
+        if (current == nullptr) {
+          wrong_type = true;
+          return {false, std::nullopt};
         }
         const std::size_t before = current->Size();
         cache::HashValue next =
@@ -42,7 +37,7 @@ protocol::Response ExecHashSet(CommandArgsView args, cache::CacheEngine& engine,
         return {true, WithOptionalDeadline(cache::RedisObject::MakeHash(std::move(next)),
                                            deadline_us)};
       },
-      [&]() { return MakeRecord(cmd_name, args); }, now_us);
+      [&]() { return MakeRecord(args); }, now_us);
 
   if (wrong_type) return protocol::Response::Error(kWrongTypeError);
   return return_ok ? protocol::Response::SimpleString("OK")
@@ -71,12 +66,12 @@ protocol::Response CollectHash(CommandArgsView args, cache::CacheEngine& engine,
 
 protocol::Response ExecHSet(CommandArgsView args, cache::CacheEngine& engine,
                             std::uint64_t now_us) {
-  return ExecHashSet(args, engine, now_us, "HSET", false);
+  return ExecHashSet(args, engine, now_us, false);
 }
 
 protocol::Response ExecHMSet(CommandArgsView args, cache::CacheEngine& engine,
                              std::uint64_t now_us) {
-  return ExecHashSet(args, engine, now_us, "HMSET", true);
+  return ExecHashSet(args, engine, now_us, true);
 }
 
 protocol::Response ExecHGet(CommandArgsView args, cache::CacheEngine& engine,
@@ -93,27 +88,19 @@ protocol::Response ExecHGet(CommandArgsView args, cache::CacheEngine& engine,
 protocol::Response ExecHDel(CommandArgsView args, cache::CacheEngine& engine,
                             std::uint64_t now_us) {
   return EraseCollectionMembers<cache::RedisObjectType::kHash>(
-      args, engine, now_us, "HDEL", &cache::RedisObject::Hash,
-      &cache::RedisObject::MakeHash);
+      args, engine, now_us, &cache::RedisObject::Hash, &cache::RedisObject::MakeHash);
 }
 
 protocol::Response ExecHExists(CommandArgsView args, cache::CacheEngine& engine,
                                std::uint64_t now_us) {
-  return ReadTyped<cache::RedisObjectType::kHash>(
-      engine, args[1], now_us, &cache::RedisObject::Hash,
-      [&](const cache::HashValue* hash) {
-        return protocol::Response::Integer(hash && hash->ContainsAs(args[2]) ? 1 : 0);
-      });
+  return CollectionContains<cache::RedisObjectType::kHash>(
+      args, engine, now_us, &cache::RedisObject::Hash);
 }
 
 protocol::Response ExecHLen(CommandArgsView args, cache::CacheEngine& engine,
                             std::uint64_t now_us) {
-  return ReadTyped<cache::RedisObjectType::kHash>(
-      engine, args[1], now_us, &cache::RedisObject::Hash,
-      [](const cache::HashValue* hash) {
-        return protocol::Response::Integer(
-            hash ? static_cast<std::int64_t>(hash->Size()) : 0);
-      });
+  return CollectionSize<cache::RedisObjectType::kHash>(
+      args, engine, now_us, &cache::RedisObject::Hash);
 }
 
 protocol::Response ExecHStrLen(CommandArgsView args, cache::CacheEngine& engine,
@@ -181,16 +168,12 @@ protocol::Response ExecHIncrBy(CommandArgsView args, cache::CacheEngine& engine,
   engine.MutateKey(
       args[1],
       [&](const cache::RedisObject* existing) -> cache::MutationResult {
-        static const cache::HashValue kEmptyHash;
-        const cache::HashValue* current = &kEmptyHash;
         std::uint64_t deadline_us = 0;
-        if (existing != nullptr) {
-          current = existing->Hash();
-          if (existing->Type() != cache::RedisObjectType::kHash || current == nullptr) {
-            error = kWrongTypeError;
-            return {false, std::nullopt};
-          }
-          deadline_us = existing->DeadlineUs();
+        const auto* current = CurrentOrEmpty<cache::HashValue, cache::RedisObjectType::kHash>(
+            existing, &cache::RedisObject::Hash, &deadline_us);
+        if (current == nullptr) {
+          error = kWrongTypeError;
+          return {false, std::nullopt};
         }
         std::int64_t current_val = 0;
         if (const auto found = current->FindView(args[2]);
@@ -208,7 +191,7 @@ protocol::Response ExecHIncrBy(CommandArgsView args, cache::CacheEngine& engine,
                     cache::RedisObject::MakeHash(current->SetView(args[2], encoded)),
                     deadline_us)};
       },
-      [&]() { return MakeRecord("HINCRBY", args); }, now_us);
+      [&]() { return MakeRecord(args); }, now_us);
 
   return error ? protocol::Response::Error(error)
                : protocol::Response::Integer(result);

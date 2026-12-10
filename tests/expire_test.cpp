@@ -16,8 +16,12 @@ CACHE_TEST(ExpireSweeperDeletesExpiredKeysViaWritePath) {
 
   cache::BinlogRecord record;
   record.args = {"SET", "b7p", "v"};
-  engine.Set("b7p", cache::RedisObject::MakeString("v"), std::move(record),
-             now_us);
+  engine.MutateKey(
+      "b7p",
+      [](const cache::RedisObject*) {
+        return cache::MutationResult{true, cache::RedisObject::MakeString("v")};
+      },
+      [&]() { return std::move(record); }, now_us);
 
   test::Require(engine.Expire("b7p", 1, now_us), "expire succeeds");
   test::Require(common::SlotForKey("b7p") == 0, "test key is in first slot");

@@ -7,7 +7,9 @@
 #include <unistd.h>
 
 #include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 #include "conn_util/endpoint.h"
 #include "protocol/resp_codec.h"
@@ -24,13 +26,6 @@ struct ScopedFd {
 };
 
 }  // namespace
-
-Frame BuildHelloFrame(const std::string& replica_id,
-                      const std::string& previous_session_id,
-                      const SlaveReplicator& slave,
-                      std::uint64_t proto_version) {
-  return Frame::Hello(replica_id, proto_version, previous_session_id, slave.Positions());
-}
 
 bool PollReplicaOnce(const std::string& master_host, std::uint16_t master_port,
                      const std::string& replica_id, SlaveReplicator* slave) {
@@ -63,8 +58,8 @@ bool PollReplicaOnce(const std::string& master_host, std::uint16_t master_port,
   }
   if (fcntl(sock.fd, F_SETFL, flags) != 0) return false;
 
-  const std::string hello = EncodeFrame(
-      BuildHelloFrame(replica_id, slave->CurrentSessionId(), *slave, kProtocolVersion));
+  const std::string hello = EncodeFrame(Frame::Hello(
+      replica_id, kProtocolVersion, slave->CurrentSessionId(), slave->Positions()));
   timeval timeout{5, 0};
   setsockopt(sock.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
   setsockopt(sock.fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
@@ -75,8 +70,11 @@ bool PollReplicaOnce(const std::string& master_host, std::uint16_t master_port,
     sent += static_cast<std::size_t>(n);
   }
 
-  protocol::RespCodec codec(256 * 1024 * 1024, 256 * 1024 * 1024, 1'000'000);
+  constexpr std::size_t kMaxReplStreamBytes = 256 * 1024 * 1024;
+  protocol::RespCodec codec(kMaxReplStreamBytes, kMaxReplStreamBytes,
+                            kMaxReplStreamBytes / 6);
   char buffer[64 * 1024];
+  std::vector<std::string_view> args;
   bool started = false;
   for (;;) {
     const ssize_t n = read(sock.fd, buffer, sizeof(buffer));
@@ -85,8 +83,8 @@ bool PollReplicaOnce(const std::string& master_host, std::uint16_t master_port,
     if (!codec.AppendBytes(std::string_view(buffer, static_cast<std::size_t>(n)))) {
       return false;
     }
-    while (auto command = codec.NextCommand()) {
-      auto frame = DecodeFrame(command->args);
+    while (codec.NextCommandViews(&args)) {
+      auto frame = DecodeFrame(args);
       if (!frame || (!started && frame->subcmd != Subcmd::kBegin) ||
           (started && frame->subcmd == Subcmd::kBegin)) {
         return false;
@@ -97,6 +95,7 @@ bool PollReplicaOnce(const std::string& master_host, std::uint16_t master_port,
       if (done) return true;
     }
     if (codec.HasProtocolError()) return false;
+    codec.Compact();
   }
 }
 

@@ -33,10 +33,15 @@ cache::BinlogRecord MakeRecord(std::uint64_t seq, std::vector<std::string> args)
 
 void WriteString(cache::CacheEngine& engine, std::string_view key,
                  std::string_view value, std::uint64_t now_us) {
-  cache::BinlogRecord record;
-  record.args = {"SET", std::string(key), std::string(value)};
-  engine.Set(key, cache::RedisObject::MakeString(value), std::move(record),
-             now_us);
+  engine.MutateKey(
+      key,
+      [value](const cache::RedisObject*) {
+        return cache::MutationResult{true, cache::RedisObject::MakeString(value)};
+      },
+      [key, value]() {
+        return MakeRecord(0, {"SET", std::string(key), std::string(value)});
+      },
+      now_us);
 }
 
 
@@ -374,10 +379,7 @@ CACHE_TEST(ReplEndToEndCommandAgnostic) {
   repl::ReplicatorTestAccess::StartSession(replicator, "test-session");
   const std::uint64_t now_us = 1000000;
 
-  cache::BinlogRecord set_rec;
-  set_rec.args = {"SET", "key1", "value1"};
-  master_engine.Set("key1", cache::RedisObject::MakeString("value1"),
-                    std::move(set_rec), now_us);
+  WriteString(master_engine, "key1", "value1", now_us);
 
   auto logs = master_engine.SlotForKey("key1").CopyLogsAfter(0, 10);
   test::Require(logs.size() == 1, "one log entry");
@@ -842,7 +844,7 @@ CACHE_TEST(ReplicationLinkBuildsHelloFromSlaveState) {
   repl::ReplicatorTestAccess::StartSession(slave, "old-session");
 
   repl::Frame hello =
-      repl::BuildHelloFrame("replica-a", "old-session", slave, 1);
+      repl::Frame::Hello("replica-a", 1, "old-session", slave.Positions());
 
   test::Require(hello.subcmd == repl::Subcmd::kHello, "builds HELLO");
   test::RequireEqual(hello.replica_id, "replica-a", "replica id");
@@ -905,7 +907,7 @@ CACHE_TEST(ReplicaConvergesAfterInitialEmptyPoll) {
   repl::SlaveReplicator replica(&replica_engine);
 
   repl::Frame initial_hello =
-      repl::BuildHelloFrame("replica-a", replica.CurrentSessionId(), replica, 1);
+      repl::Frame::Hello("replica-a", 1, replica.CurrentSessionId(), replica.Positions());
   (void)repl::ReplicatorTestAccess::Hello(master, initial_hello);
   auto initial_frames =
       repl::ReplicatorTestAccess::Frames(master, "replica-a", master_engine.SlotCount());
@@ -921,8 +923,8 @@ CACHE_TEST(ReplicaConvergesAfterInitialEmptyPoll) {
                            master_engine, 1000);
 
   for (int poll = 0; poll < 3; ++poll) {
-    repl::Frame hello = repl::BuildHelloFrame(
-        "replica-a", replica.CurrentSessionId(), replica, 1);
+    repl::Frame hello =
+        repl::Frame::Hello("replica-a", 1, replica.CurrentSessionId(), replica.Positions());
     (void)repl::ReplicatorTestAccess::Hello(master, hello);
     for (repl::Frame& frame : repl::ReplicatorTestAccess::Frames(master,
              "replica-a", master_engine.SlotCount())) {
@@ -988,4 +990,11 @@ CACHE_TEST(MasterResetClearsOmittedPreviouslySyncedSlots) {
     if (f.subcmd == repl::Subcmd::kSnapshot && f.slot_id == slot) saw_snapshot = true;
   }
   test::Require(saw_snapshot, "reset session resends snapshot for omitted previously-synced slot");
+}
+
+CACHE_TEST(DecodeFrameRejectsHelloWithEmptyReplicaId) {
+  const std::string wire =
+      repl::EncodeFrame(repl::Frame::Hello("", repl::kProtocolVersion, "", {}));
+  test::Require(!repl::DecodeFrame(wire).has_value(),
+                "DecodeFrame rejects HELLO with empty replica_id");
 }

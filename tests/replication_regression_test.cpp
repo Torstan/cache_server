@@ -244,7 +244,12 @@ CACHE_TEST(ReplicationSnapshotBatchHasByteBudgetAndResumes) {
     if (!slots.insert(common::SlotForKey(key)).second) continue;
     cache::BinlogRecord record;
     record.args = {"SET", key, value};
-    source.Set(key, cache::RedisObject::MakeString(value), std::move(record), 1'000'000);
+    source.MutateKey(
+        key,
+        [&](const cache::RedisObject*) {
+          return cache::MutationResult{true, cache::RedisObject::MakeString(value)};
+        },
+        [&]() { return std::move(record); }, 1'000'000);
     keys.push_back(key);
   }
   master.SetGlobalBinlogBudget(0);
@@ -288,8 +293,12 @@ CACHE_TEST(ReplicationLogBatchHasByteBudgetAndResumes) {
   for (int i = 0; i < 20; ++i) {
     cache::BinlogRecord record;
     record.args = {"SET", "repeated", value};
-    source.Set("repeated", cache::RedisObject::MakeString(value),
-               std::move(record), 1'000'000);
+    source.MutateKey(
+        "repeated",
+        [&](const cache::RedisObject*) {
+          return cache::MutationResult{true, cache::RedisObject::MakeString(value)};
+        },
+        [&]() { return std::move(record); }, 1'000'000);
   }
   auto hello = repl::Frame::Hello("replica", repl::kProtocolVersion,
                                  replica.CurrentSessionId(), replica.Positions());

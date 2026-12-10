@@ -59,31 +59,25 @@ constexpr std::size_t kMaxRetainedOutBufferBytes = 64 * 1024;
 constexpr std::size_t kMaxRetainedArgsCapacity = 256;
 constexpr int kWritePollMaxTimeouts = 30;
 
-using ReadFn = ssize_t (*)(int, void*, std::size_t);
-using WriteFn = ssize_t (*)(int, const void*, std::size_t);
-
-ssize_t RawRead(int fd, void* buf, std::size_t len) {
+template <typename Fn>
+Fn ResolveSys(const char* name, Fn fallback) {
 #if defined(RTLD_NEXT)
-  static const ReadFn fn = []() {
-    auto resolved = reinterpret_cast<ReadFn>(::dlsym(RTLD_NEXT, "read"));
-    return resolved ? resolved : &::read;
-  }();
-  return fn(fd, buf, len);
+  auto resolved = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, name));
+  return resolved ? resolved : fallback;
 #else
-  return ::read(fd, buf, len);
+  (void)name;
+  return fallback;
 #endif
 }
 
-ssize_t RawWrite(int fd, const void* buf, std::size_t len) {
-#if defined(RTLD_NEXT)
-  static const WriteFn fn = []() {
-    auto resolved = reinterpret_cast<WriteFn>(::dlsym(RTLD_NEXT, "write"));
-    return resolved ? resolved : &::write;
-  }();
+ssize_t RawRead(int fd, void* buf, std::size_t len) {
+  static const auto fn = ResolveSys("read", &::read);
   return fn(fd, buf, len);
-#else
-  return ::write(fd, buf, len);
-#endif
+}
+
+ssize_t RawWrite(int fd, const void* buf, std::size_t len) {
+  static const auto fn = ResolveSys("write", &::write);
+  return fn(fd, buf, len);
 }
 
 bool IsCacheReplCommand(const std::vector<std::string_view>& args) {
@@ -91,17 +85,9 @@ bool IsCacheReplCommand(const std::vector<std::string_view>& args) {
          common::ToUpperAscii(args[0]) == "CACHE.REPL";
 }
 
-class Worker;
-
 struct Task {
   Coroutine* coroutine = nullptr;
-  Worker* worker = nullptr;
   int fd = -1;
-  cache::CacheEngine* engine = nullptr;
-  const command::CommandDispatcher* dispatcher = nullptr;
-  const ServerConfig* config = nullptr;
-  repl::SlaveReplicator* slave_replicator = nullptr;
-  repl::MasterReplicator* master_replicator = nullptr;
 };
 
 class Worker {
@@ -137,7 +123,7 @@ class Worker {
     max_coroutines_ = static_cast<std::size_t>(std::max(1, coroutine_count));
     created_coroutines_ = 0;
 
-    Coroutine* reap_coroutine = co_create([this]() { ReapFdsRoutine(this); });
+    Coroutine* reap_coroutine = co_create([this]() { ReapFdsRoutine(); });
     co_resume(reap_coroutine);
 
     ThreadWorker worker(worker_id_);
@@ -248,11 +234,20 @@ class Worker {
     return true;
   }
 
-  static bool ProcessInput(Task* task, protocol::RespCodec* codec,
-                           std::vector<std::string_view>* args,
-                           std::string* out, FdWatcher* watcher) {
-    const bool repl_master = task->master_replicator && task->config &&
-                             task->config->role == ServerRole::kMaster;
+  static void TrimScratch(std::vector<std::string_view>* args, std::string* out) {
+    args->clear();
+    if (args->capacity() > kMaxRetainedArgsCapacity) {
+      std::vector<std::string_view>().swap(*args);
+      args->reserve(16);
+    }
+    if (out->capacity() > kMaxRetainedOutBufferBytes) std::string().swap(*out);
+  }
+
+  bool ProcessInput(Task* task, protocol::RespCodec* codec,
+                    std::vector<std::string_view>* args, std::string* out,
+                    FdWatcher* watcher) {
+    const bool repl_master =
+        master_replicator_ && config_ && config_->role == ServerRole::kMaster;
     std::function<bool(std::string_view, std::size_t)> accept;
     if (repl_master) {
       accept = [](std::string_view name, std::size_t count) {
@@ -264,40 +259,34 @@ class Worker {
     while (codec->NextCommandViews(args, accept)) {
       if (args->empty()) continue;
 #if defined(__APPLE__)
-      ++task->worker->tick_commands_;
+      ++tick_commands_;
 #endif
       if (repl_master && IsCacheReplCommand(*args)) {
-        std::vector<std::string> repl_args;
-        repl_args.reserve(args->size());
-        for (std::string_view arg : *args) repl_args.emplace_back(arg);
-        auto frame = repl::DecodeFrame(repl_args);
+        auto frame = repl::DecodeFrame(*args);
         if (!frame || frame->subcmd != repl::Subcmd::kHello) {
           protocol::PackResponse(
               protocol::Response::Error("ERR invalid repl frame or version"), out);
           continue;
         }
-        auto frames = task->master_replicator->Poll(*frame, 4096);
+        auto frames = master_replicator_->Poll(*frame, 4096);
         if (!out->empty() && !WriteAll(task->fd, watcher, *out)) return false;
         out->clear();
         for (const repl::Frame& outbound : frames) {
-          if (!WriteAll(task->fd, watcher, repl::EncodeFrame(outbound))) {
-            return false;
-          }
+          if (!WriteAll(task->fd, watcher, repl::EncodeFrame(outbound))) return false;
         }
         return false;
       }
-      if (task->config && task->config->role == ServerRole::kReplica) {
+      if (config_ && config_->role == ServerRole::kReplica) {
         auto response =
-            task->slave_replicator
-                ? task->slave_replicator->ExecuteReadViews(
-                      *args, common::NowMicros(), task->config->replica_reads)
+            slave_replicator_
+                ? slave_replicator_->ExecuteReadViews(
+                      *args, common::NowMicros(), config_->replica_reads)
                 : protocol::Response::Error("TRYAGAIN replica is unavailable");
         protocol::PackResponse(response, out);
         continue;
       }
       protocol::PackResponse(
-          task->dispatcher->Execute(*args, *task->engine, common::NowMicros()),
-          out);
+          dispatcher_->Execute(*args, *engine_, common::NowMicros()), out);
     }
     if (!codec->HasProtocolError()) {
       codec->Compact();
@@ -309,29 +298,27 @@ class Worker {
     return false;
   }
 
-  static void ConnectionRoutine(Task* task) {
-    std::stack<Task*>& idle_tasks = IdleTasks();
-
+  void ConnectionRoutine(Task* task) {
     char buffer[16 * 1024];
     std::string out;
     std::vector<std::string_view> args;
     args.reserve(16);
     for (;;) {
       if (task->fd < 0) {
-        idle_tasks.push(task);
+        idle_tasks_.push(task);
         co_yield_ct();
         continue;
       }
 
-      const bool repl_listener = task->config != nullptr &&
-                                 task->config->role == ServerRole::kMaster &&
-                                 task->master_replicator != nullptr;
+      const bool repl_listener =
+          config_ != nullptr && config_->role == ServerRole::kMaster &&
+          master_replicator_ != nullptr;
       protocol::RespCodec codec(
           64 * 1024 * 1024, 64 * 1024 * 1024,
           repl_listener ? kReplicationMaxArrayElements : kClientMaxArrayElements);
       FdWatcher watcher;
 #if defined(__APPLE__)
-      ActiveConnectionGuard active_guard(&task->worker->active_connections_);
+      ActiveConnectionGuard active_guard(&active_connections_);
 #endif
       bool wait_before_read = false;
       for (;;) {
@@ -348,7 +335,7 @@ class Worker {
         const ssize_t ret = RawRead(task->fd, buffer, sizeof(buffer));
         if (ret > 0) {
 #if defined(__APPLE__)
-          ++task->worker->tick_io_events_;
+          ++tick_io_events_;
 #endif
           const bool filled = static_cast<std::size_t>(ret) == sizeof(buffer);
           if (!codec.AppendBytes(
@@ -363,17 +350,11 @@ class Worker {
 
           out.clear();
           const bool ok = ProcessInput(task, &codec, &args, &out, &watcher);
-          args.clear();
-          if (args.capacity() > kMaxRetainedArgsCapacity) {
-            std::vector<std::string_view>().swap(args);
-            args.reserve(16);
-          }
-          if (!ok || (!out.empty() && !WriteAll(task->fd, &watcher, out))) {
+          const bool write_ok = ok && (out.empty() || WriteAll(task->fd, &watcher, out));
+          TrimScratch(&args, &out);
+          if (!write_ok) {
             CloseTask(task, &watcher);
             break;
-          }
-          if (out.capacity() > kMaxRetainedOutBufferBytes) {
-            std::string().swap(out);
           }
           wait_before_read = !filled;
           continue;
@@ -389,29 +370,14 @@ class Worker {
         break;
       }
 
-      args.clear();
-      if (args.capacity() > kMaxRetainedArgsCapacity) {
-        std::vector<std::string_view>().swap(args);
-        args.reserve(16);
-      }
-      if (out.capacity() > kMaxRetainedOutBufferBytes) {
-        std::string().swap(out);
-      }
-      if (const int next_fd = task->worker->TryPopPendingFd(); next_fd >= 0) {
-        task->fd = next_fd;
-      }
+      TrimScratch(&args, &out);
+      if (const int next_fd = TryPopPendingFd(); next_fd >= 0) task->fd = next_fd;
     }
   }
 
-  static std::stack<Task*>& IdleTasks() {
-    static thread_local std::stack<Task*> idle_tasks;
-    return idle_tasks;
-  }
-
   void ReapFds() {
-    std::stack<Task*>& idle_tasks = IdleTasks();
     const std::size_t available =
-        idle_tasks.size() + (max_coroutines_ - created_coroutines_);
+        idle_tasks_.size() + (max_coroutines_ - created_coroutines_);
     if (available == 0 || !has_pending_fds_.load(std::memory_order_acquire)) {
       return;
     }
@@ -430,14 +396,13 @@ class Worker {
 
     for (int fd : ready_fds) {
       Task* task = nullptr;
-      if (!idle_tasks.empty()) {
-        task = idle_tasks.top();
-        idle_tasks.pop();
+      if (!idle_tasks_.empty()) {
+        task = idle_tasks_.top();
+        idle_tasks_.pop();
         task->fd = fd;
       } else {
-        task = new Task{nullptr, this, fd, engine_, dispatcher_, config_,
-                        slave_replicator_, master_replicator_};
-        task->coroutine = co_create([task]() { ConnectionRoutine(task); });
+        task = new Task{nullptr, fd};
+        task->coroutine = co_create([this, task]() { ConnectionRoutine(task); });
         if (task->coroutine == nullptr) {
           ::close(fd);
           delete task;
@@ -449,15 +414,12 @@ class Worker {
     }
   }
 
-  static void ReapFdsRoutine(Worker* worker) {
+  void ReapFdsRoutine() {
     FdWatcher notifier_watcher;
-    const int notifier_fd = worker->fd_notifier_.readFd();
+    const int notifier_fd = fd_notifier_.readFd();
     for (;;) {
-      worker->ReapFds();
-      const int ret = notifier_watcher.waitRead(notifier_fd, -1);
-      if (ret > 0) {
-        (void)worker->fd_notifier_.drain();
-      }
+      ReapFds();
+      if (notifier_watcher.waitRead(notifier_fd, -1) > 0) (void)fd_notifier_.drain();
     }
   }
 
@@ -478,6 +440,7 @@ class Worker {
   AdaptiveCoalescer coalescer_;
 #endif
   conn_util::FdNotifier fd_notifier_;
+  std::stack<Task*> idle_tasks_;
   std::mutex mutex_;
   std::list<int> pending_fds_;
   std::atomic<bool> has_pending_fds_{false};

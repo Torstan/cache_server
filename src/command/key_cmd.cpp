@@ -1,7 +1,5 @@
 #include "command/command_handlers.h"
 
-#include <limits>
-
 #include "command/command_util.h"
 #include "common/parse_utils.h"
 
@@ -42,10 +40,8 @@ protocol::Response ExecPTtl(CommandArgsView args, cache::CacheEngine& engine,
   const auto object = engine.Get(args[1], now_us);
   if (!object) return protocol::Response::Integer(-2);
   if (object->DeadlineUs() == 0) return protocol::Response::Integer(-1);
-  const std::uint64_t ms = (object->DeadlineUs() - now_us) / kMicrosPerMillisecond;
-  const auto max_i64 = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
   return protocol::Response::Integer(
-      static_cast<std::int64_t>(ms > max_i64 ? max_i64 : ms));
+      static_cast<std::int64_t>((object->DeadlineUs() - now_us) / kMicrosPerMillisecond));
 }
 
 protocol::Response ExecDel(CommandArgsView args, cache::CacheEngine& engine,

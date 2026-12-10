@@ -27,17 +27,6 @@ class HashSlot {
   void ForEachLiveObject(
       std::uint64_t now_us,
       const std::function<void(const PackedString&, const RedisObject&)>& visitor) const;
-  WriteResult Set(std::string_view key, RedisObject obj, BinlogRecord record,
-                  std::uint64_t now_us);
-  WriteResult Update(
-      std::string_view key,
-      std::function<std::optional<RedisObject>(std::optional<RedisObject>)> updater,
-      BinlogRecord record, std::uint64_t now_us);
-  WriteResult Mutate(
-      std::string_view key,
-      std::function<MutationResult(std::optional<RedisObject>)> mutator,
-      BinlogRecord record, std::uint64_t now_us);
-
   template <typename Mutator, typename RecordBuilder>
   WriteResult MutateKey(std::string_view key, Mutator&& mutator,
                         RecordBuilder&& build_record, std::uint64_t now_us) {
@@ -50,7 +39,7 @@ class HashSlot {
 
     MutationResult mutation = mutator(live);
     if (!mutation.changed) {
-      return WriteResult{Status::kOk, false, false, slot_seq_};
+      return WriteResult{false, false, slot_seq_};
     }
 
     const auto deadline_us = mutation.object ? mutation.object->DeadlineUs() : 0;
@@ -59,7 +48,7 @@ class HashSlot {
       next_map = current_map.SetAs(key, std::move(*mutation.object));
     } else {
       auto erased = had_existing ? current_map.EraseAs(key) : std::nullopt;
-      if (!erased) return WriteResult{Status::kOk, false, false, slot_seq_};
+      if (!erased) return WriteResult{false, false, slot_seq_};
       next_map = std::move(*erased);
     }
 
@@ -69,8 +58,7 @@ class HashSlot {
     }
     const std::uint64_t next_seq =
         CommitUnlocked(std::move(next_map), std::move(record), now_us, deadline_us);
-    return WriteResult{Status::kOk, true, !had_existing && mutation.object.has_value(),
-                       next_seq};
+    return WriteResult{true, !had_existing && mutation.object.has_value(), next_seq};
   }
 
   WriteResult Del(std::string_view key, std::uint64_t now_us);
@@ -86,11 +74,9 @@ class HashSlot {
       std::uint64_t seq, std::size_t limit,
       std::size_t max_bytes = std::numeric_limits<std::size_t>::max()) const;
   std::pair<std::uint64_t, std::uint64_t> RetainedLogSeqRange() const;
-  std::uint64_t MinRetainedLogSeq() const;
-  std::uint64_t MaxRetainedLogSeq() const;
   std::size_t RetainedLogBytes() const;
   std::size_t AckLogsThroughAndCountBytes(std::uint64_t seq);
-  void AckLogsThrough(std::uint64_t seq);
+  void AckLogsThrough(std::uint64_t seq) { (void)AckLogsThroughAndCountBytes(seq); }
 
  private:
   ObjectMap SnapshotMap() const;

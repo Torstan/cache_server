@@ -24,17 +24,13 @@ inline constexpr const char* kIntegerError =
 inline constexpr const char* kOverflowError =
     "ERR increment or decrement would overflow";
 
-inline cache::BinlogRecord MakeRecord(std::string_view command,
-                                      const std::vector<std::string_view>& args) {
+inline cache::BinlogRecord MakeRecord(const std::vector<std::string_view>& args) {
   cache::BinlogRecord record;
+  if (args.empty()) return record;
   record.args.reserve(args.size());
-  record.args.push_back(common::ToUpperAscii(command));
+  record.args.push_back(common::ToUpperAscii(args[0]));
   for (std::size_t i = 1; i < args.size(); ++i) record.args.emplace_back(args[i]);
   return record;
-}
-
-inline cache::BinlogRecord MakeRecord(const std::vector<std::string_view>& args) {
-  return args.empty() ? cache::BinlogRecord{} : MakeRecord(args[0], args);
 }
 
 inline cache::RedisObject WithOptionalDeadline(cache::RedisObject object,
@@ -57,7 +53,7 @@ template <cache::RedisObjectType Expected, typename Getter, typename Fn>
 protocol::Response ReadTyped(cache::CacheEngine& engine, std::string_view key,
                              std::uint64_t now_us, Getter getter, Fn&& fn) {
   const auto obj = engine.Get(key, now_us);
-  if (!obj) return fn(nullptr);
+  if (!obj) return fn(static_cast<decltype(((*obj).*getter)())>(nullptr));
   const auto* value = ((*obj).*getter)();
   if (obj->Type() != Expected || value == nullptr) {
     return protocol::Response::Error(kWrongTypeError);
@@ -65,11 +61,39 @@ protocol::Response ReadTyped(cache::CacheEngine& engine, std::string_view key,
   return fn(value);
 }
 
+template <cache::RedisObjectType Expected, typename Getter>
+protocol::Response CollectionSize(const std::vector<std::string_view>& args,
+                                  cache::CacheEngine& engine,
+                                  std::uint64_t now_us, Getter getter) {
+  return ReadTyped<Expected>(engine, args[1], now_us, getter, [](const auto* col) {
+    return protocol::Response::Integer(col ? static_cast<std::int64_t>(col->Size()) : 0);
+  });
+}
+
+template <cache::RedisObjectType Expected, typename Getter>
+protocol::Response CollectionContains(const std::vector<std::string_view>& args,
+                                      cache::CacheEngine& engine,
+                                      std::uint64_t now_us, Getter getter) {
+  return ReadTyped<Expected>(engine, args[1], now_us, getter, [&](const auto* col) {
+    return protocol::Response::Integer(col && col->ContainsAs(args[2]) ? 1 : 0);
+  });
+}
+
+template <typename Value, cache::RedisObjectType Expected, typename Getter>
+const Value* CurrentOrEmpty(const cache::RedisObject* existing, Getter getter,
+                            std::uint64_t* deadline_us) {
+  static const Value kEmpty;
+  if (existing == nullptr) return &kEmpty;
+  const Value* current = ((*existing).*getter)();
+  if (existing->Type() != Expected || current == nullptr) return nullptr;
+  *deadline_us = existing->DeadlineUs();
+  return current;
+}
+
 template <cache::RedisObjectType Expected, typename Getter, typename Maker>
 protocol::Response EraseCollectionMembers(
     const std::vector<std::string_view>& args, cache::CacheEngine& engine,
-    std::uint64_t now_us, std::string_view command_name, Getter getter,
-    Maker maker) {
+    std::uint64_t now_us, Getter getter, Maker maker) {
   std::int64_t removed = 0;
   bool wrong_type = false;
   engine.MutateKey(
@@ -87,7 +111,7 @@ protocol::Response EraseCollectionMembers(
         if (next.Empty()) return {true, std::nullopt};
         return {true, WithOptionalDeadline(maker(std::move(next)), existing->DeadlineUs())};
       },
-      [&]() { return MakeRecord(command_name, args); }, now_us);
+      [&]() { return MakeRecord(args); }, now_us);
   return wrong_type ? protocol::Response::Error(kWrongTypeError)
                     : protocol::Response::Integer(removed);
 }

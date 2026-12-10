@@ -27,9 +27,12 @@ CACHE_TEST(HashSlotPublishesWriteAndBinlogAtomically) {
   cache::BinlogRecord record;
   record.args = {"SET", "key", "value"};
 
-  cache::WriteResult result = slot.Set(
-      "key", cache::RedisObject::MakeString("value"), std::move(record),
-      now_us);
+  cache::WriteResult result = slot.MutateKey(
+      "key",
+      [](const cache::RedisObject*) {
+        return cache::MutationResult{true, cache::RedisObject::MakeString("value")};
+      },
+      [&]() { return std::move(record); }, now_us);
   test::Require(result.changed, "SET changes slot");
   test::Require(result.seq == 1, "first write seq is 1");
 
@@ -54,8 +57,12 @@ CACHE_TEST(HashSlotInstallsReplicaSnapshotAndAdvancesSeq) {
 
   cache::BinlogRecord initial;
   initial.args = {"SET", "old", "value"};
-  slot.Set("old", cache::RedisObject::MakeString("value"), std::move(initial),
-           now_us);
+  slot.MutateKey(
+      "old",
+      [](const cache::RedisObject*) {
+        return cache::MutationResult{true, cache::RedisObject::MakeString("value")};
+      },
+      [&]() { return std::move(initial); }, now_us);
 
   cache::ObjectMap snapshot_map;
   snapshot_map =
@@ -138,11 +145,17 @@ CACHE_TEST(HashSlotExposesRetainedLogStats) {
   cache::BinlogRecord record;
   record.args = {"SET", "k", "v"};
 
-  slot.Set("k", cache::RedisObject::MakeString("v"), std::move(record), 1000);
+  slot.MutateKey(
+      "k",
+      [](const cache::RedisObject*) {
+        return cache::MutationResult{true, cache::RedisObject::MakeString("v")};
+      },
+      [&]() { return std::move(record); }, 1000);
 
   test::Require(slot.RetainedLogBytes() > 0, "slot reports retained bytes");
-  test::Require(slot.MinRetainedLogSeq() == 1, "slot reports min retained seq");
-  test::Require(slot.MaxRetainedLogSeq() == 1, "slot reports max retained seq");
+  const auto [min_seq, max_seq] = slot.RetainedLogSeqRange();
+  test::Require(min_seq == 1, "slot reports min retained seq");
+  test::Require(max_seq == 1, "slot reports max retained seq");
 
   const std::size_t removed = slot.AckLogsThroughAndCountBytes(1);
   test::Require(removed > 0, "slot trim reports removed bytes");
@@ -153,13 +166,23 @@ CACHE_TEST(HashSlotSetOverwritingExpiredKeyReportsCreated) {
   cache::HashSlot slot;
   cache::BinlogRecord r1;
   r1.args = {"SET", "k", "v1"};
-  auto first = slot.Set("k", cache::RedisObject::MakeString("v1").WithDeadline(200),
-                        std::move(r1), 100);
+  auto first = slot.MutateKey(
+      "k",
+      [](const cache::RedisObject*) {
+        return cache::MutationResult{true,
+                                     cache::RedisObject::MakeString("v1").WithDeadline(200)};
+      },
+      [&]() { return std::move(r1); }, 100);
   test::Require(first.created, "initial set reports created");
 
   cache::BinlogRecord r2;
   r2.args = {"SET", "k", "v2"};
-  auto second = slot.Set("k", cache::RedisObject::MakeString("v2"), std::move(r2), 300);
+  auto second = slot.MutateKey(
+      "k",
+      [](const cache::RedisObject*) {
+        return cache::MutationResult{true, cache::RedisObject::MakeString("v2")};
+      },
+      [&]() { return std::move(r2); }, 300);
   test::Require(second.created, "overwriting expired key reports created");
 }
 
