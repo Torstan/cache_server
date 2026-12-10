@@ -799,3 +799,19 @@ CACHE_TEST(CollectionCommandsPreserveDuplicatesAndByteOrderAcrossPromotion) {
   RequireBulk(run({"ZINCRBY", "z-nx", "2.5", "m-member-long-12345"}), "5.5",
               "ZINCRBY updates long member via view");
 }
+
+CACHE_TEST(ZSetScientificNotationScoresDoNotTruncateExponentZero) {
+  cache::CacheEngine engine;
+  command::CommandDispatcher dispatcher;
+  auto run = [&](std::initializer_list<std::string_view> args) {
+    return dispatcher.Execute(std::vector<std::string_view>(args), engine, 1000);
+  };
+  RequireInteger(run({"ZADD", "zs", "1.5e20", "big", "1.5e-10", "small"}), 2,
+                 "ZADD scientific scores");
+  auto big = run({"ZSCORE", "zs", "big"});
+  test::Require(big.type == protocol::ResponseType::kBulkString && std::stod(big.text) == 1.5e20,
+                "ZSCORE preserves 1.5e20");
+  auto small = run({"ZSCORE", "zs", "small"});
+  test::Require(small.type == protocol::ResponseType::kBulkString && std::stod(small.text) == 1.5e-10,
+                "ZSCORE preserves 1.5e-10");
+}

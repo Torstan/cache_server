@@ -1,291 +1,144 @@
-#include "command/set_cmd.h"
+#include "command/command_handlers.h"
 
 #include <algorithm>
 #include <cstdint>
-#include <functional>
 #include <limits>
 #include <random>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
-#include "cache/binlog.h"
-#include "cache/redis_object.h"
+#include "command/command_util.h"
 #include "common/parse_utils.h"
 
 namespace command {
 namespace {
 
-constexpr const char* kWrongTypeError =
-    "WRONGTYPE Operation against a key holding the wrong kind of value";
-constexpr const char* kIntegerError =
-    "ERR value is not an integer or out of range";
 constexpr const char* kOutOfRangeError = "ERR value is out of range";
-
-cache::BinlogRecord MakeRecord(
-    std::string_view command, const std::vector<std::string_view>& args) {
-  cache::BinlogRecord record;
-  record.args.reserve(args.size());
-  record.args.push_back(common::ToUpperAscii(command));
-  for (std::size_t i = 1; i < args.size(); ++i) {
-    record.args.emplace_back(args[i]);
-  }
-  return record;
-}
-
-std::vector<protocol::Response> MembersToResponses(
-    const std::vector<cache::PackedString>& members) {
-  std::vector<protocol::Response> values;
-  values.reserve(members.size());
-  for (const cache::PackedString& member : members) {
-    values.push_back(protocol::Response::BulkString(member.ToString()));
-  }
-  return values;
-}
 
 std::mt19937_64& RandomEngine() {
   static thread_local std::mt19937_64 engine(std::random_device{}());
   return engine;
 }
 
-std::vector<cache::PackedString> PickUniqueMembers(
-    std::vector<cache::PackedString> members, std::size_t count) {
-  std::shuffle(members.begin(), members.end(), RandomEngine());
-  if (count < members.size()) {
-    members.resize(count);
-  }
-  return members;
+std::vector<std::string_view> CollectViews(const cache::SetValue& set) {
+  std::vector<std::string_view> views;
+  views.reserve(set.Size());
+  set.ForEachView([&](std::string_view m) { views.push_back(m); });
+  return views;
 }
 
-std::vector<cache::PackedString> PickMembersWithReplacement(
-    const std::vector<cache::PackedString>& members, std::size_t count) {
-  std::vector<cache::PackedString> picked;
-  if (members.empty() || count == 0) {
-    return picked;
+void PickUniqueViews(std::vector<std::string_view>& views, std::size_t count) {
+  const std::size_t n = views.size();
+  const std::size_t k = std::min(count, n);
+  auto& rng = RandomEngine();
+  for (std::size_t i = 0; i < k; ++i) {
+    std::uniform_int_distribution<std::size_t> dist(i, n - 1);
+    std::swap(views[i], views[dist(rng)]);
   }
-
-  picked.reserve(count);
-  std::uniform_int_distribution<std::size_t> dist(0, members.size() - 1);
-  for (std::size_t i = 0; i < count; ++i) {
-    picked.push_back(members[dist(RandomEngine())]);
-  }
-  return picked;
-}
-
-protocol::Response ReadSet(
-    cache::CacheEngine& engine, std::string_view key, std::uint64_t now_us,
-    const std::function<protocol::Response(const cache::SetValue*)>& reader) {
-  auto obj = engine.Get(key, now_us);
-  if (!obj) {
-    return reader(nullptr);
-  }
-  if (obj->Type() != cache::RedisObjectType::kSet) {
-    return protocol::Response::Error(kWrongTypeError);
-  }
-  const cache::SetValue* set = obj->Set();
-  if (set == nullptr) {
-    return protocol::Response::Error(kWrongTypeError);
-  }
-  return reader(set);
+  views.resize(k);
 }
 
 }  // namespace
 
-std::optional<std::string> SAddCmd::CheckArity(
-    const std::vector<std::string_view>& args) const {
-  if (args.size() < 3) {
-    return "ERR wrong number of arguments for 'sadd' command";
-  }
-  return std::nullopt;
-}
-
-protocol::Response SAddCmd::ExecCmd(
-    const std::vector<std::string_view>& args, cache::CacheEngine& engine,
-    std::uint64_t now_us) const {
-  std::string_view key = args[1];
+protocol::Response ExecSAdd(CommandArgsView args, cache::CacheEngine& engine,
+                            std::uint64_t now_us) {
   std::int64_t added_count = 0;
   bool wrong_type = false;
-  cache::BinlogRecord record = MakeRecord("SADD", args);
 
   engine.Update(
-      key,
+      args[1],
       [&](std::optional<cache::RedisObject> existing)
           -> std::optional<cache::RedisObject> {
         cache::SetValue set;
         std::uint64_t deadline_us = 0;
         if (existing) {
-          const cache::SetValue* existing_set = existing->Set();
-          if (existing->Type() != cache::RedisObjectType::kSet ||
-              existing_set == nullptr) {
+          const cache::SetValue* current = existing->Set();
+          if (existing->Type() != cache::RedisObjectType::kSet || current == nullptr) {
             wrong_type = true;
             return std::nullopt;
           }
-          set = *existing_set;
+          set = *current;
           deadline_us = existing->DeadlineUs();
         }
         const std::size_t before = set.Size();
         if (args.size() == 3) {
           if (auto next = set.InsertView(args[2])) set = std::move(*next);
         } else {
-          set = set.InsertBatchViews(args.size() - 2, [&](std::size_t i) { return args[2 + i]; });
+          set = set.InsertBatchViews(args.size() - 2,
+                                     [&](std::size_t i) { return args[2 + i]; });
         }
         added_count = static_cast<std::int64_t>(set.Size() - before);
-        if (added_count == 0) {
-          return std::nullopt;
-        }
-        cache::RedisObject obj = cache::RedisObject::MakeSet(std::move(set));
-        return deadline_us ? obj.WithDeadline(deadline_us) : obj;
+        if (added_count == 0) return std::nullopt;
+        return WithOptionalDeadline(cache::RedisObject::MakeSet(std::move(set)),
+                                    deadline_us);
       },
-      std::move(record), now_us);
+      MakeRecord("SADD", args), now_us);
 
-  if (wrong_type) {
-    return protocol::Response::Error(kWrongTypeError);
-  }
-  return protocol::Response::Integer(added_count);
+  return wrong_type ? protocol::Response::Error(kWrongTypeError)
+                    : protocol::Response::Integer(added_count);
 }
 
-std::optional<std::string> SIsMemberCmd::CheckArity(
-    const std::vector<std::string_view>& args) const {
-  if (args.size() != 3) {
-    return "ERR wrong number of arguments for 'sismember' command";
-  }
-  return std::nullopt;
+protocol::Response ExecSIsMember(CommandArgsView args, cache::CacheEngine& engine,
+                                 std::uint64_t now_us) {
+  return ReadTyped<cache::RedisObjectType::kSet>(
+      engine, args[1], now_us, &cache::RedisObject::Set,
+      [&](const cache::SetValue* set) {
+        return protocol::Response::Integer(set && set->ContainsAs(args[2]) ? 1 : 0);
+      });
 }
 
-protocol::Response SIsMemberCmd::ExecCmd(
-    const std::vector<std::string_view>& args, cache::CacheEngine& engine,
-    std::uint64_t now_us) const {
-  return ReadSet(engine, args[1], now_us, [&](const cache::SetValue* set) {
-    bool is_member = set != nullptr && set->ContainsAs(args[2]);
-    return protocol::Response::Integer(is_member ? 1 : 0);
-  });
+protocol::Response ExecSRem(CommandArgsView args, cache::CacheEngine& engine,
+                            std::uint64_t now_us) {
+  return EraseCollectionMembers<cache::RedisObjectType::kSet>(
+      args, engine, now_us, "SREM", &cache::RedisObject::Set,
+      &cache::RedisObject::MakeSet);
 }
 
-std::optional<std::string> SRemCmd::CheckArity(
-    const std::vector<std::string_view>& args) const {
-  if (args.size() < 3) {
-    return "ERR wrong number of arguments for 'srem' command";
-  }
-  return std::nullopt;
+protocol::Response ExecSCard(CommandArgsView args, cache::CacheEngine& engine,
+                             std::uint64_t now_us) {
+  return ReadTyped<cache::RedisObjectType::kSet>(
+      engine, args[1], now_us, &cache::RedisObject::Set,
+      [](const cache::SetValue* set) {
+        return protocol::Response::Integer(
+            set ? static_cast<std::int64_t>(set->Size()) : 0);
+      });
 }
 
-protocol::Response SRemCmd::ExecCmd(
-    const std::vector<std::string_view>& args, cache::CacheEngine& engine,
-    std::uint64_t now_us) const {
-  std::int64_t removed_count = 0;
-  bool wrong_type = false;
-  cache::BinlogRecord record = MakeRecord("SREM", args);
-
-  engine.Mutate(
-      args[1],
-      [&](std::optional<cache::RedisObject> existing)
-          -> cache::MutationResult {
-        if (!existing) {
-          return cache::MutationResult{false, std::nullopt};
+protocol::Response ExecSMembers(CommandArgsView args, cache::CacheEngine& engine,
+                                std::uint64_t now_us) {
+  return ReadTyped<cache::RedisObjectType::kSet>(
+      engine, args[1], now_us, &cache::RedisObject::Set,
+      [](const cache::SetValue* set) {
+        std::vector<protocol::Response> values;
+        if (set) {
+          values.reserve(set->Size());
+          set->ForEachView([&](std::string_view m) {
+            values.push_back(protocol::Response::BulkString(m));
+          });
         }
-        const cache::SetValue* existing_set = existing->Set();
-        if (existing->Type() != cache::RedisObjectType::kSet ||
-            existing_set == nullptr) {
-          wrong_type = true;
-          return cache::MutationResult{false, std::nullopt};
+        return protocol::Response::Array(std::move(values));
+      });
+}
+
+protocol::Response ExecSMIsMember(CommandArgsView args, cache::CacheEngine& engine,
+                                  std::uint64_t now_us) {
+  return ReadTyped<cache::RedisObjectType::kSet>(
+      engine, args[1], now_us, &cache::RedisObject::Set,
+      [&](const cache::SetValue* set) {
+        std::vector<protocol::Response> flags;
+        flags.reserve(args.size() - 2);
+        for (std::size_t i = 2; i < args.size(); ++i) {
+          flags.push_back(
+              protocol::Response::Integer(set && set->ContainsAs(args[i]) ? 1 : 0));
         }
-
-        auto next = existing_set->EraseBatch(args.begin() + 2, args.end());
-        removed_count = static_cast<std::int64_t>(existing_set->Size() - next.Size());
-        if (removed_count == 0) {
-          return cache::MutationResult{false, std::nullopt};
-        }
-        if (next.Empty()) {
-          return cache::MutationResult{true, std::nullopt};
-        }
-        cache::RedisObject obj = cache::RedisObject::MakeSet(std::move(next));
-        return cache::MutationResult{
-            true,
-            existing->DeadlineUs() ? obj.WithDeadline(existing->DeadlineUs())
-                                   : obj};
-      },
-      std::move(record), now_us);
-
-  if (wrong_type) {
-    return protocol::Response::Error(kWrongTypeError);
-  }
-  return protocol::Response::Integer(removed_count);
+        return protocol::Response::Array(std::move(flags));
+      });
 }
 
-std::optional<std::string> SCardCmd::CheckArity(
-    const std::vector<std::string_view>& args) const {
-  if (args.size() != 2) {
-    return "ERR wrong number of arguments for 'scard' command";
-  }
-  return std::nullopt;
-}
-
-protocol::Response SCardCmd::ExecCmd(
-    const std::vector<std::string_view>& args, cache::CacheEngine& engine,
-    std::uint64_t now_us) const {
-  return ReadSet(engine, args[1], now_us, [](const cache::SetValue* set) {
-    return protocol::Response::Integer(
-        set == nullptr ? 0 : static_cast<std::int64_t>(set->Size()));
-  });
-}
-
-std::optional<std::string> SMembersCmd::CheckArity(
-    const std::vector<std::string_view>& args) const {
-  if (args.size() != 2) {
-    return "ERR wrong number of arguments for 'smembers' command";
-  }
-  return std::nullopt;
-}
-
-protocol::Response SMembersCmd::ExecCmd(
-    const std::vector<std::string_view>& args, cache::CacheEngine& engine,
-    std::uint64_t now_us) const {
-  return ReadSet(engine, args[1], now_us, [](const cache::SetValue* set) {
-    if (set == nullptr) {
-      return protocol::Response::Array({});
-    }
-    std::vector<protocol::Response> values;
-    values.reserve(set->Size());
-    set->ForEachView([&](std::string_view member) {
-      values.push_back(protocol::Response::BulkString(member));
-    });
-    return protocol::Response::Array(std::move(values));
-  });
-}
-
-std::optional<std::string> SMIsMemberCmd::CheckArity(
-    const std::vector<std::string_view>& args) const {
-  if (args.size() < 3) {
-    return "ERR wrong number of arguments for 'smismember' command";
-  }
-  return std::nullopt;
-}
-
-protocol::Response SMIsMemberCmd::ExecCmd(
-    const std::vector<std::string_view>& args, cache::CacheEngine& engine,
-    std::uint64_t now_us) const {
-  return ReadSet(engine, args[1], now_us, [&](const cache::SetValue* set) {
-    std::vector<protocol::Response> flags;
-    flags.reserve(args.size() - 2);
-    for (std::size_t i = 2; i < args.size(); ++i) {
-      bool is_member = set != nullptr && set->ContainsAs(args[i]);
-      flags.push_back(protocol::Response::Integer(is_member ? 1 : 0));
-    }
-    return protocol::Response::Array(std::move(flags));
-  });
-}
-
-std::optional<std::string> SPopCmd::CheckArity(
-    const std::vector<std::string_view>& args) const {
-  if (args.size() != 2 && args.size() != 3) {
-    return "ERR wrong number of arguments for 'spop' command";
-  }
-  return std::nullopt;
-}
-
-protocol::Response SPopCmd::ExecCmd(
-    const std::vector<std::string_view>& args, cache::CacheEngine& engine,
-    std::uint64_t now_us) const {
+protocol::Response ExecSPop(CommandArgsView args, cache::CacheEngine& engine,
+                            std::uint64_t now_us) {
   const bool has_count = args.size() == 3;
   std::int64_t parsed_count = 1;
   if (has_count) {
@@ -293,78 +146,59 @@ protocol::Response SPopCmd::ExecCmd(
       return protocol::Response::Error(kIntegerError);
     }
     if (parsed_count == 0) {
-      return ReadSet(
-          engine, args[1], now_us, [](const cache::SetValue* /*set*/) {
-            return protocol::Response::Array({});
-          });
+      return ReadTyped<cache::RedisObjectType::kSet>(
+          engine, args[1], now_us, &cache::RedisObject::Set,
+          [](const cache::SetValue*) { return protocol::Response::Array({}); });
     }
   }
 
   bool wrong_type = false;
-  std::vector<cache::PackedString> picked;
-  cache::BinlogRecord record = MakeRecord("SPOP", args);
+  std::vector<std::string> picked;
 
   engine.Mutate(
       args[1],
-      [&](std::optional<cache::RedisObject> existing)
-          -> cache::MutationResult {
-        if (!existing) {
-          return cache::MutationResult{false, std::nullopt};
-        }
-        const cache::SetValue* existing_set = existing->Set();
-        if (existing->Type() != cache::RedisObjectType::kSet ||
-            existing_set == nullptr) {
+      [&](std::optional<cache::RedisObject> existing) -> cache::MutationResult {
+        if (!existing) return {false, std::nullopt};
+        const cache::SetValue* current = existing->Set();
+        if (existing->Type() != cache::RedisObjectType::kSet || current == nullptr) {
           wrong_type = true;
-          return cache::MutationResult{false, std::nullopt};
+          return {false, std::nullopt};
         }
+        auto views = CollectViews(*current);
+        if (views.empty()) return {false, std::nullopt};
 
-        std::vector<cache::PackedString> members = existing_set->ToVector();
-        if (members.empty()) {
-          return cache::MutationResult{false, std::nullopt};
-        }
-
-        const std::size_t requested =
-            has_count ? static_cast<std::size_t>(parsed_count) : std::size_t{1};
-        picked = PickUniqueMembers(std::move(members), requested);
-
+        PickUniqueViews(views, has_count ? static_cast<std::size_t>(parsed_count) : 1);
+        picked.reserve(views.size());
         cache::BinlogRecord removal;
-        removal.args = {"SREM", std::string(args[1])};
-        for (const auto& member : picked) removal.args.push_back(member.ToString());
-        auto next = existing_set->EraseBatch(picked.begin(), picked.end());
-        if (next.Empty()) {
-          return cache::MutationResult{true, std::nullopt, std::move(removal)};
+        removal.args.reserve(views.size() + 2);
+        removal.args.push_back("SREM");
+        removal.args.emplace_back(args[1]);
+        for (std::string_view m : views) {
+          picked.emplace_back(m);
+          removal.args.emplace_back(m);
         }
-        cache::RedisObject obj = cache::RedisObject::MakeSet(std::move(next));
-        return cache::MutationResult{
-            true,
-            existing->DeadlineUs() ? obj.WithDeadline(existing->DeadlineUs())
-                                   : obj, std::move(removal)};
+        auto next = current->EraseBatch(views.begin(), views.end());
+        if (next.Empty()) return {true, std::nullopt, std::move(removal)};
+        return {true,
+                WithOptionalDeadline(cache::RedisObject::MakeSet(std::move(next)),
+                                     existing->DeadlineUs()),
+                std::move(removal)};
       },
-      std::move(record), now_us);
+      cache::BinlogRecord{}, now_us);
 
-  if (wrong_type) {
-    return protocol::Response::Error(kWrongTypeError);
+  if (wrong_type) return protocol::Response::Error(kWrongTypeError);
+  if (!has_count) {
+    return picked.empty() ? protocol::Response::NullBulk()
+                          : protocol::Response::BulkString(std::move(picked.front()));
   }
-  if (has_count) {
-    return protocol::Response::Array(MembersToResponses(picked));
-  }
-  if (picked.empty()) {
-    return protocol::Response::NullBulk();
-  }
-  return protocol::Response::BulkString(picked.front().ToString());
+  std::vector<protocol::Response> values;
+  values.reserve(picked.size());
+  for (auto& m : picked) values.push_back(protocol::Response::BulkString(std::move(m)));
+  return protocol::Response::Array(std::move(values));
 }
 
-std::optional<std::string> SRandMemberCmd::CheckArity(
-    const std::vector<std::string_view>& args) const {
-  if (args.size() != 2 && args.size() != 3) {
-    return "ERR wrong number of arguments for 'srandmember' command";
-  }
-  return std::nullopt;
-}
-
-protocol::Response SRandMemberCmd::ExecCmd(
-    const std::vector<std::string_view>& args, cache::CacheEngine& engine,
-    std::uint64_t now_us) const {
+protocol::Response ExecSRandMember(CommandArgsView args, cache::CacheEngine& engine,
+                                   std::uint64_t now_us) {
   const bool has_count = args.size() == 3;
   std::int64_t parsed_count = 1;
   if (has_count && !common::ParseInt64(args[2], &parsed_count)) {
@@ -374,30 +208,37 @@ protocol::Response SRandMemberCmd::ExecCmd(
     return protocol::Response::Error(kOutOfRangeError);
   }
 
-  return ReadSet(engine, args[1], now_us, [&](const cache::SetValue* set) {
-    if (set == nullptr || set->Empty()) {
-      return has_count ? protocol::Response::Array({})
-                       : protocol::Response::NullBulk();
-    }
-
-    std::vector<cache::PackedString> members = set->ToVector();
-    if (!has_count) {
-      std::vector<cache::PackedString> picked =
-          PickMembersWithReplacement(members, 1);
-      return protocol::Response::BulkString(picked.front().ToString());
-    }
-    if (parsed_count == 0) {
-      return protocol::Response::Array({});
-    }
-    if (parsed_count > 0) {
-      return protocol::Response::Array(MembersToResponses(PickUniqueMembers(
-          std::move(members), static_cast<std::size_t>(parsed_count))));
-    }
-
-    std::size_t count = static_cast<std::size_t>(-parsed_count);
-    return protocol::Response::Array(
-        MembersToResponses(PickMembersWithReplacement(members, count)));
-  });
+  return ReadTyped<cache::RedisObjectType::kSet>(
+      engine, args[1], now_us, &cache::RedisObject::Set,
+      [&](const cache::SetValue* set) -> protocol::Response {
+        if (!set || set->Empty()) {
+          return has_count ? protocol::Response::Array({})
+                           : protocol::Response::NullBulk();
+        }
+        auto views = CollectViews(*set);
+        if (!has_count) {
+          std::uniform_int_distribution<std::size_t> dist(0, views.size() - 1);
+          return protocol::Response::BulkString(views[dist(RandomEngine())]);
+        }
+        if (parsed_count == 0) return protocol::Response::Array({});
+        std::vector<protocol::Response> values;
+        if (parsed_count > 0) {
+          PickUniqueViews(views, static_cast<std::size_t>(parsed_count));
+          values.reserve(views.size());
+          for (std::string_view m : views) {
+            values.push_back(protocol::Response::BulkString(m));
+          }
+        } else {
+          const std::size_t count = static_cast<std::size_t>(-parsed_count);
+          values.reserve(count);
+          std::uniform_int_distribution<std::size_t> dist(0, views.size() - 1);
+          auto& rng = RandomEngine();
+          for (std::size_t i = 0; i < count; ++i) {
+            values.push_back(protocol::Response::BulkString(views[dist(rng)]));
+          }
+        }
+        return protocol::Response::Array(std::move(values));
+      });
 }
 
 }  // namespace command

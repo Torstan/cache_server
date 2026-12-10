@@ -23,6 +23,7 @@ CACHE_TEST(ParseInt64Invalid) {
   test::Require(!common::ParseInt64("123abc", &v), "trailing");
   test::Require(!common::ParseInt64(" 123", &v), "leading whitespace");
   test::Require(!common::ParseInt64("123 ", &v), "trailing whitespace");
+  test::Require(!common::ParseInt64(std::string_view("123\0abc", 7), &v), "embedded nul");
 }
 
 CACHE_TEST(ParseFiniteDoubleValid) {
@@ -39,6 +40,8 @@ CACHE_TEST(ParseFiniteDoubleInvalid) {
   test::Require(!common::ParseFiniteDouble("abc", &v), "alpha");
   test::Require(!common::ParseFiniteDouble("inf", &v), "inf");
   test::Require(!common::ParseFiniteDouble("nan", &v), "nan");
+  test::Require(!common::ParseFiniteDouble(" 1.5", &v), "leading whitespace");
+  test::Require(!common::ParseFiniteDouble(std::string_view("3.14\0x", 6), &v), "embedded nul");
 }
 
 CACHE_TEST(ToUpperAscii) {

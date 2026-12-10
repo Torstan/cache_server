@@ -47,6 +47,8 @@ std::string MasterReplicator::OnHelloUnlocked(const Frame& hello) {
   replica->reset = replica->session_id.empty() || hello.session_id != replica->session_id;
   if (replica->reset) {
     replica->session_id = NewSessionId(hello.replica_id);
+    replica->slots.assign(engine_->SlotCount(), {});
+    replica->next_slot = 0;
   }
   for (const auto& item : hello.slot_positions) {
     if (item.first >= replica->slots.size()) {
@@ -68,8 +70,7 @@ bool MasterReplicator::HasBacklog(std::size_t slot_id,
     return false;
   }
   const cache::HashSlot& slot = engine_->SlotById(slot_id);
-  const std::uint64_t min_seq = slot.MinRetainedLogSeq();
-  const std::uint64_t max_seq = slot.MaxRetainedLogSeq();
+  const auto [min_seq, max_seq] = slot.RetainedLogSeqRange();
   if (seq == 0) {
     return true;
   }

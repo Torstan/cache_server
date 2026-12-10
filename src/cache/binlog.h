@@ -3,9 +3,7 @@
 #include <cstdint>
 #include <deque>
 #include <limits>
-#include <optional>
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace cache {
@@ -23,16 +21,18 @@ std::size_t EstimateBinlogRecordBytes(const BinlogRecord& record);
 class BinlogBuffer {
  public:
   void Append(BinlogRecord record);
-  std::vector<BinlogRecord> CopyAfter(std::uint64_t seq,
-                                      std::size_t limit,
-                                      std::size_t max_bytes = std::numeric_limits<std::size_t>::max()) const;
-  void AckThrough(std::uint64_t seq);
+  std::vector<BinlogRecord> CopyAfter(
+      std::uint64_t seq, std::size_t limit,
+      std::size_t max_bytes = std::numeric_limits<std::size_t>::max()) const;
+  void AckThrough(std::uint64_t seq) { (void)AckThroughAndCountBytes(seq); }
   std::size_t AckThroughAndCountBytes(std::uint64_t seq);
-  void Clear();
-  std::uint64_t MinSeq() const;
-  std::uint64_t MaxSeq() const;
-  std::size_t RetainedBytes() const;
-  bool Empty() const;
+  void Clear() {
+    records_.clear();
+    retained_bytes_ = 0;
+  }
+  std::uint64_t MinSeq() const { return records_.empty() ? 0 : records_.front().seq; }
+  std::uint64_t MaxSeq() const { return records_.empty() ? 0 : records_.back().seq; }
+  std::size_t RetainedBytes() const { return retained_bytes_; }
 
  private:
   std::deque<BinlogRecord> records_;

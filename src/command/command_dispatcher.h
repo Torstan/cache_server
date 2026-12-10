@@ -1,19 +1,20 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 #include "cache/cache_engine.h"
-#include "command/redis_cmd.h"
+#include "protocol/response.h"
 
 namespace command {
 
 class CommandDispatcher {
  public:
-  CommandDispatcher();
+  CommandDispatcher() = default;
 
   protocol::Response Execute(const std::vector<std::string>& args,
                              cache::CacheEngine& engine,
@@ -25,15 +26,6 @@ class CommandDispatcher {
   protocol::Response ExecuteReadOnly(
       const std::vector<std::string>& args, cache::CacheEngine& engine,
       std::uint64_t now_us, const std::function<bool(std::size_t)>& can_read) const;
-
- private:
-  struct CommandEntry {
-    RedisCmd* cmd;
-    bool write_cmd = false;
-    bool multi_key = false;
-  };
-
-  std::unordered_map<std::string, CommandEntry> commands_;
 };
 
 }  // namespace command

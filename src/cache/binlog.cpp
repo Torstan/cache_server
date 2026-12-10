@@ -1,7 +1,7 @@
 #include "cache/binlog.h"
 
-#include <utility>
 #include <algorithm>
+#include <utility>
 
 namespace cache {
 
@@ -18,37 +18,25 @@ void BinlogBuffer::Append(BinlogRecord record) {
   records_.push_back(std::move(record));
 }
 
-void BinlogBuffer::Clear() {
-  records_.clear();
-  retained_bytes_ = 0;
-}
-
 std::vector<BinlogRecord> BinlogBuffer::CopyAfter(std::uint64_t seq,
                                                   std::size_t limit,
                                                   std::size_t max_bytes) const {
   std::vector<BinlogRecord> result;
-  if (limit == 0) {
-    return result;
-  }
-  result.reserve(std::min(limit, records_.size()));
+  if (limit == 0) return result;
+  auto it = std::upper_bound(
+      records_.begin(), records_.end(), seq,
+      [](std::uint64_t s, const BinlogRecord& r) { return s < r.seq; });
+  result.reserve(std::min<std::size_t>(limit, static_cast<std::size_t>(records_.end() - it)));
   std::size_t copied_bytes = 0;
-  for (const BinlogRecord& record : records_) {
-    if (record.seq > seq) {
-      const auto bytes = EstimateBinlogRecordBytes(record);
-      // Include one oversized record so a small budget cannot stall progress.
-      if (!result.empty() && bytes > max_bytes - copied_bytes) break;
-      result.push_back(record);
-      copied_bytes += bytes;
-      if (result.size() == limit || copied_bytes >= max_bytes) {
-        break;
-      }
-    }
+  for (; it != records_.end(); ++it) {
+    const auto bytes = EstimateBinlogRecordBytes(*it);
+    // Include one oversized record so a small budget cannot stall progress.
+    if (!result.empty() && bytes > max_bytes - copied_bytes) break;
+    result.push_back(*it);
+    copied_bytes += bytes;
+    if (result.size() == limit || copied_bytes >= max_bytes) break;
   }
   return result;
-}
-
-void BinlogBuffer::AckThrough(std::uint64_t seq) {
-  (void)AckThroughAndCountBytes(seq);
 }
 
 std::size_t BinlogBuffer::AckThroughAndCountBytes(std::uint64_t seq) {
@@ -60,17 +48,5 @@ std::size_t BinlogBuffer::AckThroughAndCountBytes(std::uint64_t seq) {
   retained_bytes_ = removed >= retained_bytes_ ? 0 : retained_bytes_ - removed;
   return removed;
 }
-
-std::uint64_t BinlogBuffer::MinSeq() const {
-  return records_.empty() ? 0 : records_.front().seq;
-}
-
-std::uint64_t BinlogBuffer::MaxSeq() const {
-  return records_.empty() ? 0 : records_.back().seq;
-}
-
-std::size_t BinlogBuffer::RetainedBytes() const { return retained_bytes_; }
-
-bool BinlogBuffer::Empty() const { return records_.empty(); }
 
 }  // namespace cache

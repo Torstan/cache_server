@@ -140,3 +140,17 @@ CACHE_TEST(HashSlotExposesRetainedLogStats) {
   test::Require(removed > 0, "slot trim reports removed bytes");
   test::Require(slot.RetainedLogBytes() == 0, "slot retained bytes reset");
 }
+
+CACHE_TEST(HashSlotSetOverwritingExpiredKeyReportsCreated) {
+  cache::HashSlot slot;
+  cache::BinlogRecord r1;
+  r1.args = {"SET", "k", "v1"};
+  auto first = slot.Set("k", cache::RedisObject::MakeString("v1").WithDeadline(200),
+                        std::move(r1), 100);
+  test::Require(first.created, "initial set reports created");
+
+  cache::BinlogRecord r2;
+  r2.args = {"SET", "k", "v2"};
+  auto second = slot.Set("k", cache::RedisObject::MakeString("v2"), std::move(r2), 300);
+  test::Require(second.created, "overwriting expired key reports created");
+}

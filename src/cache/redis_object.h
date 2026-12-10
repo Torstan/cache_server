@@ -3,12 +3,11 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
-#include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 
 #include "cache/binlog.h"
-
 #include "immutable_container/adaptive_immutable_tree.h"
 #include "immutable_container/imt_map.h"
 #include "immutable_container/imt_set.h"
@@ -24,12 +23,6 @@ using immutable_container::PackedString;
 using immutable_container::PackedStringLess;
 
 enum class Status { kOk, kNotFound, kWrongType, kInvalidArgument };
-
-template <typename T>
-struct ReadResult {
-  Status status = Status::kNotFound;
-  T value{};
-};
 
 struct WriteResult {
   Status status = Status::kOk;
@@ -57,26 +50,44 @@ enum class RedisObjectType { kString, kHash, kSet, kZSet };
 
 class RedisObject {
  public:
-  static RedisObject MakeString(std::string_view value);
-  static RedisObject MakeHash(HashValue value);
-  static RedisObject MakeSet(SetValue value);
-  static RedisObject MakeZSet(ZSetValue value);
+  RedisObject() = default;
 
-  RedisObjectType Type() const;
-  bool IsExpired(std::uint64_t now_us) const;
-  std::uint64_t DeadlineUs() const;
-  RedisObject WithDeadline(std::uint64_t deadline_us) const;
-  RedisObject ClearDeadline() const;
+  static RedisObject MakeString(std::string_view value) {
+    return RedisObject(RedisObjectType::kString, PackedString(value));
+  }
+  static RedisObject MakeHash(HashValue value) {
+    return RedisObject(RedisObjectType::kHash, std::move(value));
+  }
+  static RedisObject MakeSet(SetValue value) {
+    return RedisObject(RedisObjectType::kSet, std::move(value));
+  }
+  static RedisObject MakeZSet(ZSetValue value) {
+    return RedisObject(RedisObjectType::kZSet, std::move(value));
+  }
 
-  const PackedString* StringValue() const;
-  const HashValue* Hash() const;
-  const SetValue* Set() const;
-  const ZSetValue* ZSet() const;
+  RedisObjectType Type() const { return type_; }
+  bool IsExpired(std::uint64_t now_us) const { return deadline_us_ != 0 && now_us >= deadline_us_; }
+  std::uint64_t DeadlineUs() const { return deadline_us_; }
+  RedisObject WithDeadline(std::uint64_t deadline_us) const {
+    RedisObject object = *this;
+    object.deadline_us_ = deadline_us;
+    return object;
+  }
+  RedisObject ClearDeadline() const { return WithDeadline(0); }
+
+  const PackedString* StringValue() const { return std::get_if<PackedString>(&value_); }
+  const HashValue* Hash() const { return std::get_if<HashValue>(&value_); }
+  const SetValue* Set() const { return std::get_if<SetValue>(&value_); }
+  const ZSetValue* ZSet() const { return std::get_if<ZSetValue>(&value_); }
 
  private:
+  using ValueVariant = std::variant<PackedString, HashValue, SetValue, ZSetValue>;
+  RedisObject(RedisObjectType type, ValueVariant value)
+      : type_(type), value_(std::move(value)) {}
+
   RedisObjectType type_ = RedisObjectType::kString;
   std::uint64_t deadline_us_ = 0;
-  std::variant<PackedString, HashValue, SetValue, ZSetValue> value_;
+  ValueVariant value_;
 };
 
 static_assert(sizeof(RedisObject) == 40, "Collection handles must fit the existing RedisObject");

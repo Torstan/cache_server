@@ -1,73 +1,60 @@
 #include "protocol/resp_codec.h"
 
-#include <utility>
-
 #include "common/parse_utils.h"
 
 namespace protocol {
 
-namespace {
-
-void PackResponseElements(const std::vector<Response>& elements,
-                          std::string* out) {
-  redis::PackArrayHeader(elements.size(), out);
-  for (const Response& element : elements) {
-    PackResponse(element, out);
+BulkArrayResult UnpackBulkArray(
+    std::string_view input, std::vector<redis::RespValue>* scratch,
+    redis::RespLimits limits,
+    const std::function<bool(std::string_view, std::size_t)>& accept) {
+  if (input.empty()) return {redis::RespStatus::kNeedMore};
+  if (input[0] != '*') {
+    return {redis::RespStatus::kError, 0, nullptr, 0, "invalid command array length"};
   }
-}
-
-}  // namespace
-
-Response Response::SimpleString(std::string value) {
-  Response response;
-  response.type = ResponseType::kSimpleString;
-  response.text = std::move(value);
-  return response;
-}
-
-Response Response::Error(std::string value) {
-  Response response;
-  response.type = ResponseType::kError;
-  response.text = std::move(value);
-  return response;
-}
-
-Response Response::Integer(std::int64_t value) {
-  Response response;
-  response.type = ResponseType::kInteger;
-  response.integer = value;
-  return response;
-}
-
-Response Response::BulkString(std::string value) {
-  Response response;
-  response.type = ResponseType::kBulkString;
-  response.text = std::move(value);
-  return response;
-}
-
-Response Response::BulkString(const char* value) {
-  return BulkString(std::string_view(value));
-}
-
-Response Response::BulkString(std::string_view value) {
-  Response response;
-  response.type = ResponseType::kBulkString;
-  response.text.assign(value.data(), value.size());
-  return response;
-}
-
-Response Response::NullBulk() {
-  Response response;
-  response.type = ResponseType::kNullBulkString;
-  return response;
-}
-
-Response Response::Array(std::vector<Response> values) {
-  Response response;
-  response.type = ResponseType::kArray;
-  response.elements = std::move(values);
-  return response;
+  const std::size_t lf = input.find('\n');
+  if (lf == std::string_view::npos) return {redis::RespStatus::kNeedMore};
+  if (lf < 2 || input[lf - 1] != '\r') {
+    return {redis::RespStatus::kError, 0, nullptr, 0, "expected CRLF"};
+  }
+  std::uint64_t count = 0;
+  if (!common::ParseUint64(input.substr(1, lf - 2), &count) ||
+      count > limits.max_array_elements) {
+    return {redis::RespStatus::kError, 0, nullptr, 0, "invalid command array length"};
+  }
+  const std::size_t body = lf + 1;
+  if (accept && count > 0) {
+    redis::RespValue name;
+    const auto parsed = redis::UnpackOne(input.substr(body), &name, 1, limits);
+    if (parsed.status == redis::RespStatus::kNeedMore) return {redis::RespStatus::kNeedMore};
+    if (parsed.status != redis::RespStatus::kOk ||
+        name.type != redis::RespType::kBulkString ||
+        !accept(name.text, static_cast<std::size_t>(count))) {
+      return {redis::RespStatus::kError, 0, nullptr, 0, "command array length or name rejected"};
+    }
+  }
+  // Each bulk string requires at least "$0\r\n\r\n". Do not allocate for a
+  // large declared array before its contents arrive.
+  if (count > (input.size() - body) / 6) return {redis::RespStatus::kNeedMore};
+  scratch->resize(static_cast<std::size_t>(count) + 1);
+  const redis::RespResult res =
+      redis::UnpackOne(input, scratch->data(), scratch->size(), limits);
+  if (res.status == redis::RespStatus::kNeedMore) return {redis::RespStatus::kNeedMore};
+  if (res.status != redis::RespStatus::kOk || res.value == nullptr) {
+    const char* err =
+        (res.error && res.error[0] != '\0') ? res.error : "RESP protocol error";
+    return {redis::RespStatus::kError, 0, nullptr, 0, err};
+  }
+  if (res.value->type != redis::RespType::kArray) {
+    return {redis::RespStatus::kError, 0, nullptr, 0, "expected RESP array of bulk strings"};
+  }
+  for (std::size_t i = 0; i < res.value->element_count; ++i) {
+    if (res.value->elements[i].type != redis::RespType::kBulkString) {
+      return {redis::RespStatus::kError, 0, nullptr, 0, "expected RESP array of bulk strings"};
+    }
+  }
+  return {redis::RespStatus::kOk, res.consumed, res.value->elements,
+          res.value->element_count, ""};
 }
 
 RespCodec::RespCodec(std::size_t max_stream_bytes, std::size_t max_bulk_bytes,
@@ -79,9 +66,7 @@ RespCodec::RespCodec(std::size_t max_stream_bytes, std::size_t max_bulk_bytes,
 }
 
 bool RespCodec::AppendBytes(std::string_view bytes) {
-  if (protocol_error_) {
-    return false;
-  }
+  if (protocol_error_) return false;
   if (bytes.size() > max_stream_bytes_ ||
       stream_.size() > max_stream_bytes_ - bytes.size()) {
     protocol_error_ = true;
@@ -94,91 +79,21 @@ bool RespCodec::AppendBytes(std::string_view bytes) {
 
 std::optional<CommandArgs> RespCodec::NextCommand(
     const std::function<bool(std::string_view, std::size_t)>& accept) {
-  if (protocol_error_) {
-    return std::nullopt;
-  }
-
-  if (stream_.empty()) return std::nullopt;
-  const auto line_end = stream_.find("\r\n");
-  if (line_end == std::string::npos) return std::nullopt;
-  std::int64_t count = 0;
-  if (stream_[0] != '*' ||
-      !common::ParseInt64(std::string_view(stream_).substr(1, line_end - 1), &count) ||
-      count < 0 || static_cast<std::uint64_t>(count) > limits_.max_array_elements) {
+  if (protocol_error_) return std::nullopt;
+  const BulkArrayResult parsed = UnpackBulkArray(stream_, &scratch_, limits_, accept);
+  if (parsed.status == redis::RespStatus::kNeedMore) return std::nullopt;
+  if (parsed.status != redis::RespStatus::kOk) {
     protocol_error_ = true;
-    protocol_error_text_ = "invalid command array length";
+    protocol_error_text_ = parsed.error;
     return std::nullopt;
   }
-  if (accept && count > 0) {
-    redis::RespValue name;
-    const auto parsed = redis::UnpackOne(std::string_view(stream_).substr(line_end + 2),
-                                         &name, 1, limits_);
-    if (parsed.status == redis::RespStatus::kNeedMore) return std::nullopt;
-    if (parsed.status != redis::RespStatus::kOk ||
-        name.type != redis::RespType::kBulkString ||
-        !accept(name.text, static_cast<std::size_t>(count))) {
-      protocol_error_ = true;
-      protocol_error_text_ = "command array length or name rejected";
-      return std::nullopt;
-    }
-  }
-  // Each bulk string requires at least "$0\r\n\r\n". Do not allocate for a
-  // large declared array before its contents arrive.
-  if (static_cast<std::uint64_t>(count) > (stream_.size() - line_end - 2) / 6) {
-    return std::nullopt;
-  }
-  scratch_.resize(static_cast<std::size_t>(count) + 1);
-
-  redis::RespResult result =
-      redis::UnpackOne(stream_, scratch_.data(), scratch_.size(), limits_);
-  if (result.status == redis::RespStatus::kNeedMore) {
-    return std::nullopt;
-  }
-
-  if (result.status != redis::RespStatus::kOk || result.value == nullptr) {
-    protocol_error_ = true;
-    protocol_error_text_ = result.error == nullptr || result.error[0] == '\0'
-                               ? "RESP protocol error"
-                               : result.error;
-    return std::nullopt;
-  }
-
   CommandArgs command;
-  if (!ConvertCommand(*result.value, &command)) {
-    protocol_error_ = true;
-    protocol_error_text_ = "expected RESP array of bulk strings";
-    return std::nullopt;
+  command.args.reserve(parsed.count);
+  for (std::size_t i = 0; i < parsed.count; ++i) {
+    command.args.emplace_back(parsed.elements[i].text);
   }
-
-  stream_.erase(0, result.consumed);
+  stream_.erase(0, parsed.consumed);
   return command;
-}
-
-bool RespCodec::HasProtocolError() const { return protocol_error_; }
-
-const std::string& RespCodec::ProtocolError() const {
-  return protocol_error_text_;
-}
-
-std::size_t RespCodec::BufferedBytes() const { return stream_.size(); }
-
-bool RespCodec::ConvertCommand(const redis::RespValue& value,
-                               CommandArgs* out) {
-  if (value.type != redis::RespType::kArray) {
-    return false;
-  }
-
-  out->args.clear();
-  out->args.reserve(value.element_count);
-  for (std::size_t i = 0; i < value.element_count; ++i) {
-    const redis::RespValue& element = value.elements[i];
-    if (element.type != redis::RespType::kBulkString) {
-      out->args.clear();
-      return false;
-    }
-    out->args.emplace_back(element.text.data(), element.text.size());
-  }
-  return true;
 }
 
 void PackResponse(const Response& response, std::string* out) {
@@ -199,7 +114,8 @@ void PackResponse(const Response& response, std::string* out) {
       redis::PackNullBulkString(out);
       break;
     case ResponseType::kArray:
-      PackResponseElements(response.elements, out);
+      redis::PackArrayHeader(response.elements.size(), out);
+      for (const Response& element : response.elements) PackResponse(element, out);
       break;
   }
 }

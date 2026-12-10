@@ -120,7 +120,9 @@ bool MatchOne(std::string_view pattern, std::size_t* pattern_index,
   return true;
 }
 
-bool MatchAt(std::string_view pattern, std::string_view value) {
+}  // namespace
+
+bool GlobMatch(std::string_view pattern, std::string_view value) {
   constexpr std::size_t kNoStar = std::numeric_limits<std::size_t>::max();
   std::size_t pattern_index = 0;
   std::size_t value_index = 0;
@@ -147,9 +149,7 @@ bool MatchAt(std::string_view pattern, std::string_view value) {
       }
     }
 
-    if (star_pattern_index == kNoStar) {
-      return false;
-    }
+    if (star_pattern_index == kNoStar) return false;
     ++star_value_index;
     value_index = star_value_index;
     pattern_index = star_pattern_index;
@@ -159,12 +159,6 @@ bool MatchAt(std::string_view pattern, std::string_view value) {
     ++pattern_index;
   }
   return pattern_index == pattern.size();
-}
-
-}  // namespace
-
-bool GlobMatch(std::string_view pattern, std::string_view value) {
-  return MatchAt(pattern, value);
 }
 
 }  // namespace common

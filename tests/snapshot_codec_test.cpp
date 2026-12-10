@@ -112,3 +112,19 @@ CACHE_TEST(SnapshotV1CanonicalizesUnsortedDuplicateCollectionsAtEitherSize) {
     }
   }
 }
+
+CACHE_TEST(SnapshotPreservesScientificNotationZSetScores) {
+  cache::ZSetValue zset;
+  zset = zset.Set("big", 1.5e20);
+  zset = zset.Set("small", 1.5e-10);
+  zset = zset.Set("huge", 1.25e100);
+  cache::ObjectMap map;
+  map = map.Set("z", cache::RedisObject::MakeZSet(zset));
+  const auto decoded = repl::DecodeSnapshotPayload(repl::EncodeSnapshotPayload(map));
+  test::Require(decoded.has_value(), "scientific scores decode");
+  const auto* obj = decoded->Find("z");
+  test::Require(obj != nullptr && obj->ZSet() != nullptr, "zset present");
+  test::Require(*obj->ZSet()->Find("big") == 1.5e20, "1.5e20 preserved");
+  test::Require(*obj->ZSet()->Find("small") == 1.5e-10, "1.5e-10 preserved");
+  test::Require(*obj->ZSet()->Find("huge") == 1.25e100, "1.25e100 preserved");
+}

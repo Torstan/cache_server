@@ -3,8 +3,6 @@
 #include <cstdint>
 #include <string>
 
-#include "cache/cache_engine.h"
-#include "repl/master_replicator.h"
 #include "repl/slave_replicator.h"
 
 namespace repl {

@@ -1,435 +1,184 @@
-#include "command/hash_cmd.h"
+#include "command/command_handlers.h"
 
 #include <cstdint>
-#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include "cache/binlog.h"
-#include "cache/redis_object.h"
+#include "command/command_util.h"
 #include "common/parse_utils.h"
 
 namespace command {
 namespace {
 
-constexpr const char* kWrongTypeError =
-    "WRONGTYPE Operation against a key holding the wrong kind of value";
-constexpr const char* kIntegerError =
-    "ERR value is not an integer or out of range";
-constexpr const char* kOverflowError =
-    "ERR increment or decrement would overflow";
+protocol::Response ExecHashSet(CommandArgsView args, cache::CacheEngine& engine,
+                               std::uint64_t now_us, std::string_view cmd_name,
+                               bool return_ok) {
+  std::int64_t added = 0;
+  bool wrong_type = false;
 
-std::string WrongArity(const char* command) {
-  return std::string("ERR wrong number of arguments for '") + command +
-         "' command";
+  engine.Update(
+      args[1],
+      [&](std::optional<cache::RedisObject> existing)
+          -> std::optional<cache::RedisObject> {
+        cache::HashValue hash;
+        std::uint64_t deadline_us = 0;
+        if (existing) {
+          const cache::HashValue* current = existing->Hash();
+          if (existing->Type() != cache::RedisObjectType::kHash || current == nullptr) {
+            wrong_type = true;
+            return std::nullopt;
+          }
+          hash = *current;
+          deadline_us = existing->DeadlineUs();
+        }
+        const std::size_t before = hash.Size();
+        if (args.size() == 4) {
+          hash = hash.SetView(args[2], args[3]);
+        } else {
+          hash = hash.SetBatchViews((args.size() - 2) / 2, [&](std::size_t i) {
+            return std::pair{args[2 + 2 * i], args[3 + 2 * i]};
+          });
+        }
+        added = static_cast<std::int64_t>(hash.Size() - before);
+        return WithOptionalDeadline(cache::RedisObject::MakeHash(std::move(hash)),
+                                    deadline_us);
+      },
+      MakeRecord(cmd_name, args), now_us);
+
+  if (wrong_type) return protocol::Response::Error(kWrongTypeError);
+  return return_ok ? protocol::Response::SimpleString("OK")
+                   : protocol::Response::Integer(added);
 }
 
-std::optional<std::string> CheckExactArity(
-    const std::vector<std::string_view>& args, std::size_t expected,
-    const char* command) {
-  if (args.size() != expected) {
-    return WrongArity(command);
-  }
-  return std::nullopt;
-}
-
-std::optional<std::string> CheckMinArity(
-    const std::vector<std::string_view>& args, std::size_t minimum,
-    const char* command) {
-  if (args.size() < minimum) {
-    return WrongArity(command);
-  }
-  return std::nullopt;
-}
-
-std::optional<std::string> CheckFieldValueArity(
-    const std::vector<std::string_view>& args, const char* command) {
-  if (args.size() < 4 || args.size() % 2 != 0) {
-    return WrongArity(command);
-  }
-  return std::nullopt;
-}
-
-cache::BinlogRecord MakeRecord(const std::vector<std::string_view>& args,
-                               std::string_view command) {
-  cache::BinlogRecord record;
-  record.args.reserve(args.size());
-  record.args.emplace_back(command);
-  for (std::size_t index = 1; index < args.size(); ++index) {
-    record.args.emplace_back(args[index]);
-  }
-  return record;
-}
-
-cache::RedisObject HashObjectWithDeadline(cache::HashValue hash,
-                                          std::uint64_t deadline_us) {
-  cache::RedisObject obj = cache::RedisObject::MakeHash(std::move(hash));
-  return deadline_us ? obj.WithDeadline(deadline_us) : obj;
-}
-
-const cache::HashValue* HashOrWrongType(
-    const std::optional<cache::RedisObject>& obj, bool* wrong_type) {
-  if (!obj) {
-    return nullptr;
-  }
-  if (obj->Type() != cache::RedisObjectType::kHash) {
-    *wrong_type = true;
-    return nullptr;
-  }
-  const cache::HashValue* hash = obj->Hash();
-  if (hash == nullptr) {
-    *wrong_type = true;
-  }
-  return hash;
-}
-
-std::int64_t ApplyFieldValuePairs(
-    const std::vector<std::string_view>& args, cache::HashValue* hash) {
-  const std::size_t before = hash->Size();
-  if (args.size() == 4) {
-    *hash = hash->SetView(args[2], args[3]);
-  } else {
-    *hash = hash->SetBatchViews((args.size() - 2) / 2, [&](std::size_t i) {
-      return std::pair{args[2 + 2 * i], args[3 + 2 * i]};
-    });
-  }
-  return static_cast<std::int64_t>(hash->Size() - before);
-}
-
-bool AddWouldOverflow(std::int64_t value, std::int64_t increment) {
-  if (increment > 0) {
-    return value > std::numeric_limits<std::int64_t>::max() - increment;
-  }
-  if (increment < 0) {
-    return value < std::numeric_limits<std::int64_t>::min() - increment;
-  }
-  return false;
+template <typename Emit>
+protocol::Response CollectHash(CommandArgsView args, cache::CacheEngine& engine,
+                               std::uint64_t now_us, std::size_t per_entry,
+                               Emit&& emit) {
+  return ReadTyped<cache::RedisObjectType::kHash>(
+      engine, args[1], now_us, &cache::RedisObject::Hash,
+      [&](const cache::HashValue* hash) {
+        std::vector<protocol::Response> values;
+        if (hash) {
+          values.reserve(hash->Size() * per_entry);
+          hash->ForEachView([&](std::string_view field, std::string_view value) {
+            emit(values, field, value);
+          });
+        }
+        return protocol::Response::Array(std::move(values));
+      });
 }
 
 }  // namespace
 
-std::optional<std::string> HSetCmd::CheckArity(
-    const std::vector<std::string_view>& args) const {
-  return CheckFieldValueArity(args, "hset");
+protocol::Response ExecHSet(CommandArgsView args, cache::CacheEngine& engine,
+                            std::uint64_t now_us) {
+  return ExecHashSet(args, engine, now_us, "HSET", false);
 }
 
-protocol::Response HSetCmd::ExecCmd(
-    const std::vector<std::string_view>& args, cache::CacheEngine& engine,
-    std::uint64_t now_us) const {
-  std::int64_t added = 0;
-  bool wrong_type = false;
-  cache::BinlogRecord record = MakeRecord(args, "HSET");
+protocol::Response ExecHMSet(CommandArgsView args, cache::CacheEngine& engine,
+                             std::uint64_t now_us) {
+  return ExecHashSet(args, engine, now_us, "HMSET", true);
+}
 
-  engine.Update(
-      args[1],
-      [&](std::optional<cache::RedisObject> existing)
-          -> std::optional<cache::RedisObject> {
-        cache::HashValue hash;
-        std::uint64_t deadline_us = 0;
-        if (existing) {
-          const cache::HashValue* existing_hash = existing->Hash();
-          if (existing->Type() != cache::RedisObjectType::kHash ||
-              existing_hash == nullptr) {
-            wrong_type = true;
-            return std::nullopt;
-          }
-          hash = *existing_hash;
-          deadline_us = existing->DeadlineUs();
+protocol::Response ExecHGet(CommandArgsView args, cache::CacheEngine& engine,
+                            std::uint64_t now_us) {
+  return ReadTyped<cache::RedisObjectType::kHash>(
+      engine, args[1], now_us, &cache::RedisObject::Hash,
+      [&](const cache::HashValue* hash) {
+        const auto found = hash ? hash->FindView(args[2]) : std::nullopt;
+        return found ? protocol::Response::BulkString(*found)
+                     : protocol::Response::NullBulk();
+      });
+}
+
+protocol::Response ExecHDel(CommandArgsView args, cache::CacheEngine& engine,
+                            std::uint64_t now_us) {
+  return EraseCollectionMembers<cache::RedisObjectType::kHash>(
+      args, engine, now_us, "HDEL", &cache::RedisObject::Hash,
+      &cache::RedisObject::MakeHash);
+}
+
+protocol::Response ExecHExists(CommandArgsView args, cache::CacheEngine& engine,
+                               std::uint64_t now_us) {
+  return ReadTyped<cache::RedisObjectType::kHash>(
+      engine, args[1], now_us, &cache::RedisObject::Hash,
+      [&](const cache::HashValue* hash) {
+        return protocol::Response::Integer(hash && hash->ContainsAs(args[2]) ? 1 : 0);
+      });
+}
+
+protocol::Response ExecHLen(CommandArgsView args, cache::CacheEngine& engine,
+                            std::uint64_t now_us) {
+  return ReadTyped<cache::RedisObjectType::kHash>(
+      engine, args[1], now_us, &cache::RedisObject::Hash,
+      [](const cache::HashValue* hash) {
+        return protocol::Response::Integer(
+            hash ? static_cast<std::int64_t>(hash->Size()) : 0);
+      });
+}
+
+protocol::Response ExecHStrLen(CommandArgsView args, cache::CacheEngine& engine,
+                               std::uint64_t now_us) {
+  return ReadTyped<cache::RedisObjectType::kHash>(
+      engine, args[1], now_us, &cache::RedisObject::Hash,
+      [&](const cache::HashValue* hash) {
+        const auto found = hash ? hash->FindView(args[2]) : std::nullopt;
+        return protocol::Response::Integer(
+            found ? static_cast<std::int64_t>(found->size()) : 0);
+      });
+}
+
+protocol::Response ExecHMGet(CommandArgsView args, cache::CacheEngine& engine,
+                             std::uint64_t now_us) {
+  return ReadTyped<cache::RedisObjectType::kHash>(
+      engine, args[1], now_us, &cache::RedisObject::Hash,
+      [&](const cache::HashValue* hash) {
+        std::vector<protocol::Response> values;
+        values.reserve(args.size() - 2);
+        for (std::size_t i = 2; i < args.size(); ++i) {
+          const auto found = hash ? hash->FindView(args[i]) : std::nullopt;
+          values.push_back(found ? protocol::Response::BulkString(*found)
+                                 : protocol::Response::NullBulk());
         }
-        added = ApplyFieldValuePairs(args, &hash);
-        return HashObjectWithDeadline(std::move(hash), deadline_us);
-      },
-      std::move(record), now_us);
-
-  if (wrong_type) {
-    return protocol::Response::Error(kWrongTypeError);
-  }
-  return protocol::Response::Integer(added);
+        return protocol::Response::Array(std::move(values));
+      });
 }
 
-std::optional<std::string> HGetCmd::CheckArity(
-    const std::vector<std::string_view>& args) const {
-  return CheckExactArity(args, 3, "hget");
+protocol::Response ExecHGetAll(CommandArgsView args, cache::CacheEngine& engine,
+                               std::uint64_t now_us) {
+  return CollectHash(args, engine, now_us, 2,
+                     [](auto& values, std::string_view field, std::string_view value) {
+                       values.push_back(protocol::Response::BulkString(field));
+                       values.push_back(protocol::Response::BulkString(value));
+                     });
 }
 
-protocol::Response HGetCmd::ExecCmd(
-    const std::vector<std::string_view>& args, cache::CacheEngine& engine,
-    std::uint64_t now_us) const {
-  auto obj = engine.Get(args[1], now_us);
-  bool wrong_type = false;
-  const cache::HashValue* hash = HashOrWrongType(obj, &wrong_type);
-  if (wrong_type) {
-    return protocol::Response::Error(kWrongTypeError);
-  }
-  if (hash == nullptr) {
-    return protocol::Response::NullBulk();
-  }
-  const auto found = hash->FindView(args[2]);
-  if (!found) {
-    return protocol::Response::NullBulk();
-  }
-  return protocol::Response::BulkString(*found);
+protocol::Response ExecHKeys(CommandArgsView args, cache::CacheEngine& engine,
+                             std::uint64_t now_us) {
+  return CollectHash(args, engine, now_us, 1,
+                     [](auto& values, std::string_view field, std::string_view) {
+                       values.push_back(protocol::Response::BulkString(field));
+                     });
 }
 
-std::optional<std::string> HDelCmd::CheckArity(
-    const std::vector<std::string_view>& args) const {
-  return CheckMinArity(args, 3, "hdel");
+protocol::Response ExecHVals(CommandArgsView args, cache::CacheEngine& engine,
+                             std::uint64_t now_us) {
+  return CollectHash(args, engine, now_us, 1,
+                     [](auto& values, std::string_view, std::string_view value) {
+                       values.push_back(protocol::Response::BulkString(value));
+                     });
 }
 
-protocol::Response HDelCmd::ExecCmd(
-    const std::vector<std::string_view>& args, cache::CacheEngine& engine,
-    std::uint64_t now_us) const {
-  std::int64_t removed = 0;
-  bool wrong_type = false;
-  cache::BinlogRecord record = MakeRecord(args, "HDEL");
-
-  engine.Mutate(
-      args[1],
-      [&](std::optional<cache::RedisObject> existing)
-          -> cache::MutationResult {
-        if (!existing) {
-          return {false, std::nullopt};
-        }
-        const cache::HashValue* existing_hash = existing->Hash();
-        if (existing->Type() != cache::RedisObjectType::kHash ||
-            existing_hash == nullptr) {
-          wrong_type = true;
-          return {false, std::nullopt};
-        }
-
-        auto hash = existing_hash->EraseBatch(args.begin() + 2, args.end());
-        removed = static_cast<std::int64_t>(existing_hash->Size() - hash.Size());
-
-        if (removed == 0) {
-          return {false, std::nullopt};
-        }
-        if (hash.Empty()) return {true, std::nullopt};
-        return {true, HashObjectWithDeadline(std::move(hash), existing->DeadlineUs())};
-      },
-      std::move(record), now_us);
-
-  if (wrong_type) {
-    return protocol::Response::Error(kWrongTypeError);
-  }
-  return protocol::Response::Integer(removed);
-}
-
-std::optional<std::string> HExistsCmd::CheckArity(
-    const std::vector<std::string_view>& args) const {
-  return CheckExactArity(args, 3, "hexists");
-}
-
-protocol::Response HExistsCmd::ExecCmd(
-    const std::vector<std::string_view>& args, cache::CacheEngine& engine,
-    std::uint64_t now_us) const {
-  auto obj = engine.Get(args[1], now_us);
-  bool wrong_type = false;
-  const cache::HashValue* hash = HashOrWrongType(obj, &wrong_type);
-  if (wrong_type) {
-    return protocol::Response::Error(kWrongTypeError);
-  }
-  const bool exists = hash != nullptr && hash->ContainsAs(args[2]);
-  return protocol::Response::Integer(exists ? 1 : 0);
-}
-
-std::optional<std::string> HLenCmd::CheckArity(
-    const std::vector<std::string_view>& args) const {
-  return CheckExactArity(args, 2, "hlen");
-}
-
-protocol::Response HLenCmd::ExecCmd(
-    const std::vector<std::string_view>& args, cache::CacheEngine& engine,
-    std::uint64_t now_us) const {
-  auto obj = engine.Get(args[1], now_us);
-  bool wrong_type = false;
-  const cache::HashValue* hash = HashOrWrongType(obj, &wrong_type);
-  if (wrong_type) {
-    return protocol::Response::Error(kWrongTypeError);
-  }
-  return protocol::Response::Integer(
-      hash == nullptr ? 0 : static_cast<std::int64_t>(hash->Size()));
-}
-
-std::optional<std::string> HStrLenCmd::CheckArity(
-    const std::vector<std::string_view>& args) const {
-  return CheckExactArity(args, 3, "hstrlen");
-}
-
-protocol::Response HStrLenCmd::ExecCmd(
-    const std::vector<std::string_view>& args, cache::CacheEngine& engine,
-    std::uint64_t now_us) const {
-  auto obj = engine.Get(args[1], now_us);
-  bool wrong_type = false;
-  const cache::HashValue* hash = HashOrWrongType(obj, &wrong_type);
-  if (wrong_type) {
-    return protocol::Response::Error(kWrongTypeError);
-  }
-  if (hash == nullptr) {
-    return protocol::Response::Integer(0);
-  }
-  const auto found = hash->FindView(args[2]);
-  return protocol::Response::Integer(
-      found ? static_cast<std::int64_t>(found->size()) : 0);
-}
-
-std::optional<std::string> HMGetCmd::CheckArity(
-    const std::vector<std::string_view>& args) const {
-  return CheckMinArity(args, 3, "hmget");
-}
-
-protocol::Response HMGetCmd::ExecCmd(
-    const std::vector<std::string_view>& args, cache::CacheEngine& engine,
-    std::uint64_t now_us) const {
-  auto obj = engine.Get(args[1], now_us);
-  bool wrong_type = false;
-  const cache::HashValue* hash = HashOrWrongType(obj, &wrong_type);
-  if (wrong_type) {
-    return protocol::Response::Error(kWrongTypeError);
-  }
-
-  std::vector<protocol::Response> values;
-  values.reserve(args.size() - 2);
-  for (std::size_t index = 2; index < args.size(); ++index) {
-    const auto found = hash ? hash->FindView(args[index]) : std::nullopt;
-    values.push_back(found ? protocol::Response::BulkString(*found)
-                           : protocol::Response::NullBulk());
-  }
-  return protocol::Response::Array(std::move(values));
-}
-
-std::optional<std::string> HMSetCmd::CheckArity(
-    const std::vector<std::string_view>& args) const {
-  return CheckFieldValueArity(args, "hmset");
-}
-
-protocol::Response HMSetCmd::ExecCmd(
-    const std::vector<std::string_view>& args, cache::CacheEngine& engine,
-    std::uint64_t now_us) const {
-  bool wrong_type = false;
-  cache::BinlogRecord record = MakeRecord(args, "HMSET");
-
-  engine.Update(
-      args[1],
-      [&](std::optional<cache::RedisObject> existing)
-          -> std::optional<cache::RedisObject> {
-        cache::HashValue hash;
-        std::uint64_t deadline_us = 0;
-        if (existing) {
-          const cache::HashValue* existing_hash = existing->Hash();
-          if (existing->Type() != cache::RedisObjectType::kHash ||
-              existing_hash == nullptr) {
-            wrong_type = true;
-            return std::nullopt;
-          }
-          hash = *existing_hash;
-          deadline_us = existing->DeadlineUs();
-        }
-        (void)ApplyFieldValuePairs(args, &hash);
-        return HashObjectWithDeadline(std::move(hash), deadline_us);
-      },
-      std::move(record), now_us);
-
-  if (wrong_type) {
-    return protocol::Response::Error(kWrongTypeError);
-  }
-  return protocol::Response::SimpleString("OK");
-}
-
-std::optional<std::string> HGetAllCmd::CheckArity(
-    const std::vector<std::string_view>& args) const {
-  return CheckExactArity(args, 2, "hgetall");
-}
-
-protocol::Response HGetAllCmd::ExecCmd(
-    const std::vector<std::string_view>& args, cache::CacheEngine& engine,
-    std::uint64_t now_us) const {
-  auto obj = engine.Get(args[1], now_us);
-  bool wrong_type = false;
-  const cache::HashValue* hash = HashOrWrongType(obj, &wrong_type);
-  if (wrong_type) {
-    return protocol::Response::Error(kWrongTypeError);
-  }
-
-  std::vector<protocol::Response> values;
-  if (hash != nullptr) {
-    values.reserve(hash->Size() * 2);
-    hash->ForEachView([&](std::string_view field, std::string_view value) {
-      values.push_back(protocol::Response::BulkString(field));
-      values.push_back(protocol::Response::BulkString(value));
-    });
-  }
-  return protocol::Response::Array(std::move(values));
-}
-
-std::optional<std::string> HKeysCmd::CheckArity(
-    const std::vector<std::string_view>& args) const {
-  return CheckExactArity(args, 2, "hkeys");
-}
-
-protocol::Response HKeysCmd::ExecCmd(
-    const std::vector<std::string_view>& args, cache::CacheEngine& engine,
-    std::uint64_t now_us) const {
-  auto obj = engine.Get(args[1], now_us);
-  bool wrong_type = false;
-  const cache::HashValue* hash = HashOrWrongType(obj, &wrong_type);
-  if (wrong_type) {
-    return protocol::Response::Error(kWrongTypeError);
-  }
-
-  std::vector<protocol::Response> values;
-  if (hash != nullptr) {
-    values.reserve(hash->Size());
-    hash->ForEachView([&](std::string_view field, std::string_view) {
-      values.push_back(protocol::Response::BulkString(field));
-    });
-  }
-  return protocol::Response::Array(std::move(values));
-}
-
-std::optional<std::string> HValsCmd::CheckArity(
-    const std::vector<std::string_view>& args) const {
-  return CheckExactArity(args, 2, "hvals");
-}
-
-protocol::Response HValsCmd::ExecCmd(
-    const std::vector<std::string_view>& args, cache::CacheEngine& engine,
-    std::uint64_t now_us) const {
-  auto obj = engine.Get(args[1], now_us);
-  bool wrong_type = false;
-  const cache::HashValue* hash = HashOrWrongType(obj, &wrong_type);
-  if (wrong_type) {
-    return protocol::Response::Error(kWrongTypeError);
-  }
-
-  std::vector<protocol::Response> values;
-  if (hash != nullptr) {
-    values.reserve(hash->Size());
-    hash->ForEachView([&](std::string_view, std::string_view value) {
-      values.push_back(protocol::Response::BulkString(value));
-    });
-  }
-  return protocol::Response::Array(std::move(values));
-}
-
-std::optional<std::string> HIncrByCmd::CheckArity(
-    const std::vector<std::string_view>& args) const {
-  return CheckExactArity(args, 4, "hincrby");
-}
-
-protocol::Response HIncrByCmd::ExecCmd(
-    const std::vector<std::string_view>& args, cache::CacheEngine& engine,
-    std::uint64_t now_us) const {
+protocol::Response ExecHIncrBy(CommandArgsView args, cache::CacheEngine& engine,
+                               std::uint64_t now_us) {
   std::int64_t increment = 0;
   if (!common::ParseInt64(args[3], &increment)) {
     return protocol::Response::Error(kIntegerError);
   }
 
-  bool wrong_type = false;
-  bool invalid_integer = false;
-  bool overflow = false;
+  const char* error = nullptr;
   std::int64_t result = 0;
-  cache::BinlogRecord record = MakeRecord(args, "HINCRBY");
 
   engine.Update(
       args[1],
@@ -438,44 +187,32 @@ protocol::Response HIncrByCmd::ExecCmd(
         cache::HashValue hash;
         std::uint64_t deadline_us = 0;
         if (existing) {
-          const cache::HashValue* existing_hash = existing->Hash();
-          if (existing->Type() != cache::RedisObjectType::kHash ||
-              existing_hash == nullptr) {
-            wrong_type = true;
+          const cache::HashValue* current = existing->Hash();
+          if (existing->Type() != cache::RedisObjectType::kHash || current == nullptr) {
+            error = kWrongTypeError;
             return std::nullopt;
           }
-          hash = *existing_hash;
+          hash = *current;
           deadline_us = existing->DeadlineUs();
         }
-
-        std::int64_t current = 0;
-        const auto found = hash.FindView(args[2]);
-        if (found && !common::ParseInt64(*found, &current)) {
-          invalid_integer = true;
+        std::int64_t current_val = 0;
+        if (const auto found = hash.FindView(args[2]);
+            found && !common::ParseInt64(*found, &current_val)) {
+          error = kIntegerError;
           return std::nullopt;
         }
-        if (AddWouldOverflow(current, increment)) {
-          overflow = true;
+        if (!CheckedAddInt64(current_val, increment, &result)) {
+          error = kOverflowError;
           return std::nullopt;
         }
-
-        result = current + increment;
         const std::string encoded = std::to_string(result);
-        hash = hash.SetView(args[2], encoded);
-        return HashObjectWithDeadline(std::move(hash), deadline_us);
+        return WithOptionalDeadline(
+            cache::RedisObject::MakeHash(hash.SetView(args[2], encoded)), deadline_us);
       },
-      std::move(record), now_us);
+      MakeRecord("HINCRBY", args), now_us);
 
-  if (wrong_type) {
-    return protocol::Response::Error(kWrongTypeError);
-  }
-  if (invalid_integer) {
-    return protocol::Response::Error(kIntegerError);
-  }
-  if (overflow) {
-    return protocol::Response::Error(kOverflowError);
-  }
-  return protocol::Response::Integer(result);
+  return error ? protocol::Response::Error(error)
+               : protocol::Response::Integer(result);
 }
 
 }  // namespace command

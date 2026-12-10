@@ -967,3 +967,25 @@ CACHE_TEST(MasterTwoReplicasEventuallyReceiveSameLog) {
   RequireString(replica_a_engine, "k", 1000, "v");
   RequireString(replica_b_engine, "k", 1000, "v");
 }
+
+CACHE_TEST(MasterResetClearsOmittedPreviouslySyncedSlots) {
+  cache::CacheEngine master_engine;
+  WriteString(master_engine, "k", "v1", 100);
+  const std::size_t slot = common::SlotForKey("k");
+  master_engine.SlotById(slot).AckLogsThrough(1);
+
+  repl::MasterReplicator master(&master_engine);
+  const std::string s1 = repl::ReplicatorTestAccess::Hello(
+      master, repl::Frame::Hello("replica-r", repl::kProtocolVersion, "", {{slot, 0}}));
+  // Acknowledge slot at seq 1 in session 1.
+  master.Poll(repl::Frame::Hello("replica-r", repl::kProtocolVersion, s1, {{slot, 1}}), 16);
+
+  // Reconnect with empty session and omitted slot_positions (triggers reset=true).
+  auto frames = master.Poll(
+      repl::Frame::Hello("replica-r", repl::kProtocolVersion, "", {}), 16);
+  bool saw_snapshot = false;
+  for (const auto& f : frames) {
+    if (f.subcmd == repl::Subcmd::kSnapshot && f.slot_id == slot) saw_snapshot = true;
+  }
+  test::Require(saw_snapshot, "reset session resends snapshot for omitted previously-synced slot");
+}

@@ -1,138 +1,143 @@
 #include "command/command_dispatcher.h"
 
-#include "command/hash_cmd.h"
-#include "command/key_cmd.h"
-#include "command/scan_cmd.h"
-#include "command/set_cmd.h"
-#include "command/string_cmd.h"
-#include "command/zset_cmd.h"
+#include <algorithm>
+#include <array>
+#include <optional>
+
+#include "command/command_handlers.h"
+#include "common/hash.h"
 #include "common/parse_utils.h"
 
 namespace command {
+namespace {
 
-CommandDispatcher::CommandDispatcher() {
-  static SetCmd set_cmd;
-  static GetCmd get_cmd;
-  static MGetCmd mget_cmd;
-  static SetNxCmd setnx_cmd;
-  static GetSetCmd getset_cmd;
-  static StrLenCmd strlen_cmd;
-  static AppendCmd append_cmd;
-  static IncrCmd incr_cmd;
-  static DecrCmd decr_cmd;
-  static IncrByCmd incrby_cmd;
-  static DecrByCmd decrby_cmd;
-  static HSetCmd hset_cmd;
-  static HGetCmd hget_cmd;
-  static HDelCmd hdel_cmd;
-  static HExistsCmd hexists_cmd;
-  static HLenCmd hlen_cmd;
-  static HStrLenCmd hstrlen_cmd;
-  static HMGetCmd hmget_cmd;
-  static HMSetCmd hmset_cmd;
-  static HGetAllCmd hgetall_cmd;
-  static HKeysCmd hkeys_cmd;
-  static HValsCmd hvals_cmd;
-  static HIncrByCmd hincrby_cmd;
-  static SAddCmd sadd_cmd;
-  static SIsMemberCmd sismember_cmd;
-  static SRemCmd srem_cmd;
-  static SCardCmd scard_cmd;
-  static SMembersCmd smembers_cmd;
-  static SMIsMemberCmd smismember_cmd;
-  static SPopCmd spop_cmd;
-  static SRandMemberCmd srandmember_cmd;
-  static ZAddCmd zadd_cmd;
-  static ZScoreCmd zscore_cmd;
-  static ZRemCmd zrem_cmd;
-  static ZCardCmd zcard_cmd;
-  static ZRankCmd zrank_cmd;
-  static ZRevRankCmd zrevrank_cmd;
-  static ZCountCmd zcount_cmd;
-  static ZIncrByCmd zincrby_cmd;
-  static ZRangeCmd zrange_cmd;
-  static ExistsCmd exists_cmd;
-  static TypeCmd type_cmd;
-  static PTtlCmd pttl_cmd;
-  static ScanCmd scan_cmd;
-  static DelCmd del_cmd;
-  static ExpireCmd expire_cmd;
-  static TtlCmd ttl_cmd;
+struct CommandSpec {
+  std::string_view upper_name;
+  const char* lower_name;
+  CommandHandler handler;
+  std::uint8_t min_arity;
+  std::uint8_t max_arity;  // 0 = unbounded
+  bool even_arity = false;
+  bool write_cmd = false;
+  bool multi_key = false;
+};
 
-  commands_["SET"] = {&set_cmd, true};
-  commands_["GET"] = {&get_cmd, false};
-  commands_["MGET"] = {&mget_cmd, false, true};
-  commands_["SETNX"] = {&setnx_cmd, true};
-  commands_["GETSET"] = {&getset_cmd, true};
-  commands_["STRLEN"] = {&strlen_cmd, false};
-  commands_["APPEND"] = {&append_cmd, true};
-  commands_["INCR"] = {&incr_cmd, true};
-  commands_["DECR"] = {&decr_cmd, true};
-  commands_["INCRBY"] = {&incrby_cmd, true};
-  commands_["DECRBY"] = {&decrby_cmd, true};
-  commands_["HSET"] = {&hset_cmd, true};
-  commands_["HGET"] = {&hget_cmd, false};
-  commands_["HDEL"] = {&hdel_cmd, true};
-  commands_["HEXISTS"] = {&hexists_cmd, false};
-  commands_["HLEN"] = {&hlen_cmd, false};
-  commands_["HSTRLEN"] = {&hstrlen_cmd, false};
-  commands_["HMGET"] = {&hmget_cmd, false};
-  commands_["HMSET"] = {&hmset_cmd, true};
-  commands_["HGETALL"] = {&hgetall_cmd, false};
-  commands_["HKEYS"] = {&hkeys_cmd, false};
-  commands_["HVALS"] = {&hvals_cmd, false};
-  commands_["HINCRBY"] = {&hincrby_cmd, true};
-  commands_["SADD"] = {&sadd_cmd, true};
-  commands_["SISMEMBER"] = {&sismember_cmd, false};
-  commands_["SREM"] = {&srem_cmd, true};
-  commands_["SCARD"] = {&scard_cmd, false};
-  commands_["SMEMBERS"] = {&smembers_cmd, false};
-  commands_["SMISMEMBER"] = {&smismember_cmd, false};
-  commands_["SPOP"] = {&spop_cmd, true};
-  commands_["SRANDMEMBER"] = {&srandmember_cmd, false};
-  commands_["ZADD"] = {&zadd_cmd, true};
-  commands_["ZSCORE"] = {&zscore_cmd, false};
-  commands_["ZREM"] = {&zrem_cmd, true};
-  commands_["ZCARD"] = {&zcard_cmd, false};
-  commands_["ZRANK"] = {&zrank_cmd, false};
-  commands_["ZREVRANK"] = {&zrevrank_cmd, false};
-  commands_["ZCOUNT"] = {&zcount_cmd, false};
-  commands_["ZINCRBY"] = {&zincrby_cmd, true};
-  commands_["ZRANGE"] = {&zrange_cmd, false};
-  commands_["EXISTS"] = {&exists_cmd, false, true};
-  commands_["TYPE"] = {&type_cmd, false};
-  commands_["PTTL"] = {&pttl_cmd, false};
-  commands_["SCAN"] = {&scan_cmd, false};
-  commands_["DEL"] = {&del_cmd, true};
-  commands_["EXPIRE"] = {&expire_cmd, true};
-  commands_["TTL"] = {&ttl_cmd, false};
+// Strictly sorted by upper_name for zero-allocation binary search.
+constexpr std::array<CommandSpec, 47> kCommands{{
+    {"APPEND", "append", ExecAppend, 3, 3, false, true},
+    {"DECR", "decr", ExecDecr, 2, 2, false, true},
+    {"DECRBY", "decrby", ExecDecrBy, 3, 3, false, true},
+    {"DEL", "del", ExecDel, 2, 0, false, true},
+    {"EXISTS", "exists", ExecExists, 2, 0, false, false, true},
+    {"EXPIRE", "expire", ExecExpire, 3, 3, false, true},
+    {"GET", "get", ExecGet, 2, 2},
+    {"GETSET", "getset", ExecGetSet, 3, 3, false, true},
+    {"HDEL", "hdel", ExecHDel, 3, 0, false, true},
+    {"HEXISTS", "hexists", ExecHExists, 3, 3},
+    {"HGET", "hget", ExecHGet, 3, 3},
+    {"HGETALL", "hgetall", ExecHGetAll, 2, 2},
+    {"HINCRBY", "hincrby", ExecHIncrBy, 4, 4, false, true},
+    {"HKEYS", "hkeys", ExecHKeys, 2, 2},
+    {"HLEN", "hlen", ExecHLen, 2, 2},
+    {"HMGET", "hmget", ExecHMGet, 3, 0},
+    {"HMSET", "hmset", ExecHMSet, 4, 0, true, true},
+    {"HSET", "hset", ExecHSet, 4, 0, true, true},
+    {"HSTRLEN", "hstrlen", ExecHStrLen, 3, 3},
+    {"HVALS", "hvals", ExecHVals, 2, 2},
+    {"INCR", "incr", ExecIncr, 2, 2, false, true},
+    {"INCRBY", "incrby", ExecIncrBy, 3, 3, false, true},
+    {"MGET", "mget", ExecMGet, 2, 0, false, false, true},
+    {"PTTL", "pttl", ExecPTtl, 2, 2},
+    {"SADD", "sadd", ExecSAdd, 3, 0, false, true},
+    {"SCAN", "scan", ExecScan, 2, 0},
+    {"SCARD", "scard", ExecSCard, 2, 2},
+    {"SET", "set", ExecSet, 3, 0, false, true},
+    {"SETNX", "setnx", ExecSetNx, 3, 3, false, true},
+    {"SISMEMBER", "sismember", ExecSIsMember, 3, 3},
+    {"SMEMBERS", "smembers", ExecSMembers, 2, 2},
+    {"SMISMEMBER", "smismember", ExecSMIsMember, 3, 0},
+    {"SPOP", "spop", ExecSPop, 2, 3, false, true},
+    {"SRANDMEMBER", "srandmember", ExecSRandMember, 2, 3},
+    {"SREM", "srem", ExecSRem, 3, 0, false, true},
+    {"STRLEN", "strlen", ExecStrLen, 2, 2},
+    {"TTL", "ttl", ExecTtl, 2, 2},
+    {"TYPE", "type", ExecType, 2, 2},
+    {"ZADD", "zadd", ExecZAdd, 4, 0, false, true},
+    {"ZCARD", "zcard", ExecZCard, 2, 2},
+    {"ZCOUNT", "zcount", ExecZCount, 4, 4},
+    {"ZINCRBY", "zincrby", ExecZIncrBy, 4, 4, false, true},
+    {"ZRANGE", "zrange", ExecZRange, 4, 0},
+    {"ZRANK", "zrank", ExecZRank, 3, 3},
+    {"ZREM", "zrem", ExecZRem, 3, 0, false, true},
+    {"ZREVRANK", "zrevrank", ExecZRevRank, 3, 3},
+    {"ZSCORE", "zscore", ExecZScore, 3, 3},
+}};
+
+constexpr bool CommandsSorted() {
+  for (std::size_t i = 1; i < kCommands.size(); ++i) {
+    if (!(kCommands[i - 1].upper_name < kCommands[i].upper_name)) return false;
+  }
+  return true;
+}
+static_assert(CommandsSorted(), "kCommands must be strictly sorted by upper_name");
+
+const CommandSpec* FindCommand(std::string_view raw_name) {
+  if (raw_name.size() > 32) return nullptr;
+  char buf[32];
+  for (std::size_t i = 0; i < raw_name.size(); ++i) {
+    const unsigned char ch = static_cast<unsigned char>(raw_name[i]);
+    buf[i] = ch >= 'a' && ch <= 'z' ? static_cast<char>(ch - 'a' + 'A')
+                                    : static_cast<char>(ch);
+  }
+  const std::string_view key(buf, raw_name.size());
+  const auto it = std::lower_bound(
+      kCommands.begin(), kCommands.end(), key,
+      [](const CommandSpec& spec, std::string_view name) {
+        return spec.upper_name < name;
+      });
+  return (it != kCommands.end() && it->upper_name == key) ? &*it : nullptr;
 }
 
+std::optional<std::string> CheckArity(const CommandSpec& spec, std::size_t argc) {
+  if (argc < spec.min_arity || (spec.max_arity != 0 && argc > spec.max_arity) ||
+      (spec.even_arity && argc % 2 != 0)) {
+    return std::string("ERR wrong number of arguments for '") + spec.lower_name +
+           "' command";
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
 bool CommandDispatcher::IsWriteCommand(std::string_view command) const {
-  std::string cmd_name = common::ToUpperAscii(command);
-  auto it = commands_.find(cmd_name);
-  return it != commands_.end() && it->second.write_cmd;
+  const CommandSpec* spec = FindCommand(command);
+  return spec != nullptr && spec->write_cmd;
 }
 
 protocol::Response CommandDispatcher::ExecuteReadOnly(
     const std::vector<std::string>& args, cache::CacheEngine& engine,
     std::uint64_t now_us, const std::function<bool(std::size_t)>& can_read) const {
   if (args.empty()) return protocol::Response::Error("ERR empty command");
-  const auto name = common::ToUpperAscii(args[0]);
-  const auto entry = commands_.find(name);
-  if (entry == commands_.end()) return Execute(args, engine, now_us);
-  if (entry->second.write_cmd)
-    return protocol::Response::Error("READONLY replica does not accept writes");
-  std::vector<std::string_view> views(args.begin(), args.end());
-  if (auto error = entry->second.cmd->CheckArity(views))
-    return protocol::Response::Error(*error);
-  if (name == "SCAN") return ExecuteScan(views, engine, now_us, can_read);
-  const auto end = entry->second.multi_key ? args.size() : std::size_t{2};
-  for (std::size_t i = 1; i < end; ++i) {
-    if (!can_read(common::SlotForKey(args[i])))
-      return protocol::Response::Error("TRYAGAIN slot is syncing");
+  const CommandSpec* spec = FindCommand(args[0]);
+  if (spec == nullptr) {
+    return protocol::Response::Error("ERR unknown command '" +
+                                     common::ToUpperAscii(args[0]) + "'");
   }
-  return Execute(views, engine, now_us);
+  if (spec->write_cmd) {
+    return protocol::Response::Error("READONLY replica does not accept writes");
+  }
+  std::vector<std::string_view> views(args.begin(), args.end());
+  if (auto error = CheckArity(*spec, views.size())) {
+    return protocol::Response::Error(*error);
+  }
+  if (spec->handler == ExecScan) return ExecuteScan(views, engine, now_us, can_read);
+  const std::size_t end = spec->multi_key ? args.size() : std::size_t{2};
+  for (std::size_t i = 1; i < end; ++i) {
+    if (!can_read(common::SlotForKey(args[i]))) {
+      return protocol::Response::Error("TRYAGAIN slot is syncing");
+    }
+  }
+  return spec->handler(views, engine, now_us);
 }
 
 protocol::Response CommandDispatcher::Execute(
@@ -145,11 +150,15 @@ protocol::Response CommandDispatcher::Execute(
     const std::vector<std::string_view>& args, cache::CacheEngine& engine,
     std::uint64_t now_us) const {
   if (args.empty()) return protocol::Response::Error("ERR empty command");
-  const auto name = common::ToUpperAscii(args[0]);
-  const auto entry = commands_.find(name);
-  if (entry == commands_.end()) return protocol::Response::Error("ERR unknown command '" + name + "'");
-  if (auto error = entry->second.cmd->CheckArity(args)) return protocol::Response::Error(*error);
-  return entry->second.cmd->ExecCmd(args, engine, now_us);
+  const CommandSpec* spec = FindCommand(args[0]);
+  if (spec == nullptr) {
+    return protocol::Response::Error("ERR unknown command '" +
+                                     common::ToUpperAscii(args[0]) + "'");
+  }
+  if (auto error = CheckArity(*spec, args.size())) {
+    return protocol::Response::Error(*error);
+  }
+  return spec->handler(args, engine, now_us);
 }
 
 }  // namespace command
