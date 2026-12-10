@@ -261,27 +261,33 @@ class BenchEnv:
         return ManagedServer(spec, self.cache_bin, self.redis_bin)
 
     def prefill_strings(self, port: int, key_count: int, val_size: int = 16) -> dict[str, Any]:
-        cmd = [
-            str(self.bench_bin), f"--server=127.0.0.1:{port}", "--command=SET",
-            f"--key-count={key_count}", "--key-size=16", f"--value-size={val_size}",
-            "--qps=5000000", *D64, "--timeout-ms=5000", "--seconds=180",
-        ]
-        t0 = time.monotonic()
-        summary = parse_summary(subprocess.run(cmd, capture_output=True, text=True, check=True).stdout)
-        assert summary["failed"] == 0 and summary["success"] == key_count, f"Prefill SET mismatch: {summary}"
-        return {"elapsed_sec": round(time.monotonic() - t0, 3), "summary": summary}
+        val, t0 = b"v" * val_size, time.monotonic()
+        with RespClient(port, timeout=60.0) as client:
+            buf, pending = bytearray(), 0
+            for k in range(key_count):
+                buf.extend(pack_cmd(b"SET", f"{k:016d}".encode("ascii"), val))
+                pending += 1
+                if pending >= 200 or len(buf) >= 256 * 1024:
+                    client.pipeline(bytes(buf), pending)
+                    buf.clear()
+                    pending = 0
+            if pending:
+                client.pipeline(bytes(buf), pending)
+            assert client.execute("GET", f"{0:016d}") == val
+            assert client.execute("GET", f"{key_count - 1:016d}") == val
+        return {"elapsed_sec": round(time.monotonic() - t0, 3), "keys": key_count}
 
     def run_case(
         self, server: ManagedServer, bench_args: list[str], seconds: int | None = None,
         warmup_sec: int = 2, redis_stat_cmd: str | None = None,
-        expect_zero_drop: bool = False, check_ps: bool = False,
+        expect_zero_drop: bool = False, check_ps: bool = False, timeout_ms: int = 1000,
     ) -> dict[str, Any]:
         assert server.proc is not None
         dur = self.seconds if seconds is None else seconds
         srv_pid = server.proc.pid
         calls_before = server.redis_cmd_calls(redis_stat_cmd) if redis_stat_cmd else None
         sample_end = max(warmup_sec + 1, dur - 1)
-        cmd = [str(self.bench_bin), f"--server=127.0.0.1:{server.port}", f"--seconds={dur}", "--timeout-ms=1000", *bench_args]
+        cmd = [str(self.bench_bin), f"--server=127.0.0.1:{server.port}", f"--seconds={dur}", f"--timeout-ms={timeout_ms}", *bench_args]
 
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
         assert proc.stdout is not None
@@ -354,18 +360,21 @@ class BenchEnv:
         return out
 
     def run_suite(
-        self, specs: list[ServerSpec], cases: list[tuple[str, list[str], str, bool]],
+        self, specs: list[ServerSpec], cases: list[tuple[Any, ...]],
         setup_fn: Callable[[ManagedServer], None] | None = None,
         verify_fn: Callable[[ManagedServer], None] | None = None,
     ) -> dict[str, dict[str, Any]]:
-        res: dict[str, dict[str, Any]] = {name: {} for name, *_ in cases}
+        res: dict[str, dict[str, Any]] = {case[0]: {} for case in cases}
         for spec in specs:
             with self.server(spec) as srv:
                 if setup_fn:
                     setup_fn(srv)
                     time.sleep(1.5)
-                for name, args, stat_cmd, zero_drop in cases:
-                    r = self.run_case(srv, args, redis_stat_cmd=stat_cmd, expect_zero_drop=zero_drop)
+                for case in cases:
+                    name, args, stat_cmd, zero_drop = case[:4]
+                    timeout_ms = case[4] if len(case) > 4 else 1000
+                    r = self.run_case(srv, args, redis_stat_cmd=stat_cmd,
+                                      expect_zero_drop=zero_drop, timeout_ms=timeout_ms)
                     res[name][spec.name] = r
                     log_case(name, spec.name, r)
                 if verify_fn:
@@ -436,7 +445,7 @@ class BenchEnv:
 
     def run_group_b(self, specs: list[ServerSpec]) -> dict[str, Any]:
         print("\n=== Group B: String Read/Write (200K keys, 16B/16B) ===", flush=True)
-        gb = ["--command=GET", "--key-count=200000", "--key-size=16"]
+        gb = ["--cmd=GET __rand__int__", "--rand_int_count=200000", "--rand_int_length=16"]
         sb = ["--cmd=SET __rand__int__ __rand_str__", "--rand_int_count=200000", "--rand_int_length=16", "--rand_str_length=16"]
         cases = [
             ("B1_get_d1", [*gb, "--qps=3000000", *D1], "get", False),
@@ -450,16 +459,30 @@ class BenchEnv:
         return self.run_suite(specs, cases, lambda s: self.prefill_strings(s.port, 200_000, 16))
 
     def run_group_c(self, specs: list[ServerSpec]) -> dict[str, Any]:
-        print("\n=== Group C: Hash Read/Write (8 elements vs 10,000 elements) ===", flush=True)
+        print("\n=== Group C: Hash Read/Write (8 elements vs 10,000 elements, incl. HGETALL) ===", flush=True)
         res: dict[str, Any] = {}
         for tag, kcnt, ecnt in (("C1", 100_000, 8), ("C2", 200, 10_000)):
             sfx = "8" if ecnt == 8 else "10k"
             rc = [f"--rand_int_count={ecnt}", "--rand_int_length=16"]
             wc = [*rc, "--rand_str_length=16"]
             kr = f"h:__rand__int:{kcnt}__"
-            cases = [
+            hga = [f"--cmd=HGETALL {kr}", "--rand_int_length=16"]
+            if ecnt == 8:
+                hga_cases: list[tuple[Any, ...]] = [
+                    (f"{tag}_hgetall_{sfx}_d1", [*hga, "--qps=3000000", *D1], "hgetall", False),
+                    (f"{tag}_hgetall_{sfx}_d64", [*hga, "--qps=5000000", *D64], "hgetall", False),
+                    (f"{tag}_hgetall_{sfx}_40k", [*hga, "--qps=40000", *D1], "hgetall", True),
+                ]
+            else:
+                hga_cases = [
+                    (f"{tag}_hgetall_{sfx}_d1", [*hga, "--qps=100000", *D1], "hgetall", False, 5000),
+                    (f"{tag}_hgetall_{sfx}_d8", [*hga, "--qps=100000", "--threads=4", "--clients=16", "--pipeline-len=8"], "hgetall", False, 5000),
+                    (f"{tag}_hgetall_{sfx}_1k", [*hga, "--qps=1000", "--threads=2", "--clients=16", "--pipeline-len=1"], "hgetall", True, 5000),
+                ]
+            cases: list[tuple[Any, ...]] = [
                 (f"{tag}_hget_{sfx}_d1", [f"--cmd=HGET {kr} __rand__int__", *rc, "--qps=3000000", *D1], "hget", False),
                 (f"{tag}_hget_{sfx}_d64", [f"--cmd=HGET {kr} __rand__int__", *rc, "--qps=5000000", *D64], "hget", False),
+                *hga_cases,
                 (f"{tag}_hset_{sfx}_d1", [f"--cmd=HSET {kr} __rand__int__ __rand_str__", *wc, "--qps=3000000", *D1], "hset", False),
                 (f"{tag}_hset_{sfx}_d64", [f"--cmd=HSET {kr} __rand__int__ __rand_str__", *wc, "--qps=5000000", *D64], "hset", False),
                 (f"{tag}_hmset3_{sfx}_d1", [f"--cmd=HMSET {kr} __rand__int__ __rand_str__ __rand__int__ __rand_str__ __rand__int__ __rand_str__", *wc, "--qps=3000000", *D1], "hmset", False),
@@ -509,9 +532,10 @@ class BenchEnv:
     def run_recheck(self) -> dict[str, Any]:
         print("\n=== Stability Recheck (Round 2 on Key Representative Cases) ===", flush=True)
         pair, out = ALL_SPECS[:2], {}
-        out.update(self.run_suite(pair, [("B1_get_d1_rep2", ["--command=GET", "--key-count=200000", "--key-size=16", "--qps=3000000", *D1], "get", False)], lambda s: self.prefill_strings(s.port, 200_000, 16)))
+        out.update(self.run_suite(pair, [("B1_get_d1_rep2", ["--cmd=GET __rand__int__", "--rand_int_count=200000", "--rand_int_length=16", "--qps=3000000", *D1], "get", False)], lambda s: self.prefill_strings(s.port, 200_000, 16)))
         out.update(self.run_suite(pair, [
             ("C2_hget_10k_d1_rep2", ["--cmd=HGET h:__rand__int:200__ __rand__int__", "--rand_int_count=10000", "--rand_int_length=16", "--qps=3000000", *D1], "hget", False),
+            ("C2_hgetall_10k_d1_rep2", ["--cmd=HGETALL h:__rand__int:200__", "--rand_int_length=16", "--qps=100000", *D1], "hgetall", False, 5000),
             ("C2_hset_10k_d1_rep2", ["--cmd=HSET h:__rand__int:200__ __rand__int__ __rand_str__", "--rand_int_count=10000", "--rand_int_length=16", "--rand_str_length=16", "--qps=3000000", *D1], "hset", False),
         ], lambda s: prefill_collection(s.port, "hash", 200, 10_000)))
         out.update(self.run_suite(pair, [("D2_sismember_10k_d1_rep2", ["--cmd=SISMEMBER s:__rand__int:200__ __rand__int__", "--rand_int_count=10000", "--rand_int_length=16", "--qps=3000000", *D1], "sismember", False)], lambda s: prefill_collection(s.port, "set", 200, 10_000)))
