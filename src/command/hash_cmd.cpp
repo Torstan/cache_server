@@ -86,15 +86,15 @@ const cache::HashValue* HashOrWrongType(
 
 std::int64_t ApplyFieldValuePairs(
     const std::vector<std::string_view>& args, cache::HashValue* hash) {
-  std::int64_t added = 0;
-  for (std::size_t index = 2; index < args.size(); index += 2) {
-    const cache::PackedString field(args[index]);
-    if (hash->Find(field) == nullptr) {
-      ++added;
-    }
-    *hash = hash->Set(field, cache::PackedString(args[index + 1]));
+  const std::size_t before = hash->Size();
+  if (args.size() == 4) {
+    *hash = hash->SetView(args[2], args[3]);
+  } else {
+    *hash = hash->SetBatchViews((args.size() - 2) / 2, [&](std::size_t i) {
+      return std::pair{args[2 + 2 * i], args[3 + 2 * i]};
+    });
   }
-  return added;
+  return static_cast<std::int64_t>(hash->Size() - before);
 }
 
 bool AddWouldOverflow(std::int64_t value, std::int64_t increment) {
@@ -165,11 +165,11 @@ protocol::Response HGetCmd::ExecCmd(
   if (hash == nullptr) {
     return protocol::Response::NullBulk();
   }
-  const cache::PackedString* found = hash->FindAs(args[2]);
+  const auto found = hash->FindView(args[2]);
   if (!found) {
     return protocol::Response::NullBulk();
   }
-  return protocol::Response::BulkString(found->ToString());
+  return protocol::Response::BulkString(*found);
 }
 
 std::optional<std::string> HDelCmd::CheckArity(
@@ -198,19 +198,8 @@ protocol::Response HDelCmd::ExecCmd(
           return {false, std::nullopt};
         }
 
-        cache::HashValue hash = *existing_hash;
-        for (std::size_t index = 2; index < args.size(); ++index) {
-          const cache::PackedString field(args[index]);
-          if (hash.Find(field) == nullptr) {
-            continue;
-          }
-          auto next = hash.Erase(field);
-          if (!next.has_value()) {
-            continue;
-          }
-          hash = std::move(*next);
-          ++removed;
-        }
+        auto hash = existing_hash->EraseBatch(args.begin() + 2, args.end());
+        removed = static_cast<std::int64_t>(existing_hash->Size() - hash.Size());
 
         if (removed == 0) {
           return {false, std::nullopt};
@@ -240,7 +229,7 @@ protocol::Response HExistsCmd::ExecCmd(
   if (wrong_type) {
     return protocol::Response::Error(kWrongTypeError);
   }
-  const bool exists = hash != nullptr && hash->FindAs(args[2]) != nullptr;
+  const bool exists = hash != nullptr && hash->ContainsAs(args[2]);
   return protocol::Response::Integer(exists ? 1 : 0);
 }
 
@@ -279,9 +268,9 @@ protocol::Response HStrLenCmd::ExecCmd(
   if (hash == nullptr) {
     return protocol::Response::Integer(0);
   }
-  const cache::PackedString* found = hash->FindAs(args[2]);
+  const auto found = hash->FindView(args[2]);
   return protocol::Response::Integer(
-      found == nullptr ? 0 : static_cast<std::int64_t>(found->Size()));
+      found ? static_cast<std::int64_t>(found->size()) : 0);
 }
 
 std::optional<std::string> HMGetCmd::CheckArity(
@@ -302,12 +291,9 @@ protocol::Response HMGetCmd::ExecCmd(
   std::vector<protocol::Response> values;
   values.reserve(args.size() - 2);
   for (std::size_t index = 2; index < args.size(); ++index) {
-    const cache::PackedString* found = hash == nullptr ? nullptr : hash->FindAs(args[index]);
-    if (found == nullptr) {
-      values.push_back(protocol::Response::NullBulk());
-    } else {
-      values.push_back(protocol::Response::BulkString(found->ToString()));
-    }
+    const auto found = hash ? hash->FindView(args[index]) : std::nullopt;
+    values.push_back(found ? protocol::Response::BulkString(*found)
+                           : protocol::Response::NullBulk());
   }
   return protocol::Response::Array(std::move(values));
 }
@@ -368,10 +354,9 @@ protocol::Response HGetAllCmd::ExecCmd(
   std::vector<protocol::Response> values;
   if (hash != nullptr) {
     values.reserve(hash->Size() * 2);
-    hash->ForEach([&](const cache::PackedString& field,
-                      const cache::PackedString& value) {
-      values.push_back(protocol::Response::BulkString(field.ToString()));
-      values.push_back(protocol::Response::BulkString(value.ToString()));
+    hash->ForEachView([&](std::string_view field, std::string_view value) {
+      values.push_back(protocol::Response::BulkString(field));
+      values.push_back(protocol::Response::BulkString(value));
     });
   }
   return protocol::Response::Array(std::move(values));
@@ -395,9 +380,8 @@ protocol::Response HKeysCmd::ExecCmd(
   std::vector<protocol::Response> values;
   if (hash != nullptr) {
     values.reserve(hash->Size());
-    hash->ForEach([&](const cache::PackedString& field,
-                      const cache::PackedString&) {
-      values.push_back(protocol::Response::BulkString(field.ToString()));
+    hash->ForEachView([&](std::string_view field, std::string_view) {
+      values.push_back(protocol::Response::BulkString(field));
     });
   }
   return protocol::Response::Array(std::move(values));
@@ -421,9 +405,8 @@ protocol::Response HValsCmd::ExecCmd(
   std::vector<protocol::Response> values;
   if (hash != nullptr) {
     values.reserve(hash->Size());
-    hash->ForEach([&](const cache::PackedString&,
-                      const cache::PackedString& value) {
-      values.push_back(protocol::Response::BulkString(value.ToString()));
+    hash->ForEachView([&](std::string_view, std::string_view value) {
+      values.push_back(protocol::Response::BulkString(value));
     });
   }
   return protocol::Response::Array(std::move(values));
@@ -466,9 +449,8 @@ protocol::Response HIncrByCmd::ExecCmd(
         }
 
         std::int64_t current = 0;
-        const cache::PackedString field(args[2]);
-        const cache::PackedString* found = hash.Find(field);
-        if (found != nullptr && !common::ParseInt64(found->View(), &current)) {
+        const auto found = hash.FindView(args[2]);
+        if (found && !common::ParseInt64(*found, &current)) {
           invalid_integer = true;
           return std::nullopt;
         }
@@ -478,7 +460,8 @@ protocol::Response HIncrByCmd::ExecCmd(
         }
 
         result = current + increment;
-        hash = hash.Set(field, cache::PackedString(std::to_string(result)));
+        const std::string encoded = std::to_string(result);
+        hash = hash.SetView(args[2], encoded);
         return HashObjectWithDeadline(std::move(hash), deadline_us);
       },
       std::move(record), now_us);

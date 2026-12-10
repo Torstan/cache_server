@@ -558,10 +558,9 @@ CACHE_TEST(SlaveApplyReplaysGenericCommandTypes) {
                 "hash type replays");
   const cache::HashValue* hash_map = hash->Hash();
   test::Require(hash_map != nullptr, "hash pointer exists");
-  const cache::PackedString* hash_value =
-      hash_map->Find(cache::PackedString("f"));
-  test::Require(hash_value != nullptr, "hash field exists");
-  test::RequireEqual(hash_value->ToString(), "v", "hash field value");
+  const auto hash_value = hash_map->FindView(std::string_view("f"));
+  test::Require(hash_value.has_value(), "hash field exists");
+  test::RequireEqual(*hash_value, "v", "hash field value");
 
   apply({"SADD", "s", "m"});
   auto set = engine.Get("s", now_us);

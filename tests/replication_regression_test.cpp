@@ -313,3 +313,35 @@ CACHE_TEST(ReplicationLogBatchHasByteBudgetAndResumes) {
   test::Require(read.type == protocol::ResponseType::kBulkString && read.text == value,
                 "later poll completes the write sequence");
 }
+
+CACHE_TEST(CollectionSnapshotFollowedByPromotingIncrementalWrites) {
+  cache::CacheEngine source, target;
+  command::CommandDispatcher dispatcher;
+  repl::MasterReplicator master(&source);
+  repl::SlaveReplicator replica(&target);
+  Run(dispatcher, source, {"HSET", "h", "original", "1"});
+  Run(dispatcher, source, {"SADD", "s", "original"});
+  Run(dispatcher, source, {"ZADD", "z", "1", "original"});
+  master.SetGlobalBinlogBudget(0);
+  master.Maintain();
+  Poll(master, replica);
+
+  const std::string large(5000, 'x');
+  Run(dispatcher, source, {"HSET", "h", "new", "replaced", "new", large});
+  Run(dispatcher, source, {"SADD", "s", "original", large, large});
+  Run(dispatcher, source, {"ZADD", "z", "2", large});
+  Poll(master, replica);
+  auto read = [&](std::vector<std::string> args) {
+    return replica.ExecuteRead(args, 1'000'000, true);
+  };
+  auto hash = read({"HMGET", "h", "original", "new"});
+  test::Require(hash.type == protocol::ResponseType::kArray && hash.elements.size() == 2 &&
+                hash.elements[0].text == "1" && hash.elements[1].text == large,
+                "snapshot fields and last incremental value survive promotion");
+  auto set = read({"SMEMBERS", "s"});
+  test::Require(set.type == protocol::ResponseType::kArray && set.elements.size() == 2 &&
+                set.elements[0].text == "original" && set.elements[1].text == large,
+                "incremental SADD keeps both unique members");
+  test::Require(read({"ZCARD", "z"}).integer == 2 && read({"ZSCORE", "z", large}).text == "2",
+                "incremental ZADD retains the snapshot member and the new score");
+}

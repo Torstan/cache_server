@@ -9,6 +9,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "common/parse_utils.h"
@@ -99,23 +100,21 @@ std::string EncodeSnapshotPayload(const cache::ObjectMap& map) {
     } else if (object.Type() == cache::RedisObjectType::kHash) {
       PackBulk("hash", &out);
       PackBulk(std::to_string(object.Hash()->Size() * 2), &out);
-      object.Hash()->ForEach([&](const cache::PackedString& field,
-                                 const cache::PackedString& value) {
-        PackBulk(field.ToString(), &out);
-        PackBulk(value.ToString(), &out);
+      object.Hash()->ForEachView([&](std::string_view field, std::string_view value) {
+        PackBulk(field, &out);
+        PackBulk(value, &out);
       });
     } else if (object.Type() == cache::RedisObjectType::kSet) {
       PackBulk("set", &out);
       PackBulk(std::to_string(object.Set()->Size()), &out);
-      object.Set()->ForEach([&](const cache::PackedString& member) {
-        PackBulk(member.ToString(), &out);
+      object.Set()->ForEachView([&](std::string_view member) {
+        PackBulk(member, &out);
       });
     } else {
       PackBulk("zset", &out);
       PackBulk(std::to_string(object.ZSet()->Size() * 2), &out);
-      object.ZSet()->ForEach([&](const cache::PackedString& member,
-                                 double score) {
-        PackBulk(member.ToString(), &out);
+      object.ZSet()->ForEachView([&](std::string_view member, double score) {
+        PackBulk(member, &out);
         PackBulk(FormatScore(score), &out);
       });
     }
@@ -173,38 +172,32 @@ std::optional<cache::ObjectMap> DecodeSnapshotPayload(
         *field_count > root.element_count - index) {
       return std::nullopt;
     }
+    const auto* fields = root.elements + index;
+    index += *field_count;
 
     cache::RedisObject object;
     if (type == "string") {
       if (*field_count != 1) return std::nullopt;
-      object = cache::RedisObject::MakeString(root.elements[index++].text);
+      object = cache::RedisObject::MakeString(fields[0].text);
     } else if (type == "hash") {
       if ((*field_count % 2) != 0) return std::nullopt;
-      cache::HashValue hash;
-      for (std::uint64_t i = 0; i < *field_count; i += 2) {
-        cache::PackedString field(root.elements[index++].text);
-        cache::PackedString value(root.elements[index++].text);
-        hash = hash.Set(field, value);
-      }
-      object = cache::RedisObject::MakeHash(hash);
+      object = cache::RedisObject::MakeHash(cache::HashValue::FromEntryViews(
+          *field_count / 2, [&](std::size_t i) {
+            return std::pair{fields[2 * i].text, fields[2 * i + 1].text};
+          }));
     } else if (type == "set") {
-      cache::SetValue set;
-      for (std::uint64_t i = 0; i < *field_count; ++i) {
-        set = set.Add(cache::PackedString(root.elements[index++].text));
-      }
-      object = cache::RedisObject::MakeSet(set);
+      object = cache::RedisObject::MakeSet(cache::SetValue::FromKeyViews(
+          *field_count, [&](std::size_t i) { return fields[i].text; }));
     } else if (type == "zset") {
       if ((*field_count % 2) != 0) return std::nullopt;
-      cache::ZSetValue zset;
-      for (std::uint64_t i = 0; i < *field_count; i += 2) {
-        cache::PackedString member(root.elements[index++].text);
-        double score = 0.0;
-        if (!common::ParseFiniteDouble(root.elements[index++].text, &score)) {
+      std::vector<double> scores(*field_count / 2);
+      for (std::size_t i = 0; i < scores.size(); ++i) {
+        if (!common::ParseFiniteDouble(fields[2 * i + 1].text, &scores[i])) {
           return std::nullopt;
         }
-        zset = zset.Set(member, score);
       }
-      object = cache::RedisObject::MakeZSet(zset);
+      object = cache::RedisObject::MakeZSet(cache::ZSetValue::FromEntryViews(
+          scores.size(), [&](std::size_t i) { return std::pair{fields[2 * i].text, scores[i]}; }));
     } else {
       return std::nullopt;
     }

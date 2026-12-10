@@ -9,6 +9,7 @@
 
 #include "cache/binlog.h"
 
+#include "immutable_container/adaptive_immutable_tree.h"
 #include "immutable_container/imt_map.h"
 #include "immutable_container/imt_set.h"
 #include "immutable_container/packed_string.h"
@@ -37,11 +38,20 @@ struct WriteResult {
   std::uint64_t seq = 0;
 };
 
-using HashValue =
-    ImtMap<PackedString, PackedString, PackedStringLess, AtomicRefCount>;
-using SetValue = ImtSet<PackedString, PackedStringLess, AtomicRefCount>;
-using ZSetValue =
-    ImtMap<PackedString, double, std::less<PackedString>, AtomicRefCount>;
+using HashCompactPolicy = immutable_container::CompactPolicy<>;
+using SetCompactPolicy = immutable_container::CompactPolicy<>;
+using ZSetCompactPolicy = immutable_container::CompactPolicy<>;
+
+template <typename Value, typename Policy>
+using CollectionTree = immutable_container::AdaptiveImmutableTree<
+    PackedString, Value, PackedStringLess, AtomicRefCount, Policy>;
+
+using HashValue = ImtMap<PackedString, PackedString, PackedStringLess, AtomicRefCount,
+                         CollectionTree<PackedString, HashCompactPolicy>>;
+using SetValue = ImtSet<PackedString, PackedStringLess, AtomicRefCount,
+                        CollectionTree<immutable_container::UnitValue, SetCompactPolicy>>;
+using ZSetValue = ImtMap<PackedString, double, PackedStringLess, AtomicRefCount,
+                         CollectionTree<double, ZSetCompactPolicy>>;
 
 enum class RedisObjectType { kString, kHash, kSet, kZSet };
 
@@ -68,6 +78,8 @@ class RedisObject {
   std::uint64_t deadline_us_ = 0;
   std::variant<PackedString, HashValue, SetValue, ZSetValue> value_;
 };
+
+static_assert(sizeof(RedisObject) == 40, "Collection handles must fit the existing RedisObject");
 
 struct MutationResult {
   bool changed = false;

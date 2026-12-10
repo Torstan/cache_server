@@ -124,3 +124,11 @@ python3 -B tests/compare_cache_servers_test.py
 ```
 
 `redis-benchmark` 可能提示 `Could not fetch server CONFIG`。这是它读取 Redis 配置时产生的提示，实际吞吐量见 `SET` 和 `GET` 的输出。
+
+### 集合内存与命令基准
+
+在 macOS 上可对基线、命令优化版和当前存储实现做六轮配对测量。输出目录需为新路径，结果包含活跃堆、命令吞吐和延迟。普通写入的计时包含旧版本回收，另列持有旧快照时的写入结果。阈值扫描和查找策略的复跑步骤见[基准报告](bench/collections/RESULTS.md)。
+
+```sh
+python3 bench/collections/run.py paired /tmp/cache-collections-paired
+```

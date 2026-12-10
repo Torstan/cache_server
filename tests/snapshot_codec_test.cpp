@@ -1,9 +1,13 @@
 #include "test_harness.h"
 
+#include <algorithm>
+#include <initializer_list>
 #include <string>
+#include <string_view>
 
 #include "cache/redis_object.h"
 #include "common/parse_utils.h"
+#include "redis/resp.h"
 #include "repl/snapshot_codec.h"
 
 namespace {
@@ -44,8 +48,8 @@ CACHE_TEST(SnapshotCodecRoundTripsAllObjectTypes) {
   const cache::RedisObject* hash =
       decoded->Find(cache::PackedString("hash"));
   test::Require(hash != nullptr, "hash key decoded");
-  test::RequireEqual(hash->Hash()->Find(cache::PackedString("field"))->ToString(),
-                     "hvalue", "hash field value");
+  test::Require(hash->Hash()->FindView(std::string_view("field")) == "hvalue",
+                "hash field value");
 
   const cache::RedisObject* set = decoded->Find(cache::PackedString("set"));
   test::Require(set != nullptr, "set key decoded");
@@ -79,4 +83,32 @@ CACHE_TEST(SnapshotCodecPreservesExpiredObjectsForSubsequentReplay) {
 CACHE_TEST(SnapshotCodecRejectsMalformedPayload) {
   auto decoded = repl::DecodeSnapshotPayload("not-resp");
   test::Require(!decoded.has_value(), "malformed payload rejected");
+}
+
+CACHE_TEST(SnapshotV1CanonicalizesUnsortedDuplicateCollectionsAtEitherSize) {
+  auto wire = [](std::initializer_list<std::string_view> fields) {
+    std::string payload;
+    redis::PackArrayHeader(fields.size(), &payload);
+    for (auto field : fields) redis::PackBulkString(field, &payload);
+    return payload;
+  };
+  const std::string_view binary("b\0\xff", 3);
+  for (std::size_t length : {1, 5000}) {
+    const std::string member(length, 'a');
+    const auto legacy = wire({"CACHE.SNAPSHOT.V1", "3",
+        "z", "0", "zset", "6", binary, "-1", member, "1.5", binary, "2",
+        "s", "0", "set", "3", binary, member, binary,
+        "h", "5000", "hash", "6", binary, "first", member, "", binary, "last"});
+    const auto expected = wire({"CACHE.SNAPSHOT.V1", "3",
+        "h", "5000", "hash", "4", member, "", binary, "last",
+        "s", "0", "set", "2", member, binary,
+        "z", "0", "zset", "4", member, "1.5", binary, "2"});
+    for (auto input : {legacy, expected}) {
+      auto decoded = repl::DecodeSnapshotPayload(input);
+      test::Require(decoded.has_value(), "accept canonical and unsorted duplicate V1 entries");
+      std::fill(input.begin(), input.end(), '#');
+      test::RequireEqual(repl::EncodeSnapshotPayload(*decoded), expected,
+                         "both representations own canonical V1 entries after decoding");
+    }
+  }
 }

@@ -464,8 +464,7 @@ protocol::Response IncrementZSetMember(
           deadline_us = existing->DeadlineUs();
         }
 
-        const cache::PackedString packed_member(member);
-        const double* found = zset.Find(packed_member);
+        const double* found = zset.FindAs(member);
         const bool exists = found != nullptr;
         if ((exists && options.nx) || (!exists && options.xx)) {
           prevented = true;
@@ -494,7 +493,7 @@ protocol::Response IncrementZSetMember(
         }
 
         cache::RedisObject obj =
-            cache::RedisObject::MakeZSet(zset.Set(packed_member, next_score));
+            cache::RedisObject::MakeZSet(zset.SetView(member, next_score));
         return cache::MutationResult{
             true, PreserveDeadline(std::move(obj), deadline_us)};
       },
@@ -605,6 +604,16 @@ protocol::Response ZAddCmd::ExecCmd(
                                inputs[0].member, options);
   }
 
+  // Different members are independent. Keep each member's updates in request order.
+  const auto by_member = [](const ZAddInput& a, const ZAddInput& b) {
+    return a.member < b.member;
+  };
+  const bool needs_sort = !std::is_sorted(inputs.begin(), inputs.end(), by_member);
+  const bool filter_existing = options.nx && needs_sort;
+  if (needs_sort && !options.nx) {
+    std::stable_sort(inputs.begin(), inputs.end(), by_member);
+  }
+
   std::int64_t added_count = 0;
   std::int64_t changed_count = 0;
   bool wrong_type = false;
@@ -627,39 +636,58 @@ protocol::Response ZAddCmd::ExecCmd(
           deadline_us = existing->DeadlineUs();
         }
 
-        bool changed = false;
-        for (const ZAddInput& input : inputs) {
-          const cache::PackedString member(input.member);
-          const double* found = zset.Find(member);
-          if (found == nullptr) {
-            if (options.xx) {
-              continue;
+        if (filter_existing) {
+          if (!zset.Empty()) {
+            // An NX retry can reject the whole batch before sorting.
+            const auto exists = [&](const ZAddInput& input) {
+              return zset.ContainsAs(input.member);
+            };
+            const auto missing_end = std::remove_if(inputs.begin(), inputs.end(), exists);
+            if (missing_end == inputs.begin()) {
+              return cache::MutationResult{false, std::nullopt};
             }
-            zset = zset.Set(member, input.score);
-            ++added_count;
-            changed = true;
-            continue;
+            inputs.erase(missing_end, inputs.end());
           }
-
-          if (options.nx) {
-            continue;
-          }
-          if (options.gt && !(input.score > *found)) {
-            continue;
-          }
-          if (options.lt && !(input.score < *found)) {
-            continue;
-          }
-          if (input.score == *found) {
-            continue;
-          }
-          zset = zset.Set(member, input.score);
-          ++changed_count;
-          changed = true;
+          std::stable_sort(inputs.begin(), inputs.end(), by_member);
         }
 
-        if (!changed) {
+        std::vector<std::pair<std::string_view, double>> updates;
+        for (std::size_t i = 0; i < inputs.size();) {
+          const std::string_view member = inputs[i].member;
+          const double* original =
+              (filter_existing || zset.Empty()) ? nullptr : zset.FindAs(member);
+          const double* score = original;
+          do {
+            const double& next = inputs[i++].score;
+            if (!score) {
+              if (options.xx) continue;
+              ++added_count;
+            } else {
+              if (options.nx || next == *score || (options.gt && next < *score) ||
+                  (options.lt && next > *score)) continue;
+              ++changed_count;
+            }
+            score = &next;
+          } while (i < inputs.size() && inputs[i].member == member);
+
+          // An accepted input still counts if a later one restores the old score.
+          if (score == original) continue;
+          if (inputs.size() == 1) {
+            zset = zset.SetView(member, *score);
+          } else {
+            updates.emplace_back(member, *score);
+          }
+        }
+
+        if (added_count == 0 && changed_count == 0) {
           return cache::MutationResult{false, std::nullopt};
+        }
+        if (updates.size() == 1) {
+          zset = zset.SetView(updates[0].first, updates[0].second);
+        } else if (!updates.empty()) {
+          zset = zset.SetBatchViews(updates.size(), [&](std::size_t i) {
+            return updates[i];
+          });
         }
         cache::RedisObject obj = cache::RedisObject::MakeZSet(std::move(zset));
         return cache::MutationResult{
@@ -696,7 +724,7 @@ protocol::Response ZScoreCmd::ExecCmd(
   if (zset == nullptr) {
     return protocol::Response::Error(kWrongTypeError);
   }
-  const double* found = zset->Find(cache::PackedString(args[2]));
+  const double* found = zset->FindAs(args[2]);
   if (!found) {
     return protocol::Response::NullBulk();
   }
@@ -732,16 +760,8 @@ protocol::Response ZRemCmd::ExecCmd(
           return cache::MutationResult{false, std::nullopt};
         }
 
-        cache::ZSetValue zset = *existing_zset;
-        for (std::size_t index = 2; index < args.size(); ++index) {
-          std::optional<cache::ZSetValue> next =
-              zset.Erase(cache::PackedString(args[index]));
-          if (!next) {
-            continue;
-          }
-          zset = std::move(*next);
-          ++removed_count;
-        }
+        auto zset = existing_zset->EraseBatch(args.begin() + 2, args.end());
+        removed_count = static_cast<std::int64_t>(existing_zset->Size() - zset.Size());
         if (removed_count == 0) {
           return cache::MutationResult{false, std::nullopt};
         }

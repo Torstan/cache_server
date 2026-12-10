@@ -490,9 +490,15 @@ CACHE_TEST(ZSetCommandsMatchRedis62CoreSemantics) {
   RequireInteger(Exec(dispatcher, engine, now_us,
                       {"ZADD", "z", "1", "one", "2", "two", "3", "three"}),
                  3, "ZADD accepts multiple score-member pairs");
-  RequireInteger(Exec(dispatcher, engine, now_us,
-                      {"ZADD", "z", "NX", "10", "one", "4", "four"}),
-                 1, "ZADD NX only adds new members");
+  const std::initializer_list<std::string_view> nx_batch{
+      "ZADD", "z", "NX", "CH", "10", "one", "4", "four", "99", "two", "40", "four"};
+  RequireInteger(Exec(dispatcher, engine, now_us, nx_batch), 1,
+                 "ZADD NX CH counts a repeated new member once");
+  const auto nx_seq = engine.SlotForKey("z").Snapshot().published_seq;
+  RequireInteger(Exec(dispatcher, engine, now_us, nx_batch), 0,
+                 "retrying ZADD NX CH skips all existing members");
+  test::Require(engine.SlotForKey("z").Snapshot().published_seq == nx_seq,
+                "retrying ZADD NX CH does not publish another log");
   RequireBulk(Exec(dispatcher, engine, now_us, {"ZSCORE", "z", "one"}), "1",
               "ZADD NX does not update existing member");
   RequireInteger(Exec(dispatcher, engine, now_us,
@@ -705,4 +711,91 @@ CACHE_TEST(CommandDispatcherClassifiesReadAndWriteCommands) {
   test::Require(!dispatcher.IsWriteCommand("ttl"), "TTL is read");
   test::Require(!dispatcher.IsWriteCommand("NO_SUCH_COMMAND"),
                 "unknown command is not write");
+}
+
+CACHE_TEST(CollectionCommandsPreserveDuplicatesAndByteOrderAcrossPromotion) {
+  cache::CacheEngine engine;
+  command::CommandDispatcher dispatcher;
+  auto run = [&](std::initializer_list<std::string_view> args) {
+    return Exec(dispatcher, engine, 1'000'000, args);
+  };
+  const std::string_view binary("\xff\0", 2);
+  const std::string large(5000, 'a');
+  std::string request_value = large;
+  RequireInteger(run({"HSET", "h", "2", "first", binary, "", "2", "last"}), 2,
+                 "new fields count once in a batch");
+  RequireBulk(run({"HGET", "h", binary}), "", "empty field value is present");
+  RequireInteger(run({"HSET", "h", "2", request_value, "10", "a", "10", "b"}), 1,
+                 "promotion counts an overwritten field and a new field correctly");
+  request_value.front() = 'x';
+  RequireArrayTexts(run({"HKEYS", "h"}), {"10", "2", binary}, "binary field order");
+  RequireArrayTexts(run({"HMGET", "h", "2", "10"}), {large, "b"}, "last field values");
+  const auto hseq = engine.SlotForKey("h").Snapshot().published_seq;
+  RequireInteger(run({"HSET", "h", "2", large, "10", "b"}), 0, "identical fields add nothing");
+  test::Require(engine.SlotForKey("h").Snapshot().published_seq == hseq + 1,
+                "identical HSET still publishes its log");
+  RequireInteger(run({"HDEL", "h", "2", "10", binary, binary}), 3, "remove all fields once");
+  RequireInteger(run({"EXISTS", "h"}), 0, "deleting the last field removes the hash");
+
+  RequireInteger(run({"SADD", "s", "2", binary, "2"}), 2, "compact set deduplicates");
+  request_value = large;
+  RequireInteger(run({"SADD", "s", request_value, binary, "10", request_value}), 2,
+                 "promoting set deduplicates");
+  request_value.front() = 'x';
+  const auto seq = engine.SlotForKey("s").Snapshot().published_seq;
+  RequireInteger(run({"SADD", "s", large, "10", large}), 0, "duplicate batch is a no-op");
+  test::Require(engine.SlotForKey("s").Snapshot().published_seq == seq, "no log for duplicate batch");
+  RequireArrayTexts(run({"SMEMBERS", "s"}), {"10", "2", large, binary}, "binary member order");
+  RequireInteger(run({"SREM", "s", large, "10", "2", binary, binary}), 4, "remove all members once");
+  RequireInteger(run({"EXISTS", "s"}), 0, "deleting the last member removes the set");
+
+  RequireInteger(run({"ZADD", "z", "NX", "1", binary, "2", "other", "9", binary}), 2,
+                 "NX keeps the first score for a repeated new member");
+  const auto zseq = engine.SlotForKey("z").Snapshot().published_seq;
+  RequireInteger(run({"ZADD", "z", "CH", "3", binary, "2", "other", "1", binary}), 2,
+                 "CH counts both accepted changes even when the score returns to its old value");
+  test::Require(engine.SlotForKey("z").Snapshot().published_seq == zseq + 1,
+                "restoring the original score in one command still publishes a log");
+  RequireInteger(run({"ZADD", "z", "GT", "CH", "4", binary, "1", large, "3", binary}), 2,
+                 "GT sees the preceding score for a repeated member during promotion");
+  RequireBulk(run({"ZSCORE", "z", binary}), "4", "rejected trailing score leaves the prior update");
+  RequireInteger(run({"ZADD", "z", "XX", "LT", "5", binary, "1", "missing"}), 0,
+                 "all updates can be rejected on an existing tree");
+  test::Require(engine.SlotForKey("z").Snapshot().published_seq == zseq + 2,
+                "fully rejected batch does not advance the slot");
+
+  // Single-item long-string writes borrow request views and copy into owned storage.
+  std::string long_field(32, 'f');
+  std::string long_val(64, 'v');
+  RequireInteger(run({"HSET", "h-view", long_field, long_val}), 1,
+                 "single-item HSET inserts long field and value");
+  long_val.front() = 'X';
+  RequireBulk(run({"HGET", "h-view", long_field}), std::string(64, 'v'),
+              "single-item HSET owns its stored value");
+  RequireInteger(run({"HINCRBY", "h-view", "long-counter-field-name-1234", "7"}), 7,
+                 "HINCRBY creates long field via view");
+  RequireBulk(run({"HGET", "h-view", "long-counter-field-name-1234"}), "7",
+              "HINCRBY stores updated counter");
+
+  std::string long_member(32, 'm');
+  RequireInteger(run({"SADD", "s-view", long_member}), 1, "single-item SADD inserts long member");
+  long_member.front() = 'Y';
+  RequireInteger(run({"SISMEMBER", "s-view", std::string(32, 'm')}), 1,
+                 "single-item SADD owns its stored member");
+  RequireInteger(run({"SADD", "s-view", std::string(32, 'm')}), 0,
+                 "single-item duplicate SADD is a no-op");
+
+  // Empty-key unsorted ZADD NX skips existing filter and deduplicates keeping first score.
+  RequireInteger(run({"ZADD", "z-nx", "NX", "9", "z-member-long-12345", "1", "a-member-long-12345",
+                      "5", "z-member-long-12345"}),
+                 2, "unsorted NX on empty key deduplicates repeated members");
+  RequireBulk(run({"ZSCORE", "z-nx", "z-member-long-12345"}), "9",
+              "unsorted NX on empty key keeps the first score");
+  // Multi-input ZADD where only one member actually updates takes single-update path.
+  RequireInteger(run({"ZADD", "z-nx", "NX", "99", "a-member-long-12345", "3", "m-member-long-12345"}),
+                 1, "multi-input NX with one effective update adds only the missing member");
+  RequireBulk(run({"ZSCORE", "z-nx", "m-member-long-12345"}), "3",
+              "single effective update from multi-input batch is persisted");
+  RequireBulk(run({"ZINCRBY", "z-nx", "2.5", "m-member-long-12345"}), "5.5",
+              "ZINCRBY updates long member via view");
 }

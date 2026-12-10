@@ -123,18 +123,17 @@ protocol::Response SAddCmd::ExecCmd(
           set = *existing_set;
           deadline_us = existing->DeadlineUs();
         }
-        cache::SetValue next = set;
-        for (std::size_t i = 2; i < args.size(); ++i) {
-          cache::PackedString member(args[i]);
-          if (!next.Contains(member)) {
-            next = next.Add(std::move(member));
-            ++added_count;
-          }
+        const std::size_t before = set.Size();
+        if (args.size() == 3) {
+          if (auto next = set.InsertView(args[2])) set = std::move(*next);
+        } else {
+          set = set.InsertBatchViews(args.size() - 2, [&](std::size_t i) { return args[2 + i]; });
         }
+        added_count = static_cast<std::int64_t>(set.Size() - before);
         if (added_count == 0) {
           return std::nullopt;
         }
-        cache::RedisObject obj = cache::RedisObject::MakeSet(std::move(next));
+        cache::RedisObject obj = cache::RedisObject::MakeSet(std::move(set));
         return deadline_us ? obj.WithDeadline(deadline_us) : obj;
       },
       std::move(record), now_us);
@@ -191,17 +190,8 @@ protocol::Response SRemCmd::ExecCmd(
           return cache::MutationResult{false, std::nullopt};
         }
 
-        cache::SetValue next = *existing_set;
-        for (std::size_t i = 2; i < args.size(); ++i) {
-          cache::PackedString member(args[i]);
-          if (next.Contains(member)) {
-            auto erased = next.Erase(member);
-            if (erased.has_value()) {
-              next = std::move(*erased);
-              ++removed_count;
-            }
-          }
-        }
+        auto next = existing_set->EraseBatch(args.begin() + 2, args.end());
+        removed_count = static_cast<std::int64_t>(existing_set->Size() - next.Size());
         if (removed_count == 0) {
           return cache::MutationResult{false, std::nullopt};
         }
@@ -254,7 +244,12 @@ protocol::Response SMembersCmd::ExecCmd(
     if (set == nullptr) {
       return protocol::Response::Array({});
     }
-    return protocol::Response::Array(MembersToResponses(set->ToVector()));
+    std::vector<protocol::Response> values;
+    values.reserve(set->Size());
+    set->ForEachView([&](std::string_view member) {
+      values.push_back(protocol::Response::BulkString(member));
+    });
+    return protocol::Response::Array(std::move(values));
   });
 }
 
@@ -335,13 +330,7 @@ protocol::Response SPopCmd::ExecCmd(
         cache::BinlogRecord removal;
         removal.args = {"SREM", std::string(args[1])};
         for (const auto& member : picked) removal.args.push_back(member.ToString());
-        cache::SetValue next = *existing_set;
-        for (const cache::PackedString& member : picked) {
-          auto erased = next.Erase(member);
-          if (erased.has_value()) {
-            next = std::move(*erased);
-          }
-        }
+        auto next = existing_set->EraseBatch(picked.begin(), picked.end());
         if (next.Empty()) {
           return cache::MutationResult{true, std::nullopt, std::move(removal)};
         }
