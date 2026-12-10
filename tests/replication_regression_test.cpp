@@ -339,9 +339,12 @@ CACHE_TEST(CollectionSnapshotFollowedByPromotingIncrementalWrites) {
                 hash.elements[0].text == "1" && hash.elements[1].text == large,
                 "snapshot fields and last incremental value survive promotion");
   auto set = read({"SMEMBERS", "s"});
-  test::Require(set.type == protocol::ResponseType::kArray && set.elements.size() == 2 &&
-                set.elements[0].text == "original" && set.elements[1].text == large,
+  test::Require(set.type == protocol::ResponseType::kArray && set.elements.size() == 2,
                 "incremental SADD keeps both unique members");
+  const bool has_both =
+      (set.elements[0].text == "original" && set.elements[1].text == large) ||
+      (set.elements[0].text == large && set.elements[1].text == "original");
+  test::Require(has_both, "incremental SADD preserves both unique members");
   test::Require(read({"ZCARD", "z"}).integer == 2 && read({"ZSCORE", "z", large}).text == "2",
                 "incremental ZADD retains the snapshot member and the new score");
 }

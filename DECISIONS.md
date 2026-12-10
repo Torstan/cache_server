@@ -14,6 +14,8 @@
 
 2026-12-10 复测。首次计时为恢复样本保留了旧槽根，将普通写入在命令返回前释放旧版本的成本移出了窗口。修正后的阈值扫描对每种策略使用独立预填的集合，将回收计入普通写耗时。持有快照的写入在三版本配对实验中单列。12 组策略各运行六轮，HASH、SET 和 ZSET 的最低综合分仍在 128 条、4096 字节。[复测负载与结果](bench/collections/RESULTS.md)
 
+2026-12-10 部分替代说明：小集合单块紧凑存储（128 条 / 4096 字节上限）保持有效；超限后的晋升数据结构由平衡 AVL 替换为 8 路持久化 Hash-Trie + 紧凑叶，详见 [D003 大集合晋升改用 8 路持久化 Hash-Trie 与紧凑叶，叠加槽层透明查找与延迟日志](#d003-大集合晋升改用-8-路持久化-hash-trie-与紧凑叶叠加槽层透明查找与延迟日志)。
+
 ## D002 网络层改用持久 `FdWatcher`、去 hook 原始读写、`FdNotifier` 与零拷贝 RESP 视图路径
 
 2026-12-10 已采纳（Phase 1 与 Phase 2 均已实施）。适用范围为 [src/net/server.cpp](src/net/server.cpp)、[src/net/adaptive_coalescer.h](src/net/adaptive_coalescer.h)、[src/protocol/resp_codec.cpp](src/protocol/resp_codec.cpp) 与网络入口命令分派路径。
@@ -37,3 +39,24 @@
 同机两轮调优实测（`benchmark/run_compare.py --groups B`, 200K 键, 全场景 `failed = 0`）：第 1 轮（`24 / 50–125 µs / 30 µs/event`，不含睡眠计时）使 `cache_4w` `B1 GET d1` 升至 295.5k QPS、CPU 305.3% → 176.3%，但 `cache_2w` 在 `B5 40k` 出现速率护栏自锁（`0.016 → 0.105 ms`）；第 2 轮修正为完整 tick 周期计时并收敛为 **`16 / 25–75 µs / 22 µs/event`** 后，`cache_4w` `B1 GET d1` 达 **312.3k QPS（+16.2%，反超同机 `redis` +16.0%）/ `avg 0.248 ms` / CPU `232.3%`（`7.44 µs/op`）**、`B3 SET d1` 达 **301.4k QPS / `avg 0.257 ms` / CPU `254.5%`**，`cache_2w` 保持 **335.4k QPS / `0.233 ms` / CPU `184.9%`** 且 `B5/B7 40k` 恢复至 **`0.016–0.017 ms`（p99 `0.029–0.033 ms`）**，`cache_1w`（266.8k）与 `B2/B4 d64`（`4w` 5.00M GET / 3.94M SET）零劣化；补充低并发验证 `4w + 1c @ 100 QPS`（`avg 0.087–0.095 ms`）与 `4w + 100c @ 20 QPS`（`avg 0.154–0.166 ms`）均 0 失败 0 丢弃。若未来迁移至 `io_uring` 或高并发 XNU 调度变化导致合并窗口收益消失，移除 `#if defined(__APPLE__)` 回调即可零风险回退。[状态机实现](src/net/adaptive_coalescer.h) · [状态机单测](tests/server_coalescer_test.cpp)
 
 **Phase 2 独立复核**：独立只读审查者（[Phase 2 Independent Reviewer](conversation://910d56d6-f709-489d-8825-4252fa05c0ee)）核对了 `AdaptiveCoalescer` 边界与溢出安全、完整 tick 周期防自锁、`ActiveConnectionGuard` 生命周期、非 Apple 编译隔离、`libco` `co_eventloop` 协作及文档同步，结论 **Approve**（0 Critical / 0 P1 / 0 P2，已顺手采纳参数命名与注释打磨建议）。
+
+## D003 大集合晋升改用 8 路持久化 Hash-Trie 与紧凑叶，叠加槽层透明查找与延迟日志
+
+2026-12-10 已采纳（Phase 1 与 Phase 2 均已实施；部分替代 [D001](#d001-小集合使用单块字节存储超限后晋升为-avl) 超限后的 AVL 表示）。适用范围为每个 HASH、SET 和 ZSET 的大集合存储以及 [HashSlot](src/cache/hash_slot.h) / [ObjectMap](src/cache/redis_object.h) 读写热路径。
+
+`benchmark/REPORT.md` 显示 8 元素向 10,000 元素切换时，`cache_1w` `HSET d64` 单请求 CPU 由 `1.152 → 2.761 µs/op`（`+140%`），`HGET d64` 由 `0.690 → 1.172 µs/op`（`+70%`），Hash 稳态内存达 `130.9 B/elem`（Redis `hashtable` 为 `73.7 B/elem`）。根因为两层叠加：(1) 10,000 元素 AVL 树高 ~14，且 `PackedString::kInlineCapacity = 14 < 16 B`，每次 `HSET` 路径复制 14 个祖先节点时深拷贝未改动祖先键/值，触发约 42 次 `malloc`/`free` 与 ~56 次原子引用计数操作，读路径也需 ~14–28 次指针跳转；(2) 外层 `ObjectMap` 原使用 `std::less<PackedString>` 导致每次读写 `>14 B` 键名都堆分配临时 `PackedString`，写命令在进槽前提前构造 `BinlogRecord`，且 `ImmutableTree::WriteNode` 按 `const&` 拷贝而非移动 `RedisObject`。
+
+决定保留 [D001](#d001-小集合使用单块字节存储超限后晋升为-avl) 的小集合单块 `CompactBlock`（≤128 条、≤4096 B）与完全无锁读/零阻塞快照并发模型，实施两项改造：
+
+1. **外层槽与命令热路径（Phase 1）**：`ObjectMap` 切换透明比较器 `PackedStringLess`，为 `ImmutableTree`/`ImtMap` 补充 `SetAs`/`EraseAs` 与右值转发；`HashSlot` 新增 `MutateKey` 以只读借用当前槽内 `RedisObject*` 并在 `log_writes_ && changed` 时延迟构造 `BinlogRecord`，为 `RedisObject::WithDeadline` 增加右值重载消除多余拷贝。
+2. **大集合存储（Phase 2）**：在 `thirdparty/cpp_util/immutable_container` 新增 [AdaptiveImmutableHash](thirdparty/cpp_util/immutable_container/include/immutable_container/immutable_hash_trie.h)。超限后晋升为 **8 路（3-bit）位图压缩持久化 Hash-Trie + 紧凑叶子（`LeafMaxEntries = 32`、`LeafMaxBytes = 2048`、`uint32_t` 偏移）**。分支与叶子共用单一 `16 B` 无虚表 `TrieNode` 头部，`AdaptiveImmutableHash` 句柄保持 `16 B`、`RedisObject` 保持 `40 B`。批量读写（`SetBatchViews`/`InsertBatchViews`/`EraseBatch`）与快照解码（`FromEntryViews`）采用按哈希桶递归合并构建，整批只复制受触及路径一次；超大单值独占单条目叶子，64 位哈希碰撞在 `shift > 60` 后退化为叶子内有序存储；叶子删空折叠单叶分支，集合删空后重新按 D001 选型。
+3. **顺序契约与兼容**：晋升后的 `HASH`/`SET` 遍历改为哈希序（与 Redis 协议一致）；冷路径 `CACHE.SNAPSHOT.V1` 编码（非紧凑态排序输出）与 `ZRANGE BYLEX`（过滤后按成员字典序排序）保持 100% 兼容。
+4. **延期决定（Phase 3：独占路径 `rc == 1` 就地变更 + 短锁点查）**：Phase 1 + Phase 2 保持现有纯持久化无锁读模型已消除 8 → 10K 规模衰减并使 4 核写吞吐全面反超单线程 Redis；若未来业务进一步要求单核大集合写逼近 Redis `0.59 µs/op`，可在同一 Hash-Trie 结构上评估引入全链路 `rc == 1` 就地修改与短锁点查。
+
+**定参与实测对照**（Apple M5 Max, macOS arm64, Release, `CACHE_SERVER_USE_JEMALLOC=OFF`）：
+- 微基准扫描 4/8/16 路与叶子上限（1K / 10K / 100K，普通写窗口内计入旧版本释放）：`8-way leaf=32/2K` 在 10K 下读 `57.7–65.5 ns`（AVL `97.7–104.7 ns`）、写 `201.6–213.5 ns`（AVL `915.1–960.0 ns`，**4.5×–4.8×**）、活跃快照写 `205.4 ns`、堆 `44.8 B/elem`（AVL `95.1–96.8 B/elem`），且在 100K 下写速（`323.4 ns` vs AVL `1409.1 ns`）与堆密度（`45.4 B/elem`）均最优，选作默认策略。
+- 端到端压测（`benchmark/run_compare.py --groups A,C,D`，含当前工作树已有的 D002 网络/协议改动）：8 → 10K 规模切换衰减从 `HSET +140%` 收敛为 **`+1.8%`**（`0.880 → 0.896 µs/op`），`HGET 10K d64` 达 `2.49M QPS`（`1w`, `0.403 µs/op`）/ `5.00M QPS`（`4w`），`HSET 10K d64` `1w` `1.15M QPS`（`0.896 µs/op`）/ `4w` **`2.10M QPS`**（反超 Redis `1.69M`），`SADD 10K d64` `1w` `964k QPS`（`1.073 µs/op`）/ `4w` **`2.11M QPS`**（反超 Redis `1.55M`）；稳态内存 `A2-L Hash 10K` 由 `130.9 → 76.4 B/elem`（Redis `73.7`），`A3-L Set 10K` 由 `94.6 → 44.1 B/elem`（低于 Redis `57.4` 23%）。
+
+**回退与复核条件**：回退只需将 [redis_object.h](src/cache/redis_object.h) 的集合别名切回 `AdaptiveImmutableTree`，不涉及持久化格式或线协议变更。若后续需要高频大集合字典序范围遍历（而非仅 `ZRANGE BYLEX`）或单核写进一步下探至 `<0.6 µs/op`，再按实测决定是否引入有序多路树或 Phase 3 独占就地写。[容器实现](thirdparty/cpp_util/immutable_container/include/immutable_container/immutable_hash_trie.h) · [容器单测](thirdparty/cpp_util/immutable_container/tests/immutable_hash_trie_test.cpp) · [并发快照测试](tests/hash_slot_test.cpp)
+
+**独立复核**：独立只读审查者（[Independent Code Reviewer](conversation://1709d645-170d-4f77-a219-e2229d0d96b8)）核对了 `immutable_hash_trie.h` C++17 生命周期/对齐/溢出安全/折叠不变量、`HashSlot::MutateKey` 并发与 binlog 原子性、全部 Redis 命令与快照编解码兼容及文档同步，结论 **Approve with minor notes**（0 Critical / 0 P1）。检出的 1 项 P2（极端全 64 位哈希碰撞叶子写入时高度 `1 ↔ 22` 抖动，已以 `CanCollapseLeaf` 门控修复并补测）与 3 项 P3（晋升后 `ZRANGE BYLEX` / `BYLEX REV LIMIT` 回归用例、单条超 2 GiB 快速失败、`ImmutableTree::SetAs`/`EraseAs` 独立单测）均已落实并通过全量验证。

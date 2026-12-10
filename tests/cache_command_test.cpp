@@ -728,7 +728,23 @@ CACHE_TEST(CollectionCommandsPreserveDuplicatesAndByteOrderAcrossPromotion) {
   RequireInteger(run({"HSET", "h", "2", request_value, "10", "a", "10", "b"}), 1,
                  "promotion counts an overwritten field and a new field correctly");
   request_value.front() = 'x';
-  RequireArrayTexts(run({"HKEYS", "h"}), {"10", "2", binary}, "binary field order");
+  auto require_unordered = [](const protocol::Response& response,
+                              std::vector<std::string_view> expected,
+                              const char* label) {
+    test::Require(response.type == protocol::ResponseType::kArray &&
+                      response.elements.size() == expected.size(),
+                  label);
+    std::vector<std::string_view> actual;
+    actual.reserve(response.elements.size());
+    for (const auto& elem : response.elements) {
+      test::Require(elem.type == protocol::ResponseType::kBulkString, label);
+      actual.push_back(elem.text);
+    }
+    std::sort(actual.begin(), actual.end());
+    std::sort(expected.begin(), expected.end());
+    test::Require(actual == expected, label);
+  };
+  require_unordered(run({"HKEYS", "h"}), {"10", "2", binary}, "promoted hash fields");
   RequireArrayTexts(run({"HMGET", "h", "2", "10"}), {large, "b"}, "last field values");
   const auto hseq = engine.SlotForKey("h").Snapshot().published_seq;
   RequireInteger(run({"HSET", "h", "2", large, "10", "b"}), 0, "identical fields add nothing");
@@ -745,7 +761,8 @@ CACHE_TEST(CollectionCommandsPreserveDuplicatesAndByteOrderAcrossPromotion) {
   const auto seq = engine.SlotForKey("s").Snapshot().published_seq;
   RequireInteger(run({"SADD", "s", large, "10", large}), 0, "duplicate batch is a no-op");
   test::Require(engine.SlotForKey("s").Snapshot().published_seq == seq, "no log for duplicate batch");
-  RequireArrayTexts(run({"SMEMBERS", "s"}), {"10", "2", large, binary}, "binary member order");
+  require_unordered(run({"SMEMBERS", "s"}), {"10", "2", large, binary},
+                    "promoted set members");
   RequireInteger(run({"SREM", "s", large, "10", "2", binary, binary}), 4, "remove all members once");
   RequireInteger(run({"EXISTS", "s"}), 0, "deleting the last member removes the set");
 
@@ -763,6 +780,13 @@ CACHE_TEST(CollectionCommandsPreserveDuplicatesAndByteOrderAcrossPromotion) {
                  "all updates can be rejected on an existing tree");
   test::Require(engine.SlotForKey("z").Snapshot().published_seq == zseq + 2,
                 "fully rejected batch does not advance the slot");
+  // ZRANGE BYLEX must stay lexicographically ordered even after Hash-Trie promotion.
+  RequireInteger(run({"ZADD", "z-lex", "0", large, "0", "b", "0", "a", "0", binary}), 4,
+                 "promoted equal-score zset inserted");
+  RequireArrayTexts(run({"ZRANGE", "z-lex", "-", "+", "BYLEX"}), {"a", large, "b", binary},
+                    "promoted ZRANGE BYLEX sorts members lexicographically");
+  RequireArrayTexts(run({"ZRANGE", "z-lex", "+", "-", "BYLEX", "REV", "LIMIT", "1", "2"}),
+                    {"b", large}, "promoted ZRANGE BYLEX REV LIMIT respects order");
 
   // Single-item long-string writes borrow request views and copy into owned storage.
   std::string long_field(32, 'f');

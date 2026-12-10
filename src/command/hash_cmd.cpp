@@ -17,34 +17,32 @@ protocol::Response ExecHashSet(CommandArgsView args, cache::CacheEngine& engine,
   std::int64_t added = 0;
   bool wrong_type = false;
 
-  engine.Update(
+  engine.MutateKey(
       args[1],
-      [&](std::optional<cache::RedisObject> existing)
-          -> std::optional<cache::RedisObject> {
-        cache::HashValue hash;
+      [&](const cache::RedisObject* existing) -> cache::MutationResult {
+        static const cache::HashValue kEmptyHash;
+        const cache::HashValue* current = &kEmptyHash;
         std::uint64_t deadline_us = 0;
-        if (existing) {
-          const cache::HashValue* current = existing->Hash();
+        if (existing != nullptr) {
+          current = existing->Hash();
           if (existing->Type() != cache::RedisObjectType::kHash || current == nullptr) {
             wrong_type = true;
-            return std::nullopt;
+            return {false, std::nullopt};
           }
-          hash = *current;
           deadline_us = existing->DeadlineUs();
         }
-        const std::size_t before = hash.Size();
-        if (args.size() == 4) {
-          hash = hash.SetView(args[2], args[3]);
-        } else {
-          hash = hash.SetBatchViews((args.size() - 2) / 2, [&](std::size_t i) {
-            return std::pair{args[2 + 2 * i], args[3 + 2 * i]};
-          });
-        }
-        added = static_cast<std::int64_t>(hash.Size() - before);
-        return WithOptionalDeadline(cache::RedisObject::MakeHash(std::move(hash)),
-                                    deadline_us);
+        const std::size_t before = current->Size();
+        cache::HashValue next =
+            args.size() == 4
+                ? current->SetView(args[2], args[3])
+                : current->SetBatchViews((args.size() - 2) / 2, [&](std::size_t i) {
+                    return std::pair{args[2 + 2 * i], args[3 + 2 * i]};
+                  });
+        added = static_cast<std::int64_t>(next.Size() - before);
+        return {true, WithOptionalDeadline(cache::RedisObject::MakeHash(std::move(next)),
+                                           deadline_us)};
       },
-      MakeRecord(cmd_name, args), now_us);
+      [&]() { return MakeRecord(cmd_name, args); }, now_us);
 
   if (wrong_type) return protocol::Response::Error(kWrongTypeError);
   return return_ok ? protocol::Response::SimpleString("OK")
@@ -180,36 +178,37 @@ protocol::Response ExecHIncrBy(CommandArgsView args, cache::CacheEngine& engine,
   const char* error = nullptr;
   std::int64_t result = 0;
 
-  engine.Update(
+  engine.MutateKey(
       args[1],
-      [&](std::optional<cache::RedisObject> existing)
-          -> std::optional<cache::RedisObject> {
-        cache::HashValue hash;
+      [&](const cache::RedisObject* existing) -> cache::MutationResult {
+        static const cache::HashValue kEmptyHash;
+        const cache::HashValue* current = &kEmptyHash;
         std::uint64_t deadline_us = 0;
-        if (existing) {
-          const cache::HashValue* current = existing->Hash();
+        if (existing != nullptr) {
+          current = existing->Hash();
           if (existing->Type() != cache::RedisObjectType::kHash || current == nullptr) {
             error = kWrongTypeError;
-            return std::nullopt;
+            return {false, std::nullopt};
           }
-          hash = *current;
           deadline_us = existing->DeadlineUs();
         }
         std::int64_t current_val = 0;
-        if (const auto found = hash.FindView(args[2]);
+        if (const auto found = current->FindView(args[2]);
             found && !common::ParseInt64(*found, &current_val)) {
           error = kIntegerError;
-          return std::nullopt;
+          return {false, std::nullopt};
         }
         if (!CheckedAddInt64(current_val, increment, &result)) {
           error = kOverflowError;
-          return std::nullopt;
+          return {false, std::nullopt};
         }
         const std::string encoded = std::to_string(result);
-        return WithOptionalDeadline(
-            cache::RedisObject::MakeHash(hash.SetView(args[2], encoded)), deadline_us);
+        return {true,
+                WithOptionalDeadline(
+                    cache::RedisObject::MakeHash(current->SetView(args[2], encoded)),
+                    deadline_us)};
       },
-      MakeRecord("HINCRBY", args), now_us);
+      [&]() { return MakeRecord("HINCRBY", args); }, now_us);
 
   return error ? protocol::Response::Error(error)
                : protocol::Response::Integer(result);

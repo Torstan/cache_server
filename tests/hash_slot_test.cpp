@@ -1,6 +1,8 @@
 #include "test_harness.h"
 
+#include <atomic>
 #include <string>
+#include <thread>
 #include <vector>
 #if defined(__APPLE__)
 #include <malloc/malloc.h>
@@ -9,7 +11,9 @@
 #include "cache/binlog.h"
 #include "cache/cache_engine.h"
 #include "cache/hash_slot.h"
+#include "command/command_dispatcher.h"
 #include "common/hash.h"
+#include "repl/snapshot_codec.h"
 
 CACHE_TEST(Fnva64MatchesKnownVector) {
   test::Require(common::Fnva64("hello") == 0xa430d84680aabd0bULL,
@@ -237,4 +241,75 @@ CACHE_TEST(BinlogBufferReleasesBackingMemoryWhenEmptied) {
   test::Require(buffers[0].AckThroughAndCountBytes(4) > 0 &&
                     buffers[0].RetainedBytes() == 0,
                 "final ack empties buffer cleanly");
+}
+
+CACHE_TEST(LargeHashTrieHandlesConcurrentReadsWritesAndSnapshots) {
+  cache::CacheEngine engine;
+  engine.DisableBinlog();
+  command::CommandDispatcher dispatcher;
+  constexpr std::uint64_t now_us = 1'000'000;
+  constexpr int kInitialFields = 1000;
+
+  // Prefill past compact promotion threshold into Hash-Trie.
+  for (int i = 0; i < kInitialFields; ++i) {
+    const std::string field = "f:" + std::to_string(i);
+    const std::string val = "init_" + std::to_string(i) + "_padding_value";
+    auto r = dispatcher.Execute(std::vector<std::string>{"HSET", "big_hash", field, val},
+                                engine, now_us);
+    test::Require(r.type == protocol::ResponseType::kInteger && r.integer == 1,
+                  "prefill field inserted");
+  }
+  const std::size_t slot_id = common::SlotForKey("big_hash");
+
+  std::atomic<bool> done{false};
+  std::atomic<bool> failed{false};
+
+  std::thread writer([&]() {
+    for (int iter = 0; iter < 500; ++iter) {
+      const std::string field = "f:" + std::to_string(iter % kInitialFields);
+      const std::string val = "v:" + std::to_string(iter) + ":0123456789abcdef";
+      auto r = dispatcher.Execute(std::vector<std::string>{"HSET", "big_hash", field, val},
+                                  engine, now_us);
+      if (r.type != protocol::ResponseType::kInteger) failed.store(true);
+    }
+    done.store(true);
+  });
+
+  std::thread reader([&]() {
+    int i = 0;
+    while (!done.load()) {
+      const std::string field = "f:" + std::to_string((i++) % kInitialFields);
+      auto r = dispatcher.Execute(std::vector<std::string>{"HGET", "big_hash", field},
+                                  engine, now_us);
+      if (r.type != protocol::ResponseType::kBulkString || r.text.empty()) {
+        failed.store(true);
+      }
+    }
+  });
+
+  std::thread snapshotter([&]() {
+    int snaps = 0;
+    while (!done.load() || snaps < 3) {
+      const auto snap = engine.SlotById(slot_id).Snapshot();
+      const std::string payload = repl::EncodeSnapshotPayload(snap.map);
+      const auto decoded = repl::DecodeSnapshotPayload(payload);
+      if (!decoded) {
+        failed.store(true);
+        break;
+      }
+      const auto* obj = decoded->FindAs(std::string_view("big_hash"));
+      if (obj == nullptr || obj->Hash() == nullptr ||
+          obj->Hash()->Size() != static_cast<std::size_t>(kInitialFields)) {
+        failed.store(true);
+        break;
+      }
+      ++snaps;
+    }
+  });
+
+  writer.join();
+  reader.join();
+  snapshotter.join();
+  test::Require(!failed.load(),
+                "concurrent reads, writes, and V1 snapshots stay consistent on Hash-Trie");
 }

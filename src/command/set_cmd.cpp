@@ -47,34 +47,36 @@ protocol::Response ExecSAdd(CommandArgsView args, cache::CacheEngine& engine,
   std::int64_t added_count = 0;
   bool wrong_type = false;
 
-  engine.Update(
+  engine.MutateKey(
       args[1],
-      [&](std::optional<cache::RedisObject> existing)
-          -> std::optional<cache::RedisObject> {
-        cache::SetValue set;
+      [&](const cache::RedisObject* existing) -> cache::MutationResult {
+        static const cache::SetValue kEmptySet;
+        const cache::SetValue* current = &kEmptySet;
         std::uint64_t deadline_us = 0;
-        if (existing) {
-          const cache::SetValue* current = existing->Set();
+        if (existing != nullptr) {
+          current = existing->Set();
           if (existing->Type() != cache::RedisObjectType::kSet || current == nullptr) {
             wrong_type = true;
-            return std::nullopt;
+            return {false, std::nullopt};
           }
-          set = *current;
           deadline_us = existing->DeadlineUs();
         }
-        const std::size_t before = set.Size();
         if (args.size() == 3) {
-          if (auto next = set.InsertView(args[2])) set = std::move(*next);
-        } else {
-          set = set.InsertBatchViews(args.size() - 2,
-                                     [&](std::size_t i) { return args[2 + i]; });
+          auto next = current->InsertView(args[2]);
+          if (!next) return {false, std::nullopt};
+          added_count = 1;
+          return {true, WithOptionalDeadline(cache::RedisObject::MakeSet(std::move(*next)),
+                                             deadline_us)};
         }
-        added_count = static_cast<std::int64_t>(set.Size() - before);
-        if (added_count == 0) return std::nullopt;
-        return WithOptionalDeadline(cache::RedisObject::MakeSet(std::move(set)),
-                                    deadline_us);
+        const std::size_t before = current->Size();
+        auto next = current->InsertBatchViews(args.size() - 2,
+                                              [&](std::size_t i) { return args[2 + i]; });
+        added_count = static_cast<std::int64_t>(next.Size() - before);
+        if (added_count == 0) return {false, std::nullopt};
+        return {true, WithOptionalDeadline(cache::RedisObject::MakeSet(std::move(next)),
+                                           deadline_us)};
       },
-      MakeRecord("SADD", args), now_us);
+      [&]() { return MakeRecord("SADD", args); }, now_us);
 
   return wrong_type ? protocol::Response::Error(kWrongTypeError)
                     : protocol::Response::Integer(added_count);
@@ -155,10 +157,10 @@ protocol::Response ExecSPop(CommandArgsView args, cache::CacheEngine& engine,
   bool wrong_type = false;
   std::vector<std::string> picked;
 
-  engine.Mutate(
+  engine.MutateKey(
       args[1],
-      [&](std::optional<cache::RedisObject> existing) -> cache::MutationResult {
-        if (!existing) return {false, std::nullopt};
+      [&](const cache::RedisObject* existing) -> cache::MutationResult {
+        if (existing == nullptr) return {false, std::nullopt};
         const cache::SetValue* current = existing->Set();
         if (existing->Type() != cache::RedisObjectType::kSet || current == nullptr) {
           wrong_type = true;
@@ -184,7 +186,7 @@ protocol::Response ExecSPop(CommandArgsView args, cache::CacheEngine& engine,
                                      existing->DeadlineUs()),
                 std::move(removal)};
       },
-      cache::BinlogRecord{}, now_us);
+      []() { return cache::BinlogRecord{}; }, now_us);
 
   if (wrong_type) return protocol::Response::Error(kWrongTypeError);
   if (!has_count) {

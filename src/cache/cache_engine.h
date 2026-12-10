@@ -41,6 +41,12 @@ class CacheEngine {
       BinlogRecord record, std::uint64_t now_us) {
     return SlotForKey(key).Mutate(key, std::move(mutator), std::move(record), now_us);
   }
+  template <typename Mutator, typename RecordBuilder>
+  WriteResult MutateKey(std::string_view key, Mutator&& mutator,
+                        RecordBuilder&& build_record, std::uint64_t now_us) {
+    return SlotForKey(key).MutateKey(key, std::forward<Mutator>(mutator),
+                                     std::forward<RecordBuilder>(build_record), now_us);
+  }
   WriteResult Del(std::string_view key, std::uint64_t now_us) {
     return SlotForKey(key).Del(key, now_us);
   }

@@ -46,9 +46,8 @@ std::uint64_t HashSlot::CommitUnlocked(ObjectMap next_map, BinlogRecord record,
 
 std::optional<RedisObject> HashSlot::Get(std::string_view key,
                                          std::uint64_t now_us) const {
-  const PackedString packed_key(key);
   std::lock_guard<std::mutex> value_lock(value_mutex_);
-  const RedisObject* found = redis_obj_map_.Find(packed_key);
+  const RedisObject* found = redis_obj_map_.FindAs(key);
   if (found == nullptr || found->IsExpired(now_us)) return std::nullopt;
   return *found;
 }
@@ -65,12 +64,11 @@ void HashSlot::ForEachLiveObject(
 WriteResult HashSlot::Set(std::string_view key, RedisObject obj,
                           BinlogRecord record, std::uint64_t now_us) {
   const auto deadline_us = obj.DeadlineUs();
-  const PackedString packed_key(key);
   std::lock_guard<std::mutex> write_lock(write_mutex_);
   ObjectMap current_map = SnapshotMap();
-  const RedisObject* found = current_map.Find(packed_key);
+  const RedisObject* found = current_map.FindAs(key);
   const bool created = found == nullptr || found->IsExpired(now_us);
-  ObjectMap next_map = current_map.Set(packed_key, std::move(obj));
+  ObjectMap next_map = current_map.SetAs(key, std::move(obj));
   const std::uint64_t next_seq =
       CommitUnlocked(std::move(next_map), std::move(record), now_us, deadline_us);
   return WriteResult{Status::kOk, true, created, next_seq};
@@ -93,51 +91,27 @@ WriteResult HashSlot::Mutate(
     std::string_view key,
     std::function<MutationResult(std::optional<RedisObject>)> mutator,
     BinlogRecord record, std::uint64_t now_us) {
-  const PackedString packed_key(key);
-  std::lock_guard<std::mutex> write_lock(write_mutex_);
-
-  ObjectMap current_map = SnapshotMap();
-  std::optional<RedisObject> existing;
-  if (const RedisObject* found = current_map.Find(packed_key);
-      found != nullptr && !found->IsExpired(now_us)) {
-    existing = *found;
-  }
-
-  const bool had_existing = existing.has_value();
-  MutationResult mutation = mutator(std::move(existing));
-  if (!mutation.changed) {
-    return WriteResult{Status::kOk, false, false, slot_seq_};
-  }
-
-  const auto deadline_us = mutation.object ? mutation.object->DeadlineUs() : 0;
-  if (mutation.record) record = std::move(*mutation.record);
-  ObjectMap next_map;
-  if (mutation.object.has_value()) {
-    next_map = current_map.Set(packed_key, std::move(*mutation.object));
-  } else {
-    auto erased = had_existing ? current_map.Erase(packed_key) : std::nullopt;
-    if (!erased) return WriteResult{Status::kOk, false, false, slot_seq_};
-    next_map = std::move(*erased);
-  }
-
-  const std::uint64_t next_seq =
-      CommitUnlocked(std::move(next_map), std::move(record), now_us, deadline_us);
-  return WriteResult{Status::kOk, true, !had_existing && mutation.object.has_value(),
-                     next_seq};
+  return MutateKey(
+      key,
+      [&](const RedisObject* live) {
+        std::optional<RedisObject> existing;
+        if (live != nullptr) existing = *live;
+        return mutator(std::move(existing));
+      },
+      [&]() { return std::move(record); }, now_us);
 }
 
 WriteResult HashSlot::Del(std::string_view key, std::uint64_t now_us) {
-  const PackedString packed_key(key);
   std::lock_guard<std::mutex> write_lock(write_mutex_);
   ObjectMap current_map = SnapshotMap();
-  const RedisObject* found = current_map.Find(packed_key);
+  const RedisObject* found = current_map.FindAs(key);
   if (found == nullptr || found->IsExpired(now_us)) {
     return WriteResult{Status::kOk, false, false, slot_seq_};
   }
-  auto erased = current_map.Erase(packed_key);
+  auto erased = current_map.EraseAs(key);
   if (!erased) return WriteResult{Status::kOk, false, false, slot_seq_};
   BinlogRecord record;
-  record.args = {"DEL", std::string(key)};
+  if (log_writes_) record.args = {"DEL", std::string(key)};
   const std::uint64_t next_seq =
       CommitUnlocked(std::move(*erased), std::move(record), now_us, 0);
   return WriteResult{Status::kOk, true, false, next_seq};
@@ -176,15 +150,14 @@ bool HashSlot::Expire(std::string_view key, std::int64_t seconds,
                       std::uint64_t now_us) {
   if (seconds <= 0) return Del(key, now_us).changed;
 
-  const PackedString packed_key(key);
   const std::uint64_t deadline_us = SaturatingDeadlineUs(now_us, seconds);
   std::lock_guard<std::mutex> write_lock(write_mutex_);
   ObjectMap current_map = SnapshotMap();
-  const RedisObject* found = current_map.Find(packed_key);
+  const RedisObject* found = current_map.FindAs(key);
   if (found == nullptr || found->IsExpired(now_us)) return false;
-  ObjectMap next_map = current_map.Set(packed_key, found->WithDeadline(deadline_us));
+  ObjectMap next_map = current_map.SetAs(key, found->WithDeadline(deadline_us));
   BinlogRecord record;
-  record.args = {"EXPIRE", std::string(key), std::to_string(seconds)};
+  if (log_writes_) record.args = {"EXPIRE", std::string(key), std::to_string(seconds)};
   CommitUnlocked(std::move(next_map), std::move(record), now_us, deadline_us);
   return true;
 }
@@ -262,11 +235,10 @@ void HashSlot::SetLogWrites(bool enabled) {
 }
 
 void HashSlot::SetReplicaDeadline(std::string_view key, std::uint64_t deadline_us) {
-  const PackedString packed(key);
   std::lock_guard<std::mutex> lock(write_mutex_);
   ObjectMap current_map = SnapshotMap();
-  if (const auto* object = current_map.Find(packed)) {
-    ObjectMap next_map = current_map.Set(packed, object->WithDeadline(deadline_us));
+  if (const auto* object = current_map.FindAs(key)) {
+    ObjectMap next_map = current_map.SetAs(key, object->WithDeadline(deadline_us));
     std::lock_guard<std::mutex> value_lock(value_mutex_);
     redis_obj_map_ = std::move(next_map);
   }

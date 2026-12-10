@@ -222,21 +222,21 @@ protocol::Response IncrementZSetMember(CommandArgsView args,
   bool prevented = false;
   double result_score = 0.0;
 
-  engine.Mutate(
+  engine.MutateKey(
       key,
-      [&](std::optional<cache::RedisObject> existing) -> cache::MutationResult {
-        cache::ZSetValue zset;
+      [&](const cache::RedisObject* existing) -> cache::MutationResult {
+        static const cache::ZSetValue kEmptyZSet;
+        const cache::ZSetValue* current = &kEmptyZSet;
         std::uint64_t deadline_us = 0;
-        if (existing) {
-          const cache::ZSetValue* current = existing->ZSet();
+        if (existing != nullptr) {
+          current = existing->ZSet();
           if (existing->Type() != cache::RedisObjectType::kZSet || current == nullptr) {
             error = kWrongTypeError;
             return {false, std::nullopt};
           }
-          zset = *current;
           deadline_us = existing->DeadlineUs();
         }
-        const double* found = zset.FindAs(member);
+        const double* found = current->FindAs(member);
         const bool exists = found != nullptr;
         if ((exists && options.nx) || (!exists && options.xx)) {
           prevented = true;
@@ -257,10 +257,10 @@ protocol::Response IncrementZSetMember(CommandArgsView args,
         if (exists && next_score == old_score) return {false, std::nullopt};
         return {true,
                 WithOptionalDeadline(
-                    cache::RedisObject::MakeZSet(zset.SetView(member, next_score)),
+                    cache::RedisObject::MakeZSet(current->SetView(member, next_score)),
                     deadline_us)};
       },
-      MakeRecord(args), now_us);
+      [&]() { return MakeRecord(args); }, now_us);
 
   if (error) return protocol::Response::Error(error);
   if (prevented) return protocol::Response::NullBulk();
@@ -344,26 +344,26 @@ protocol::Response ExecZAdd(CommandArgsView args, cache::CacheEngine& engine,
   std::int64_t changed_count = 0;
   bool wrong_type = false;
 
-  engine.Mutate(
+  engine.MutateKey(
       args[1],
-      [&](std::optional<cache::RedisObject> existing) -> cache::MutationResult {
-        cache::ZSetValue zset;
+      [&](const cache::RedisObject* existing) -> cache::MutationResult {
+        static const cache::ZSetValue kEmptyZSet;
+        const cache::ZSetValue* current = &kEmptyZSet;
         std::uint64_t deadline_us = 0;
-        if (existing) {
-          const cache::ZSetValue* current = existing->ZSet();
+        if (existing != nullptr) {
+          current = existing->ZSet();
           if (existing->Type() != cache::RedisObjectType::kZSet || current == nullptr) {
             wrong_type = true;
             return {false, std::nullopt};
           }
-          zset = *current;
           deadline_us = existing->DeadlineUs();
         }
         if (filter_existing) {
-          if (!zset.Empty()) {
+          if (!current->Empty()) {
             // An NX retry can reject the whole batch before sorting.
             const auto missing_end = std::remove_if(
                 inputs.begin(), inputs.end(),
-                [&](const ZAddInput& in) { return zset.ContainsAs(in.member); });
+                [&](const ZAddInput& in) { return current->ContainsAs(in.member); });
             if (missing_end == inputs.begin()) return {false, std::nullopt};
             inputs.erase(missing_end, inputs.end());
           }
@@ -371,10 +371,11 @@ protocol::Response ExecZAdd(CommandArgsView args, cache::CacheEngine& engine,
         }
 
         std::vector<std::pair<std::string_view, double>> updates;
+        std::optional<cache::ZSetValue> single_next;
         for (std::size_t i = 0; i < inputs.size();) {
           const std::string_view member = inputs[i].member;
           const double* original =
-              (filter_existing || zset.Empty()) ? nullptr : zset.FindAs(member);
+              (filter_existing || current->Empty()) ? nullptr : current->FindAs(member);
           const double* score = original;
           do {
             const double& next = inputs[i++].score;
@@ -393,22 +394,26 @@ protocol::Response ExecZAdd(CommandArgsView args, cache::CacheEngine& engine,
 
           // An accepted input still counts if a later one restores the old score.
           if (score == original) continue;
-          if (inputs.size() == 1) zset = zset.SetView(member, *score);
+          if (inputs.size() == 1) single_next = current->SetView(member, *score);
           else updates.emplace_back(member, *score);
         }
 
         if (added_count == 0 && changed_count == 0) return {false, std::nullopt};
-        if (updates.size() == 1) {
-          zset = zset.SetView(updates[0].first, updates[0].second);
-        } else if (!updates.empty()) {
-          zset = zset.SetBatchViews(updates.size(),
-                                    [&](std::size_t i) { return updates[i]; });
-        }
+        cache::ZSetValue next =
+            single_next
+                ? std::move(*single_next)
+                : (updates.size() == 1
+                       ? current->SetView(updates[0].first, updates[0].second)
+                       : (updates.empty()
+                              ? *current
+                              : current->SetBatchViews(
+                                    updates.size(),
+                                    [&](std::size_t i) { return updates[i]; })));
         return {true,
-                WithOptionalDeadline(cache::RedisObject::MakeZSet(std::move(zset)),
+                WithOptionalDeadline(cache::RedisObject::MakeZSet(std::move(next)),
                                      deadline_us)};
       },
-      MakeRecord(args), now_us);
+      [&]() { return MakeRecord(args); }, now_us);
 
   if (wrong_type) return protocol::Response::Error(kWrongTypeError);
   return protocol::Response::Integer(options.ch ? added_count + changed_count
@@ -534,6 +539,10 @@ protocol::Response ExecZRange(CommandArgsView args, cache::CacheEngine& engine,
           zset->ForEachView([&](std::string_view m, double s) {
             if (LexInRange(m, lex_lower, lex_upper)) entries.push_back({m, s});
           });
+          std::sort(entries.begin(), entries.end(),
+                    [](const ZEntryView& a, const ZEntryView& b) {
+                      return a.member < b.member;
+                    });
         }
         if (options.rev) std::reverse(entries.begin(), entries.end());
         const auto [begin, end] =

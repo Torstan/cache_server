@@ -322,11 +322,11 @@
       <div class="notes">
         <div>
           <h3>对象和值</h3>
-          <p>槽的 <code>ObjectMap</code> 用 AVL 保存键。每个 <code>RedisObject</code> 占 40 字节，持有值和绝对截止时刻。集合内部按成员字节序排列。持有当前版本期间，调用方可以借用 HASH 字段值的视图和 ZSET 分数指针。</p>
+          <p>槽的 <code>ObjectMap</code> 用透明比较器 <code>PackedStringLess</code> 驱动的不可变 AVL 保存键（零临时键分配）。每个 <code>RedisObject</code> 占 40 字节，持有值和绝对截止时刻。小集合在单块内按键序排列，大集合晋升为 8 路持久化 Hash-Trie 后按哈希序遍历（<code>ZRANGE BYLEX</code> 与快照编码在冷路径排序）。持有当前版本期间，调用方可以借用 HASH 字段值的视图和 ZSET 分数指针。</p>
         </div>
         <div>
           <h3>日志记录实际变更</h3>
-          <p>日志用于复制重放，保存在内存。<code>SPOP</code> 在槽内确定弹出的成员，再记录对应的 <code>SREM</code>。多键 <code>DEL</code> 为每个成功删除的键写一条日志。</p>
+          <p>日志用于复制重放，保存在内存；通过 <code>HashSlot::MutateKey</code> 仅在开启日志且写入确实生效时延迟构造。<code>SPOP</code> 在槽内确定弹出的成员，再记录对应的 <code>SREM</code>。多键 <code>DEL</code> 为每个成功删除的键写一条日志。</p>
         </div>
       </div>
       <figure>
@@ -340,31 +340,32 @@
             <text class="title" x="378" y="85">不可变紧凑块</text>
             <text class="copy" x="378" y="109">偏移表、连续字符串，ZSET 另存分数</text>
             <rect class="node" x="811" y="57" width="215" height="69"/>
-            <text class="title" x="827" y="85">不可变 AVL</text>
-            <text class="copy" x="827" y="109">后续写入复制变更路径</text>
+            <text class="title" x="827" y="85">不可变 8 路 Hash-Trie</text>
+            <text class="copy" x="827" y="109">位图分支 + 紧凑叶路径复制</text>
             <path class="arrow" d="M221 92h141"/>
             <text class="edge" x="245" y="81">两项均未超限</text>
             <path class="arrow" d="M667 92h144"/>
             <text class="edge" x="683" y="81">条数或字节超限</text>
             <path class="arrow" d="M126 57V28h793v29"/>
-            <text class="edge" x="381" y="22">首写已超限，按有序条目直接建树</text>
+            <text class="edge" x="381" y="22">首写已超限，按哈希桶直接构建 Hash-Trie</text>
           </svg>
         </div>
-        <figcaption>默认最多 128 条、4096 字节（含头部）。HSET、HMSET、SADD 和 ZADD 批量写入时借用请求字节，新版本拥有最终条目。多项 ZADD 按同一成员的参数顺序计算变更计数。NX 批次中所有成员均已存在时直接返回 0，保留槽序号。紧凑集合批删只复制保留项，删空时直接返回空态。非空 AVL 删除后继续使用树。旧版本在最后一个引用释放时回收。</figcaption>
+        <figcaption>默认最多 128 条、4096 字节（含头部）。超限后晋升为 8 路位图压缩持久化 Hash-Trie + 紧凑叶（每叶默认 ≤32 条、≤2048 B）。HSET、HMSET、SADD 和 ZADD 批量写入时借用请求字节并按桶一次合并受触及路径，新版本拥有最终条目。多项 ZADD 按同一成员的参数顺序计算变更计数。NX 批次中所有成员均已存在时直接返回 0，保留槽序号。非空 Hash-Trie 叶子删空时折叠单叶分支，整表删空后回到空态重新选型。旧版本在最后一个引用释放时回收。</figcaption>
       </figure>
       <p class="refs">
         <a href="src/common/hash.h">槽映射</a>
         <a href="src/cache/cache_engine.h">缓存引擎</a>
         <a href="src/cache/hash_slot.cpp">槽写入与快照</a>
         <a href="src/cache/redis_object.h">值模型</a>
-        <a href="thirdparty/cpp_util/immutable_container/include/immutable_container/adaptive_immutable_tree.h">集合存储选型</a>
+        <a href="thirdparty/cpp_util/immutable_container/include/immutable_container/immutable_hash_trie.h">集合 Hash-Trie 实现</a>
         <a href="thirdparty/cpp_util/immutable_container/include/immutable_container/compact_block.h">字节块布局</a>
-        <a href="thirdparty/cpp_util/DECISIONS.md#d001-adaptive-storage-for-immutable-string-collections">容器比较与借用契约</a>
-        <a href="DECISIONS.md#d001-小集合使用单块字节存储超限后晋升为-avl">D001 集合存储决策</a>
-        <a href="thirdparty/cpp_util/immutable_container/include/immutable_container/immutable_tree.h">不可变树查找</a>
+        <a href="thirdparty/cpp_util/DECISIONS.md#d002-persistent-chunked-hash-trie-for-large-string-collections">容器 Hash-Trie 契约</a>
+        <a href="DECISIONS.md#d001-小集合使用单块字节存储超限后晋升为-avl">D001 小集合存储决策</a>
+        <a href="DECISIONS.md#d003-大集合晋升改用-8-路持久化-hash-trie-与紧凑叶叠加槽层透明查找与延迟日志">D003 大集合 Hash-Trie 决策</a>
+        <a href="thirdparty/cpp_util/immutable_container/include/immutable_container/immutable_tree.h">槽键空间 AVL</a>
         <a href="src/cache/binlog.cpp">日志缓冲</a>
         <a href="src/command/set_cmd.cpp">SPOP 日志</a>
-        <a href="tests/hash_slot_test.cpp">槽回归用例</a>
+        <a href="tests/hash_slot_test.cpp">槽与并发快照用例</a>
       </p>
     </section>
 

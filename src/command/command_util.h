@@ -39,7 +39,8 @@ inline cache::BinlogRecord MakeRecord(const std::vector<std::string_view>& args)
 
 inline cache::RedisObject WithOptionalDeadline(cache::RedisObject object,
                                                std::uint64_t deadline_us) {
-  return deadline_us != 0 ? object.WithDeadline(deadline_us) : object;
+  return deadline_us != 0 ? std::move(object).WithDeadline(deadline_us)
+                          : std::move(object);
 }
 
 inline bool CheckedAddInt64(std::int64_t left, std::int64_t right,
@@ -71,10 +72,10 @@ protocol::Response EraseCollectionMembers(
     Maker maker) {
   std::int64_t removed = 0;
   bool wrong_type = false;
-  engine.Mutate(
+  engine.MutateKey(
       args[1],
-      [&](std::optional<cache::RedisObject> existing) -> cache::MutationResult {
-        if (!existing) return {false, std::nullopt};
+      [&](const cache::RedisObject* existing) -> cache::MutationResult {
+        if (existing == nullptr) return {false, std::nullopt};
         const auto* current = ((*existing).*getter)();
         if (existing->Type() != Expected || current == nullptr) {
           wrong_type = true;
@@ -86,7 +87,7 @@ protocol::Response EraseCollectionMembers(
         if (next.Empty()) return {true, std::nullopt};
         return {true, WithOptionalDeadline(maker(std::move(next)), existing->DeadlineUs())};
       },
-      MakeRecord(command_name, args), now_us);
+      [&]() { return MakeRecord(command_name, args); }, now_us);
   return wrong_type ? protocol::Response::Error(kWrongTypeError)
                     : protocol::Response::Integer(removed);
 }

@@ -1,5 +1,6 @@
 #include "repl/snapshot_codec.h"
 
+#include <algorithm>
 #include <charconv>
 #include <optional>
 #include <string>
@@ -63,29 +64,71 @@ std::string EncodeSnapshotPayload(const cache::ObjectMap& map) {
         redis::PackBulkString("1", &out);
         redis::PackBulkString(object.StringValue()->View(), &out);
         break;
-      case cache::RedisObjectType::kHash:
+      case cache::RedisObjectType::kHash: {
+        const auto* hash = object.Hash();
         redis::PackBulkString("hash", &out);
-        PackUint(object.Hash()->Size() * 2, &out);
-        object.Hash()->ForEachView([&](std::string_view field, std::string_view value) {
-          redis::PackBulkString(field, &out);
-          redis::PackBulkString(value, &out);
-        });
+        PackUint(hash->Size() * 2, &out);
+        if (hash->IsCompact()) {
+          hash->ForEachView([&](std::string_view field, std::string_view value) {
+            redis::PackBulkString(field, &out);
+            redis::PackBulkString(value, &out);
+          });
+        } else {
+          std::vector<std::pair<std::string_view, std::string_view>> items;
+          items.reserve(hash->Size());
+          hash->ForEachView([&](std::string_view field, std::string_view value) {
+            items.emplace_back(field, value);
+          });
+          std::sort(items.begin(), items.end(),
+                    [](const auto& a, const auto& b) { return a.first < b.first; });
+          for (const auto& [field, value] : items) {
+            redis::PackBulkString(field, &out);
+            redis::PackBulkString(value, &out);
+          }
+        }
         break;
-      case cache::RedisObjectType::kSet:
+      }
+      case cache::RedisObjectType::kSet: {
+        const auto* set = object.Set();
         redis::PackBulkString("set", &out);
-        PackUint(object.Set()->Size(), &out);
-        object.Set()->ForEachView([&](std::string_view member) {
-          redis::PackBulkString(member, &out);
-        });
+        PackUint(set->Size(), &out);
+        if (set->IsCompact()) {
+          set->ForEachView([&](std::string_view member) {
+            redis::PackBulkString(member, &out);
+          });
+        } else {
+          std::vector<std::string_view> members;
+          members.reserve(set->Size());
+          set->ForEachView([&](std::string_view member) { members.push_back(member); });
+          std::sort(members.begin(), members.end());
+          for (std::string_view member : members) redis::PackBulkString(member, &out);
+        }
         break;
-      case cache::RedisObjectType::kZSet:
+      }
+      case cache::RedisObjectType::kZSet: {
+        const auto* zset = object.ZSet();
         redis::PackBulkString("zset", &out);
-        PackUint(object.ZSet()->Size() * 2, &out);
-        object.ZSet()->ForEachView([&](std::string_view member, double score) {
-          redis::PackBulkString(member, &out);
-          redis::PackBulkString(common::FormatDouble(score), &out);
-        });
+        PackUint(zset->Size() * 2, &out);
+        if (zset->IsCompact()) {
+          zset->ForEachView([&](std::string_view member, double score) {
+            redis::PackBulkString(member, &out);
+            redis::PackBulkString(common::FormatDouble(score), &out);
+          });
+        } else {
+          std::vector<std::pair<std::string_view, double>> items;
+          items.reserve(zset->Size());
+          zset->ForEachView([&](std::string_view member, double score) {
+            items.emplace_back(member, score);
+          });
+          std::sort(items.begin(), items.end(),
+                    [](const auto& a, const auto& b) { return a.first < b.first; });
+          for (const auto& [member, score] : items) {
+            redis::PackBulkString(member, &out);
+            redis::PackBulkString(common::FormatDouble(score), &out);
+          }
+        }
         break;
+      }
     }
   });
   return out;
@@ -146,8 +189,8 @@ std::optional<cache::ObjectMap> DecodeSnapshotPayload(std::string_view payload) 
     } else {
       return std::nullopt;
     }
-    if (deadline != 0) object = object.WithDeadline(deadline);
-    map = map.Set(cache::PackedString(key), std::move(object));
+    if (deadline != 0) object = std::move(object).WithDeadline(deadline);
+    map = map.SetAs(key, std::move(object));
   }
   if (index != parsed.count) return std::nullopt;
   return map;

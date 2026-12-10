@@ -8,7 +8,7 @@
 #include <variant>
 
 #include "cache/binlog.h"
-#include "immutable_container/adaptive_immutable_tree.h"
+#include "immutable_container/immutable_hash_trie.h"
 #include "immutable_container/imt_map.h"
 #include "immutable_container/imt_set.h"
 #include "immutable_container/packed_string.h"
@@ -31,20 +31,20 @@ struct WriteResult {
   std::uint64_t seq = 0;
 };
 
-using HashCompactPolicy = immutable_container::CompactPolicy<>;
-using SetCompactPolicy = immutable_container::CompactPolicy<>;
-using ZSetCompactPolicy = immutable_container::CompactPolicy<>;
+using HashCollectionPolicy = immutable_container::HashTriePolicy<128, 4096, 3, 32, 2048>;
+using SetCollectionPolicy = immutable_container::HashTriePolicy<128, 4096, 3, 32, 2048>;
+using ZSetCollectionPolicy = immutable_container::HashTriePolicy<128, 4096, 3, 32, 2048>;
 
 template <typename Value, typename Policy>
-using CollectionTree = immutable_container::AdaptiveImmutableTree<
-    PackedString, Value, PackedStringLess, AtomicRefCount, Policy>;
+using CollectionBackend =
+    immutable_container::AdaptiveImmutableHash<Value, AtomicRefCount, Policy>;
 
 using HashValue = ImtMap<PackedString, PackedString, PackedStringLess, AtomicRefCount,
-                         CollectionTree<PackedString, HashCompactPolicy>>;
+                         CollectionBackend<PackedString, HashCollectionPolicy>>;
 using SetValue = ImtSet<PackedString, PackedStringLess, AtomicRefCount,
-                        CollectionTree<immutable_container::UnitValue, SetCompactPolicy>>;
+                        CollectionBackend<immutable_container::UnitValue, SetCollectionPolicy>>;
 using ZSetValue = ImtMap<PackedString, double, PackedStringLess, AtomicRefCount,
-                         CollectionTree<double, ZSetCompactPolicy>>;
+                         CollectionBackend<double, ZSetCollectionPolicy>>;
 
 enum class RedisObjectType { kString, kHash, kSet, kZSet };
 
@@ -68,12 +68,17 @@ class RedisObject {
   RedisObjectType Type() const { return type_; }
   bool IsExpired(std::uint64_t now_us) const { return deadline_us_ != 0 && now_us >= deadline_us_; }
   std::uint64_t DeadlineUs() const { return deadline_us_; }
-  RedisObject WithDeadline(std::uint64_t deadline_us) const {
+  RedisObject WithDeadline(std::uint64_t deadline_us) const& {
     RedisObject object = *this;
     object.deadline_us_ = deadline_us;
     return object;
   }
-  RedisObject ClearDeadline() const { return WithDeadline(0); }
+  RedisObject WithDeadline(std::uint64_t deadline_us) && noexcept {
+    deadline_us_ = deadline_us;
+    return std::move(*this);
+  }
+  RedisObject ClearDeadline() const& { return WithDeadline(0); }
+  RedisObject ClearDeadline() && noexcept { return std::move(*this).WithDeadline(0); }
 
   const PackedString* StringValue() const { return std::get_if<PackedString>(&value_); }
   const HashValue* Hash() const { return std::get_if<HashValue>(&value_); }
@@ -100,6 +105,6 @@ struct MutationResult {
 };
 
 using ObjectMap =
-    ImtMap<PackedString, RedisObject, std::less<PackedString>, AtomicRefCount>;
+    ImtMap<PackedString, RedisObject, PackedStringLess, AtomicRefCount>;
 
 }  // namespace cache
