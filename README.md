@@ -91,15 +91,19 @@ python3 tests/compare_cache_servers.py 127.0.0.1:7401 127.0.0.1:7402
 
 ## 测试
 
-完整测试需要 Bash 和 `tclsh`。先按快速开始启动一个专用的本地实例，再在另一个终端执行以下命令。Redis 兼容用例会读写实例中的键，默认连接 `127.0.0.1:6399`。
+完整测试需要 Bash、`tclsh`、`lsof` 和 Python 3。首次构建前先执行 `make init`，然后在仓库根目录运行以下命令。
 
 ```sh
 make test
 ```
 
+该命令构建项目，并通过 CTest 运行 C++ 用例、Redis 兼容用例、复制集成用例、数据比对工具单元测试和已注册的 libco 用例。Redis 兼容用例会自动启动使用系统分配端口的专用实例，并在测试结束后关闭它。
+
 复制集成测试会自行启动主节点和两个副本，默认使用 `7401`、`7402`、`7403`，运行前应释放这三个端口。用 `CACHE_SERVER_MASTER_PORT`、`CACHE_SERVER_REPLICA_A_PORT` 和 `CACHE_SERVER_REPLICA_B_PORT` 可以指定其他端口。
 
-单独跑 Redis 兼容用例时，可将测试实例的地址传给脚本。用例选自 Redis 6.2，取舍记录见测试清单。[测试清单](tests/redis/unit/manifest.json)
+单独跑 Redis 兼容用例时，执行 `make test-redis`。
+
+也可以将已启动的专用实例地址传给测试脚本。用例选自 Redis 6.2，取舍记录见测试清单。[测试清单](tests/redis/unit/manifest.json)
 
 ```sh
 bash tests/redis/run_unit_tests.sh 127.0.0.1 6399

@@ -1,4 +1,4 @@
-.PHONY: all init update update-jemalloc update-libco update-cpp_util clean status help configure build test bench
+.PHONY: all init update update-jemalloc update-libco update-cpp_util clean status help configure build test test-redis bench
 
 all: build
 
@@ -30,6 +30,7 @@ build: configure
 
 test: build
 	cd build && ctest --output-on-failure
+	bash tests/redis/run_local_unit_tests.sh
 
 bench: build
 	./bench/run_single_worker_qps.sh
@@ -48,5 +49,6 @@ help:
 	@echo "  make update"
 	@echo "  make build"
 	@echo "  make test"
+	@echo "  make test-redis"
 	@echo "  make bench"
 	@echo "  make clean"

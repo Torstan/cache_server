@@ -57,13 +57,16 @@ find_program(BASH_EXECUTABLE bash)
 if(NOT BASH_EXECUTABLE)
   message(FATAL_ERROR "bash is required to run shell integration tests")
 endif()
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/redis/run_unit_tests.sh")
+if(TARGET cache_server)
   add_test(NAME redis_unit_tests
            COMMAND "${BASH_EXECUTABLE}"
-                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/redis/run_unit_tests.sh")
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/redis/run_local_unit_tests.sh"
+                   "$<TARGET_FILE:cache_server>")
 endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/replication_integration_test.sh")
   add_test(NAME replication_integration
            COMMAND "${BASH_EXECUTABLE}"
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/replication_integration_test.sh")
 endif()
+add_test(NAME compare_cache_servers_test
+         COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/compare_cache_servers_test.py")
