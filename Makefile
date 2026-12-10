@@ -23,13 +23,15 @@ update-cpp_util:
 	git submodule update --remote thirdparty/cpp_util
 
 configure:
-	cmake -S . -B build
+	cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 
 build: configure
 	cmake --build build -j
 
 test: build
 	cd build && ctest --output-on-failure
+
+test-redis: build
 	bash tests/redis/run_local_unit_tests.sh
 
 bench: build
