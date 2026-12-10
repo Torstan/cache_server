@@ -243,7 +243,7 @@
         <div class="diagram flow-wrap" tabindex="0" aria-label="客户端请求流程，可横向滚动">
           <ol class="flow">
             <li><strong>接收连接</strong><small><code>AcceptRoutine</code> 将非阻塞 fd 轮询分配到工作线程。</small></li>
-            <li><strong>分配协程</strong><small>工作线程把队列中的 fd 交给空闲 <code>ConnectionRoutine</code>。</small></li>
+            <li><strong>分配协程</strong><small>工作线程优先复用空闲 <code>ConnectionRoutine</code>，无空闲且未达上限时按需创建。</small></li>
             <li><strong>拆出命令</strong><small><code>RespCodec</code> 按连接缓存半包，依次交出完整参数数组。</small></li>
             <li class="active"><strong>执行并生成响应</strong><small>按主副本角色分派，校验命令和参数，访问本地槽。</small></li>
             <li><strong>回写字节</strong><small><code>PackResponse</code> 编码结果，<code>WriteAll</code> 沿同一连接回写。</small></li>

@@ -86,13 +86,8 @@ class Worker {
 
   void Run(int coroutine_count) {
     co_enable_hook_sys();
-    const int pool_size = std::max(1, coroutine_count);
-    for (int i = 0; i < pool_size; ++i) {
-      auto* task = new Task{nullptr, -1, engine_, dispatcher_, config_,
-                            slave_replicator_, master_replicator_};
-      task->coroutine = co_create([task]() { ConnectionRoutine(task); });
-      co_resume(task->coroutine);
-    }
+    max_coroutines_ = static_cast<std::size_t>(std::max(1, coroutine_count));
+    created_coroutines_ = 0;
 
     Coroutine* reap_coroutine = co_create([this]() { ReapFdsRoutine(this); });
     co_resume(reap_coroutine);
@@ -242,14 +237,16 @@ class Worker {
 
   void ReapFds() {
     std::stack<Task*>& idle_tasks = IdleTasks();
-    if (idle_tasks.empty() || !has_pending_fds_.load(std::memory_order_acquire)) {
+    const std::size_t available =
+        idle_tasks.size() + (max_coroutines_ - created_coroutines_);
+    if (available == 0 || !has_pending_fds_.load(std::memory_order_acquire)) {
       return;
     }
 
     std::vector<int> ready_fds;
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      const std::size_t take = std::min(pending_fds_.size(), idle_tasks.size());
+      const std::size_t take = std::min(pending_fds_.size(), available);
       ready_fds.reserve(take);
       for (std::size_t i = 0; i < take; ++i) {
         ready_fds.push_back(pending_fds_.front());
@@ -259,9 +256,22 @@ class Worker {
     }
 
     for (int fd : ready_fds) {
-      Task* task = idle_tasks.top();
-      idle_tasks.pop();
-      task->fd = fd;
+      Task* task = nullptr;
+      if (!idle_tasks.empty()) {
+        task = idle_tasks.top();
+        idle_tasks.pop();
+        task->fd = fd;
+      } else {
+        task = new Task{nullptr, fd, engine_, dispatcher_, config_,
+                        slave_replicator_, master_replicator_};
+        task->coroutine = co_create([task]() { ConnectionRoutine(task); });
+        if (task->coroutine == nullptr) {
+          close(fd);
+          delete task;
+          continue;
+        }
+        ++created_coroutines_;
+      }
       co_resume(task->coroutine);
     }
   }
@@ -275,6 +285,8 @@ class Worker {
   }
 
   int worker_id_;
+  std::size_t max_coroutines_ = 1;
+  std::size_t created_coroutines_ = 0;
   const ServerConfig* config_;
   cache::CacheEngine* engine_;
   const command::CommandDispatcher* dispatcher_;

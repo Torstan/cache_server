@@ -9,7 +9,7 @@
 
 | 模块 | 职责与状态归属 |
 | --- | --- |
-| [进程与网络](src/net/server.cpp) | `main` 创建 `CacheEngine`、角色对应的复制器及后台线程。`Server` 监听 `127.0.0.1`，接收连接后轮询分配给工作线程。工作线程持有待处理文件描述符队列和 libco 连接协程池。 |
+| [进程与网络](src/net/server.cpp) | `main` 创建 `CacheEngine`、角色对应的复制器及后台线程。`Server` 监听 `127.0.0.1`，接收连接后轮询分配给工作线程。工作线程持有待处理文件描述符队列和按需创建并复用的 libco 连接协程池（上限由每线程连接协程数控制）。 |
 | [RESP 编解码](src/protocol/resp_codec.cpp) | 每条连接持有 `RespCodec`，从流缓冲中拆出完整的 bulk string 数组。普通命令产生 `Response`，由 `PackResponse` 编码后按请求顺序回写。 |
 | [命令分派](src/command/command_dispatcher.cpp) | `CommandDispatcher` 持有命令注册、读写分类和参数数量检查。各命令处理类型、参数和响应语义，经 `CacheEngine` 访问数据。主节点在网络层将 `CACHE.REPL HELLO` 分流到复制器。 |
 | [缓存与日志](src/cache/hash_slot.cpp) | `CacheEngine` 按 `FNV-1a 64 % 100003` 路由。每个 `HashSlot` 持有不可变 AVL 键空间 `ObjectMap`、槽序号和内存 `BinlogBuffer`。`RedisObject` 持有类型、值及绝对过期时间。 |
