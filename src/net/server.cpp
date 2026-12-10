@@ -11,6 +11,11 @@
 
 #include <algorithm>
 #include <atomic>
+#if defined(__APPLE__)
+#include <time.h>
+
+#include <chrono>
+#endif
 #include <list>
 #include <memory>
 #include <mutex>
@@ -26,6 +31,9 @@
 #include "conn_util/endpoint.h"
 #include "conn_util/fd_notifier.h"
 #include "conn_util/socket_utils.h"
+#if defined(__APPLE__)
+#include "net/adaptive_coalescer.h"
+#endif
 #include "protocol/resp_codec.h"
 #include "protocol/response.h"
 #include "repl/master_replicator.h"
@@ -133,10 +141,62 @@ class Worker {
     co_resume(reap_coroutine);
 
     ThreadWorker worker(worker_id_);
+#if defined(__APPLE__)
+    if (config_ != nullptr && config_->worker_count > 1) {
+      worker.run_loop(false);
+      co::co_eventloop(&Worker::OnLoopTick, this);
+      return;
+    }
+#endif
     worker.run_loop();
   }
 
  private:
+#if defined(__APPLE__)
+  struct ActiveConnectionGuard {
+    std::size_t* counter;
+    explicit ActiveConnectionGuard(std::size_t* c) : counter(c) { ++(*counter); }
+    ~ActiveConnectionGuard() { --(*counter); }
+    ActiveConnectionGuard(const ActiveConnectionGuard&) = delete;
+    ActiveConnectionGuard& operator=(const ActiveConnectionGuard&) = delete;
+  };
+
+  static int OnLoopTick(void* arg) {
+    auto* self = static_cast<Worker*>(arg);
+    ThreadWorker(self->worker_id_).run_loop(false);
+    self->MaybeCoalesce();
+    return 0;
+  }
+
+  void MaybeCoalesce() {
+    const std::uint32_t events = std::exchange(tick_io_events_, 0);
+    const std::uint32_t commands = std::exchange(tick_commands_, 0);
+    if (events == 0 ||
+        active_connections_ < AdaptiveCoalescer::kMinActiveConnections) {
+      coalescer_.Reset();
+      has_last_tick_ = false;
+      return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    std::uint64_t elapsed_us = 0;
+    if (has_last_tick_) {
+      const auto diff = now - last_tick_;
+      if (diff > std::chrono::steady_clock::duration::zero()) {
+        elapsed_us = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(diff).count());
+      }
+    }
+    last_tick_ = now;
+    has_last_tick_ = true;
+    const std::uint32_t sleep_us =
+        coalescer_.OnTick(active_connections_, events, commands, elapsed_us);
+    if (sleep_us > 0) {
+      struct timespec ts{0, static_cast<long>(sleep_us) * 1000L};
+      ::nanosleep(&ts, nullptr);
+    }
+  }
+#endif
+
   int TryPopPendingFd() {
     if (!has_pending_fds_.load(std::memory_order_acquire)) return -1;
     std::lock_guard<std::mutex> lock(mutex_);
@@ -203,6 +263,9 @@ class Worker {
 
     while (codec->NextCommandViews(args, accept)) {
       if (args->empty()) continue;
+#if defined(__APPLE__)
+      ++task->worker->tick_commands_;
+#endif
       if (repl_master && IsCacheReplCommand(*args)) {
         std::vector<std::string> repl_args;
         repl_args.reserve(args->size());
@@ -267,6 +330,9 @@ class Worker {
           64 * 1024 * 1024, 64 * 1024 * 1024,
           repl_listener ? kReplicationMaxArrayElements : kClientMaxArrayElements);
       FdWatcher watcher;
+#if defined(__APPLE__)
+      ActiveConnectionGuard active_guard(&task->worker->active_connections_);
+#endif
       bool wait_before_read = false;
       for (;;) {
         if (wait_before_read) {
@@ -281,6 +347,9 @@ class Worker {
 
         const ssize_t ret = RawRead(task->fd, buffer, sizeof(buffer));
         if (ret > 0) {
+#if defined(__APPLE__)
+          ++task->worker->tick_io_events_;
+#endif
           const bool filled = static_cast<std::size_t>(ret) == sizeof(buffer);
           if (!codec.AppendBytes(
                   std::string_view(buffer, static_cast<std::size_t>(ret)))) {
@@ -400,6 +469,14 @@ class Worker {
   const command::CommandDispatcher* dispatcher_;
   repl::SlaveReplicator* slave_replicator_;
   repl::MasterReplicator* master_replicator_;
+#if defined(__APPLE__)
+  std::size_t active_connections_ = 0;
+  std::uint32_t tick_io_events_ = 0;
+  std::uint32_t tick_commands_ = 0;
+  std::chrono::steady_clock::time_point last_tick_{};
+  bool has_last_tick_ = false;
+  AdaptiveCoalescer coalescer_;
+#endif
   conn_util::FdNotifier fd_notifier_;
   std::mutex mutex_;
   std::list<int> pending_fds_;
