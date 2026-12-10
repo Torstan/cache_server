@@ -108,6 +108,12 @@ bool SlaveReplicator::ApplySnapshot(const Frame& frame) {
 
 protocol::Response SlaveReplicator::ExecuteRead(const std::vector<std::string>& args,
                                                 std::uint64_t now, bool enabled) {
+  return ExecuteReadViews(std::vector<std::string_view>(args.begin(), args.end()),
+                          now, enabled);
+}
+
+protocol::Response SlaveReplicator::ExecuteReadViews(
+    const std::vector<std::string_view>& args, std::uint64_t now, bool enabled) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!engine_) return protocol::Response::Error("TRYAGAIN replica is unavailable");
   if (!args.empty() && dispatcher_.IsWriteCommand(args[0]))

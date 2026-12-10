@@ -40,13 +40,19 @@ class RespCodec {
   bool AppendBytes(std::string_view bytes);
   std::optional<CommandArgs> NextCommand(
       const std::function<bool(std::string_view, std::size_t)>& accept = {});
+  // Parses one command into zero-copy views backed by the codec's internal stream.
+  // Views remain valid until the next AppendBytes(), Compact(), or NextCommand() call.
+  bool NextCommandViews(
+      std::vector<std::string_view>* args_out,
+      const std::function<bool(std::string_view, std::size_t)>& accept = {});
+  void Compact();
   bool HasProtocolError() const { return protocol_error_; }
   const std::string& ProtocolError() const { return protocol_error_text_; }
-  std::size_t BufferedBytes() const { return stream_.size(); }
+  std::size_t BufferedBytes() const { return stream_.size() - read_offset_; }
 
  private:
   std::string stream_;
-  std::vector<redis::RespValue> scratch_;
+  std::size_t read_offset_ = 0;
   redis::RespLimits limits_;
   std::size_t max_stream_bytes_;
   bool protocol_error_ = false;

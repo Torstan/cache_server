@@ -117,6 +117,13 @@ bool CommandDispatcher::IsWriteCommand(std::string_view command) const {
 protocol::Response CommandDispatcher::ExecuteReadOnly(
     const std::vector<std::string>& args, cache::CacheEngine& engine,
     std::uint64_t now_us, const std::function<bool(std::size_t)>& can_read) const {
+  return ExecuteReadOnly(std::vector<std::string_view>(args.begin(), args.end()),
+                         engine, now_us, can_read);
+}
+
+protocol::Response CommandDispatcher::ExecuteReadOnly(
+    const std::vector<std::string_view>& args, cache::CacheEngine& engine,
+    std::uint64_t now_us, const std::function<bool(std::size_t)>& can_read) const {
   if (args.empty()) return protocol::Response::Error("ERR empty command");
   const CommandSpec* spec = FindCommand(args[0]);
   if (spec == nullptr) {
@@ -126,18 +133,17 @@ protocol::Response CommandDispatcher::ExecuteReadOnly(
   if (spec->write_cmd) {
     return protocol::Response::Error("READONLY replica does not accept writes");
   }
-  std::vector<std::string_view> views(args.begin(), args.end());
-  if (auto error = CheckArity(*spec, views.size())) {
+  if (auto error = CheckArity(*spec, args.size())) {
     return protocol::Response::Error(*error);
   }
-  if (spec->handler == ExecScan) return ExecuteScan(views, engine, now_us, can_read);
+  if (spec->handler == ExecScan) return ExecuteScan(args, engine, now_us, can_read);
   const std::size_t end = spec->multi_key ? args.size() : std::size_t{2};
   for (std::size_t i = 1; i < end; ++i) {
     if (!can_read(common::SlotForKey(args[i]))) {
       return protocol::Response::Error("TRYAGAIN slot is syncing");
     }
   }
-  return spec->handler(views, engine, now_us);
+  return spec->handler(args, engine, now_us);
 }
 
 protocol::Response CommandDispatcher::Execute(

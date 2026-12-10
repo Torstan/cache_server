@@ -66,6 +66,10 @@ if(TARGET cache_server)
            COMMAND "${BASH_EXECUTABLE}"
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/redis/run_local_unit_tests.sh"
                    "$<TARGET_FILE:cache_server>")
+  add_test(NAME server_io_test
+           COMMAND python3 -B
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/server_io_test.py"
+                   "$<TARGET_FILE:cache_server>")
 endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/replication_integration_test.sh")
   add_test(NAME replication_integration

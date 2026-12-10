@@ -242,11 +242,11 @@
       <figure>
         <div class="diagram flow-wrap" tabindex="0" aria-label="客户端请求流程，可横向滚动">
           <ol class="flow">
-            <li><strong>接收连接</strong><small><code>AcceptRoutine</code> 将非阻塞 fd 轮询分配到工作线程。</small></li>
-            <li><strong>分配协程</strong><small>工作线程优先复用空闲 <code>ConnectionRoutine</code>，无空闲且未达上限时按需创建。</small></li>
-            <li><strong>拆出命令</strong><small><code>RespCodec</code> 按连接缓存半包，依次交出完整参数数组。</small></li>
+            <li><strong>接收连接</strong><small><code>AcceptRoutine</code> 接收连接，设置非阻塞与 <code>TCP_NODELAY</code>，经 <code>FdNotifier</code> 轮询唤醒工作线程。</small></li>
+            <li><strong>分配协程</strong><small>工作线程优先复用空闲 <code>ConnectionRoutine</code>，未达上限时按需创建，打满时由结束连接直接接手排队 fd。</small></li>
+            <li><strong>拆出命令</strong><small><code>RespCodec</code> 单遍解析完整 bulk string 视图数组，短读后经持久 <code>FdWatcher</code> 挂起等待下批数据。</small></li>
             <li class="active"><strong>执行并生成响应</strong><small>按主副本角色分派，校验命令和参数，访问本地槽。</small></li>
-            <li><strong>回写字节</strong><small><code>PackResponse</code> 编码结果，<code>WriteAll</code> 沿同一连接回写。</small></li>
+            <li><strong>回写字节</strong><small><code>PackResponse</code> 编码到复用输出缓冲，<code>WriteAll</code> 经原始非阻塞写沿同一连接回写。</small></li>
           </ol>
         </div>
         <figcaption>队列满时服务端关闭新连接。协议解析错误会回写错误并关闭连接，普通命令错误随响应返回。</figcaption>
@@ -268,6 +268,8 @@
         <a href="src/command/scan_cmd.cpp">SCAN 游标</a>
         <a href="src/repl/slave_replicator.cpp">副本读检查</a>
         <a href="tests/integration_resp_test.cpp">RESP 集成用例</a>
+        <a href="tests/server_io_test.py">网络 I/O 回归用例</a>
+        <a href="DECISIONS.md#d002-网络层改用持久-fdwatcher去-hook-原始读写fdnotifier-与零拷贝-resp-视图路径">D002 网络与协议热路径决策</a>
       </p>
     </section>
 
@@ -497,8 +499,8 @@
           <thead><tr><th scope="col">依赖</th><th scope="col">调用方与用途</th><th scope="col">启用条件或故障影响</th></tr></thead>
           <tbody>
             <tr><td>系统 IPv4 TCP、线程和时钟</td><td><code>Server</code> 收发请求，<code>PollReplicaOnce</code> 连接主节点，<code>NowMicros</code> 提供过期与复制时间。</td><td>监听失败时启动退出。副本连接或 I/O 失败会结束本轮拉取。键的可见性随读取节点的系统时钟判断。</td></tr>
-            <tr><td><a href="thirdparty/libco/">libco</a></td><td><code>Server</code> 使用 <code>ThreadWorker</code>、连接协程和 <code>co_poll</code> 调度接收及读写。</td><td>构建时静态链接。监听协程和工作线程复用事件循环，空闲连接在协程中等待 I/O。</td></tr>
-            <tr><td><a href="thirdparty/cpp_util/">cpp_util</a></td><td><code>conn_util</code> 提供地址和 socket 工具，<code>redis</code> 提供 RESP 编解码，<code>immutable_container</code> 保存槽内对象和值。</td><td>构建时引入。命令协议、复制协议与存储各复用对应组件。</td></tr>
+            <tr><td><a href="thirdparty/libco/">libco</a></td><td><code>Server</code> 使用 <code>ThreadWorker</code>、连接协程和持久 <code>FdWatcher</code> 调度接收、通知及读写，<code>co_poll</code> 仅用于 <code>EMFILE</code>/<code>ENFILE</code> 退避。</td><td>构建时静态链接。监听协程和工作线程复用事件循环，空闲连接在持久监听上挂起，热路径经 <code>dlsym(RTLD_NEXT)</code> 绕过 syscall hook。</td></tr>
+            <tr><td><a href="thirdparty/cpp_util/">cpp_util</a></td><td><code>conn_util</code> 提供地址、socket 工具与 <code>FdNotifier</code>，<code>redis</code> 提供 RESP 响应编码，<code>immutable_container</code> 保存槽内对象和值。</td><td>构建时引入。网络分发、响应编码、复制协议与存储各复用对应组件。</td></tr>
             <tr><td><a href="thirdparty/jemalloc/">jemalloc</a></td><td>CMake 可将预先构建的 <code>libjemalloc.a</code> 链接进产物。</td><td>仅在 <code>CACHE_SERVER_USE_JEMALLOC=ON</code> 时启用。缺少静态库时配置失败。</td></tr>
             <tr><td>主节点进程</td><td>副本经配置的地址发送 <code>CACHE.REPL HELLO</code>，把返回帧应用到自有内存槽。</td><td>配置主节点后拉取。普通主节点命令所需的数据都在本地缓存中。</td></tr>
           </tbody>

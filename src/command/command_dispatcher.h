@@ -26,6 +26,9 @@ class CommandDispatcher {
   protocol::Response ExecuteReadOnly(
       const std::vector<std::string>& args, cache::CacheEngine& engine,
       std::uint64_t now_us, const std::function<bool(std::size_t)>& can_read) const;
+  protocol::Response ExecuteReadOnly(
+      const std::vector<std::string_view>& args, cache::CacheEngine& engine,
+      std::uint64_t now_us, const std::function<bool(std::size_t)>& can_read) const;
 };
 
 }  // namespace command

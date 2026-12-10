@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "cache/cache_engine.h"
@@ -20,6 +21,8 @@ class SlaveReplicator {
   bool EnqueueFrame(Frame frame);
   protocol::Response ExecuteRead(const std::vector<std::string>& args,
                                  std::uint64_t now_us, bool reads_enabled);
+  protocol::Response ExecuteReadViews(const std::vector<std::string_view>& args,
+                                      std::uint64_t now_us, bool reads_enabled);
   bool CanReadSlot(std::size_t slot_id) const;
   std::size_t SlotCount() const;
   std::string CurrentSessionId() const;

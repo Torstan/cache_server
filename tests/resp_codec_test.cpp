@@ -110,3 +110,106 @@ CACHE_TEST(RespCodecParsesCommandAtArrayLimit) {
   test::Require(parsed->args.size() == 1024,
                 "array at configured limit preserves every argument");
 }
+
+CACHE_TEST(RespCodecNextCommandViewsParsesPipelineAndTrailingPartial) {
+  RespCodec codec;
+  std::vector<std::string_view> views;
+  test::Require(
+      codec.AppendBytes("*2\r\n$3\r\nGET\r\n$1\r\na\r\n"
+                        "*3\r\n$3\r\nSET\r\n$1\r\nb\r\n$3\r\nxyz\r\n"
+                        "*2\r\n$3\r\nGET\r\n$2\r\n"),
+      "pipeline with trailing partial appends");
+
+  test::Require(codec.NextCommandViews(&views), "first view command parses");
+  test::Require(views.size() == 2 && views[0] == "GET" && views[1] == "a",
+                "first view command args match");
+
+  test::Require(codec.NextCommandViews(&views), "second view command parses");
+  test::Require(
+      views.size() == 3 && views[0] == "SET" && views[1] == "b" && views[2] == "xyz",
+      "second view command args match");
+
+  test::Require(!codec.NextCommandViews(&views) && !codec.HasProtocolError(),
+                "trailing partial waits for more bytes");
+  test::Require(codec.BufferedBytes() == 17, "buffered bytes reflects unread tail");
+
+  codec.Compact();
+  test::Require(codec.BufferedBytes() == 17, "compact preserves unread tail");
+  test::Require(codec.AppendBytes("ok\r\n"), "remaining bytes append");
+  test::Require(codec.NextCommandViews(&views), "completed partial command parses");
+  test::Require(views.size() == 2 && views[0] == "GET" && views[1] == "ok",
+                "completed partial command args match");
+  codec.Compact();
+  test::Require(codec.BufferedBytes() == 0, "compact clears fully consumed stream");
+}
+
+CACHE_TEST(RespCodecViewsEnforceStreamLimitAfterConsuming) {
+  RespCodec codec(32, 32, 16);
+  std::vector<std::string_view> views;
+  test::Require(codec.AppendBytes("*2\r\n$3\r\nGET\r\n$1\r\na\r\n"),
+                "20-byte command fits within 32-byte stream limit");
+  test::Require(codec.NextCommandViews(&views), "command parses");
+  // Even before explicit Compact(), consumed bytes do not count against stream limit.
+  test::Require(codec.AppendBytes("*2\r\n$3\r\nGET\r\n$1\r\nb\r\n"),
+                "second 20-byte command fits after first is consumed");
+  test::Require(codec.NextCommandViews(&views), "second command parses");
+  test::Require(views.size() == 2 && views[1] == "b", "second key matches");
+
+  // Unread partial tail with read_offset_ > 0 triggers auto-compact in AppendBytes.
+  RespCodec partial(32, 32, 16);
+  test::Require(partial.AppendBytes("*2\r\n$3\r\nGET\r\n$1\r\na\r\n*2\r\n$3\r\n"),
+                "command plus 8-byte partial tail fits in 32-byte limit");
+  test::Require(partial.NextCommandViews(&views), "leading command parses");
+  test::Require(partial.BufferedBytes() == 8, "partial tail remains buffered");
+  test::Require(partial.AppendBytes("GET\r\n$1\r\nb\r\n"),
+                "remaining 12 bytes compact unread tail and fit within 32-byte limit");
+  test::Require(partial.NextCommandViews(&views), "completed partial command parses");
+  test::Require(views.size() == 2 && views[0] == "GET" && views[1] == "b",
+                "auto-compacted partial command args match");
+}
+
+CACHE_TEST(RespCodecRejectsInvalidBulkElementsAndTrailers) {
+  {
+    RespCodec codec;
+    std::vector<std::string_view> views;
+    codec.AppendBytes("*1\r\n$-1\r\n");
+    test::Require(!codec.NextCommandViews(&views) && codec.HasProtocolError(),
+                  "null bulk string element is rejected");
+  }
+  {
+    RespCodec codec;
+    std::vector<std::string_view> views;
+    codec.AppendBytes("*2\r\n$3\r\nGET\r\n$-1\r\n");
+    test::Require(!codec.NextCommandViews(&views) && codec.HasProtocolError(),
+                  "short trailing null bulk element is rejected instead of waiting");
+  }
+  {
+    RespCodec codec;
+    std::vector<std::string_view> views;
+    codec.AppendBytes("*2\r\n$3\r\nGET\r\n:1\r\n");
+    test::Require(!codec.NextCommandViews(&views) && codec.HasProtocolError(),
+                  "short trailing integer element is rejected instead of waiting");
+  }
+  {
+    RespCodec codec;
+    std::vector<std::string_view> views;
+    codec.AppendBytes("*1\r\n+PING\r\n");
+    test::Require(!codec.NextCommandViews(&views) && codec.HasProtocolError(),
+                  "simple string array element is rejected");
+  }
+  {
+    RespCodec codec;
+    std::vector<std::string_view> views;
+    codec.AppendBytes("*1\r\n$2\r\nabXX");
+    test::Require(!codec.NextCommandViews(&views) && codec.HasProtocolError(),
+                  "bad bulk trailer is rejected");
+  }
+  {
+    RespCodec codec;
+    std::vector<std::string_view> views;
+    codec.AppendBytes("*0\r\n");
+    test::Require(codec.NextCommandViews(&views) && views.empty() &&
+                      !codec.HasProtocolError(),
+                  "empty array parses cleanly");
+  }
+}
