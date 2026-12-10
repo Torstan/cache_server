@@ -1,6 +1,10 @@
 #include "test_harness.h"
 
 #include <string>
+#include <vector>
+#if defined(__APPLE__)
+#include <malloc/malloc.h>
+#endif
 
 #include "cache/binlog.h"
 #include "cache/cache_engine.h"
@@ -153,4 +157,84 @@ CACHE_TEST(HashSlotSetOverwritingExpiredKeyReportsCreated) {
   r2.args = {"SET", "k", "v2"};
   auto second = slot.Set("k", cache::RedisObject::MakeString("v2"), std::move(r2), 300);
   test::Require(second.created, "overwriting expired key reports created");
+}
+
+CACHE_TEST(BinlogBufferReleasesBackingMemoryWhenEmptied) {
+  constexpr std::size_t kBufferCount = 4096;
+  std::vector<cache::BinlogBuffer> buffers(kBufferCount);
+
+#if defined(__APPLE__)
+  auto live_heap_bytes = []() -> std::size_t {
+    malloc_statistics_t stats{};
+    malloc_zone_statistics(nullptr, &stats);
+    return stats.size_in_use;
+  };
+  const std::size_t baseline = live_heap_bytes();
+#endif
+
+  for (auto& buffer : buffers) {
+    cache::BinlogRecord record;
+    record.seq = 1;
+    record.args = {"SET", "k", "v"};
+    buffer.Append(std::move(record));
+  }
+
+#if defined(__APPLE__)
+  const std::size_t after_append = live_heap_bytes();
+  test::Require(after_append >= baseline + 8 * 1024 * 1024,
+                "deque blocks are allocated across touched buffers");
+#endif
+
+  for (auto& buffer : buffers) {
+    const std::size_t removed = buffer.AckThroughAndCountBytes(1);
+    test::Require(removed > 0, "ack removes retained record");
+    test::Require(buffer.RetainedBytes() == 0, "ack resets retained bytes");
+    test::Require(buffer.MinSeq() == 0 && buffer.MaxSeq() == 0,
+                  "ack resets seq bounds");
+    test::Require(buffer.CopyAfter(0, 10).empty(), "ack empties records");
+  }
+
+#if defined(__APPLE__)
+  const std::size_t after_ack = live_heap_bytes();
+  test::Require(after_ack <= baseline + 1024 * 1024,
+                "ack releases empty deque backing blocks");
+#endif
+
+  for (auto& buffer : buffers) {
+    cache::BinlogRecord record;
+    record.seq = 2;
+    record.args = {"SET", "k", "v2"};
+    buffer.Append(std::move(record));
+  }
+  test::Require(buffers[0].CopyAfter(0, 10).size() == 1 &&
+                    buffers[0].CopyAfter(0, 10)[0].seq == 2,
+                "append works after ack releases storage");
+
+  for (auto& buffer : buffers) {
+    buffer.Clear();
+    test::Require(buffer.RetainedBytes() == 0, "clear resets retained bytes");
+    test::Require(buffer.CopyAfter(0, 10).empty(), "clear empties records");
+  }
+
+#if defined(__APPLE__)
+  const std::size_t after_clear = live_heap_bytes();
+  test::Require(after_clear <= baseline + 1024 * 1024,
+                "clear releases empty deque backing blocks");
+#endif
+
+  cache::BinlogRecord r3;
+  r3.seq = 3;
+  r3.args = {"SET", "k", "v3"};
+  cache::BinlogRecord r4;
+  r4.seq = 4;
+  r4.args = {"SET", "k", "v4"};
+  buffers[0].Append(std::move(r3));
+  buffers[0].Append(std::move(r4));
+  test::Require(buffers[0].AckThroughAndCountBytes(3) > 0,
+                "partial ack removes first record");
+  test::Require(buffers[0].MinSeq() == 4 && buffers[0].MaxSeq() == 4,
+                "partial ack preserves remaining record");
+  test::Require(buffers[0].AckThroughAndCountBytes(4) > 0 &&
+                    buffers[0].RetainedBytes() == 0,
+                "final ack empties buffer cleanly");
 }

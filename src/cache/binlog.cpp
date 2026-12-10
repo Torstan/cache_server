@@ -46,6 +46,9 @@ std::size_t BinlogBuffer::AckThroughAndCountBytes(std::uint64_t seq) {
     records_.pop_front();
   }
   retained_bytes_ = removed >= retained_bytes_ ? 0 : retained_bytes_ - removed;
+  if (removed > 0 && records_.empty()) {
+    std::deque<BinlogRecord>().swap(records_);
+  }
   return removed;
 }
 

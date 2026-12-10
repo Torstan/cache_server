@@ -27,7 +27,7 @@ class BinlogBuffer {
   void AckThrough(std::uint64_t seq) { (void)AckThroughAndCountBytes(seq); }
   std::size_t AckThroughAndCountBytes(std::uint64_t seq);
   void Clear() {
-    records_.clear();
+    std::deque<BinlogRecord>().swap(records_);
     retained_bytes_ = 0;
   }
   std::uint64_t MinSeq() const { return records_.empty() ? 0 : records_.front().seq; }
