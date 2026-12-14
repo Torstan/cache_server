@@ -19,10 +19,8 @@ namespace command {
 inline constexpr const char* kWrongTypeError =
     "WRONGTYPE Operation against a key holding the wrong kind of value";
 inline constexpr const char* kSyntaxError = "ERR syntax error";
-inline constexpr const char* kIntegerError =
-    "ERR value is not an integer or out of range";
-inline constexpr const char* kOverflowError =
-    "ERR increment or decrement would overflow";
+inline constexpr const char* kIntegerError = "ERR value is not an integer or out of range";
+inline constexpr const char* kOverflowError = "ERR increment or decrement would overflow";
 
 inline cache::BinlogRecord MakeRecord(const std::vector<std::string_view>& args) {
   cache::BinlogRecord record;
@@ -35,12 +33,10 @@ inline cache::BinlogRecord MakeRecord(const std::vector<std::string_view>& args)
 
 inline cache::RedisObject WithOptionalDeadline(cache::RedisObject object,
                                                std::uint64_t deadline_us) {
-  return deadline_us != 0 ? std::move(object).WithDeadline(deadline_us)
-                          : std::move(object);
+  return deadline_us != 0 ? std::move(object).WithDeadline(deadline_us) : std::move(object);
 }
 
-inline bool CheckedAddInt64(std::int64_t left, std::int64_t right,
-                            std::int64_t* out) {
+inline bool CheckedAddInt64(std::int64_t left, std::int64_t right, std::int64_t* out) {
   if ((right > 0 && left > std::numeric_limits<std::int64_t>::max() - right) ||
       (right < 0 && left < std::numeric_limits<std::int64_t>::min() - right)) {
     return false;
@@ -50,8 +46,8 @@ inline bool CheckedAddInt64(std::int64_t left, std::int64_t right,
 }
 
 template <cache::RedisObjectType Expected, typename Getter, typename Fn>
-protocol::Response ReadTyped(cache::CacheEngine& engine, std::string_view key,
-                             std::uint64_t now_us, Getter getter, Fn&& fn) {
+protocol::Response ReadTyped(cache::CacheEngine& engine, std::string_view key, std::uint64_t now_us,
+                             Getter getter, Fn&& fn) {
   const auto obj = engine.Get(key, now_us);
   if (!obj) return fn(static_cast<decltype(((*obj).*getter)())>(nullptr));
   const auto* value = ((*obj).*getter)();
@@ -63,8 +59,7 @@ protocol::Response ReadTyped(cache::CacheEngine& engine, std::string_view key,
 
 template <cache::RedisObjectType Expected, typename Getter>
 protocol::Response CollectionSize(const std::vector<std::string_view>& args,
-                                  cache::CacheEngine& engine,
-                                  std::uint64_t now_us, Getter getter) {
+                                  cache::CacheEngine& engine, std::uint64_t now_us, Getter getter) {
   return ReadTyped<Expected>(engine, args[1], now_us, getter, [](const auto* col) {
     return protocol::Response::Integer(col ? static_cast<std::int64_t>(col->Size()) : 0);
   });
@@ -72,8 +67,8 @@ protocol::Response CollectionSize(const std::vector<std::string_view>& args,
 
 template <cache::RedisObjectType Expected, typename Getter>
 protocol::Response CollectionContains(const std::vector<std::string_view>& args,
-                                      cache::CacheEngine& engine,
-                                      std::uint64_t now_us, Getter getter) {
+                                      cache::CacheEngine& engine, std::uint64_t now_us,
+                                      Getter getter) {
   return ReadTyped<Expected>(engine, args[1], now_us, getter, [&](const auto* col) {
     return protocol::Response::Integer(col && col->ContainsAs(args[2]) ? 1 : 0);
   });
@@ -91,9 +86,9 @@ const Value* CurrentOrEmpty(const cache::RedisObject* existing, Getter getter,
 }
 
 template <cache::RedisObjectType Expected, typename Getter, typename Maker>
-protocol::Response EraseCollectionMembers(
-    const std::vector<std::string_view>& args, cache::CacheEngine& engine,
-    std::uint64_t now_us, Getter getter, Maker maker) {
+protocol::Response EraseCollectionMembers(const std::vector<std::string_view>& args,
+                                          cache::CacheEngine& engine, std::uint64_t now_us,
+                                          Getter getter, Maker maker) {
   std::int64_t removed = 0;
   bool wrong_type = false;
   engine.MutateKey(

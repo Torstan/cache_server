@@ -13,7 +13,7 @@
 namespace repl {
 
 inline constexpr std::uint64_t kProtocolVersion = 2;
-enum class Subcmd { kHello, kSnapshot, kLog, kBegin, kDone };
+enum class Subcmd : std::uint8_t { kHello, kSnapshot, kLog, kBegin, kDone };
 
 struct Frame {
   Subcmd subcmd = Subcmd::kHello;
@@ -27,14 +27,12 @@ struct Frame {
   cache::BinlogRecord record;
   std::vector<std::pair<std::size_t, std::uint64_t>> slot_positions;
 
-  static Frame Hello(
-      std::string replica_id, std::uint64_t proto_version,
-      std::string previous_session_id,
-      std::vector<std::pair<std::size_t, std::uint64_t>> slots);
-  static Frame Snapshot(std::string session_id, std::size_t slot_id,
-                        std::uint64_t base_seq, std::string payload);
-  static Frame Log(std::string session_id, std::size_t slot_id,
-                   cache::BinlogRecord record);
+  static Frame Hello(std::string replica_id, std::uint64_t proto_version,
+                     std::string previous_session_id,
+                     std::vector<std::pair<std::size_t, std::uint64_t>> slots);
+  static Frame Snapshot(std::string session_id, std::size_t slot_id, std::uint64_t base_seq,
+                        std::string payload);
+  static Frame Log(std::string session_id, std::size_t slot_id, cache::BinlogRecord record);
   static Frame Begin(std::string session_id, bool reset);
   static Frame Done(std::string session_id,
                     std::vector<std::pair<std::size_t, std::uint64_t>> slots);

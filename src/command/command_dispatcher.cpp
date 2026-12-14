@@ -86,28 +86,25 @@ const CommandSpec* FindCommand(std::string_view raw_name) {
   char buf[32];
   for (std::size_t i = 0; i < raw_name.size(); ++i) {
     const unsigned char ch = static_cast<unsigned char>(raw_name[i]);
-    buf[i] = ch >= 'a' && ch <= 'z' ? static_cast<char>(ch - 'a' + 'A')
-                                    : static_cast<char>(ch);
+    buf[i] = ch >= 'a' && ch <= 'z' ? static_cast<char>(ch - 'a' + 'A') : static_cast<char>(ch);
   }
   const std::string_view key(buf, raw_name.size());
   const auto it = std::lower_bound(
       kCommands.begin(), kCommands.end(), key,
-      [](const CommandSpec& spec, std::string_view name) {
-        return spec.upper_name < name;
-      });
+      [](const CommandSpec& spec, std::string_view name) { return spec.upper_name < name; });
   return (it != kCommands.end() && it->upper_name == key) ? &*it : nullptr;
 }
 
-const CommandSpec* ResolveCommand(const std::vector<std::string_view>& args,
-                                  bool read_only, protocol::Response* error) {
+const CommandSpec* ResolveCommand(const std::vector<std::string_view>& args, bool read_only,
+                                  protocol::Response* error) {
   if (args.empty()) {
     *error = protocol::Response::Error("ERR empty command");
     return nullptr;
   }
   const CommandSpec* spec = FindCommand(args[0]);
   if (spec == nullptr) {
-    *error = protocol::Response::Error("ERR unknown command '" +
-                                       common::ToUpperAscii(args[0]) + "'");
+    *error =
+        protocol::Response::Error("ERR unknown command '" + common::ToUpperAscii(args[0]) + "'");
     return nullptr;
   }
   if (read_only && spec->write_cmd) {
@@ -132,8 +129,8 @@ bool CommandDispatcher::IsWriteCommand(std::string_view command) const {
 }
 
 protocol::Response CommandDispatcher::ExecuteReadOnly(
-    const std::vector<std::string_view>& args, cache::CacheEngine& engine,
-    std::uint64_t now_us, const std::function<bool(std::size_t)>& can_read) const {
+    const std::vector<std::string_view>& args, cache::CacheEngine& engine, std::uint64_t now_us,
+    const std::function<bool(std::size_t)>& can_read) const {
   protocol::Response error;
   const CommandSpec* spec = ResolveCommand(args, true, &error);
   if (spec == nullptr) return error;
@@ -147,15 +144,15 @@ protocol::Response CommandDispatcher::ExecuteReadOnly(
   return spec->handler(args, engine, now_us);
 }
 
-protocol::Response CommandDispatcher::Execute(
-    const std::vector<std::string>& args, cache::CacheEngine& engine,
-    std::uint64_t now_us) const {
+protocol::Response CommandDispatcher::Execute(const std::vector<std::string>& args,
+                                              cache::CacheEngine& engine,
+                                              std::uint64_t now_us) const {
   return Execute(std::vector<std::string_view>(args.begin(), args.end()), engine, now_us);
 }
 
-protocol::Response CommandDispatcher::Execute(
-    const std::vector<std::string_view>& args, cache::CacheEngine& engine,
-    std::uint64_t now_us) const {
+protocol::Response CommandDispatcher::Execute(const std::vector<std::string_view>& args,
+                                              cache::CacheEngine& engine,
+                                              std::uint64_t now_us) const {
   protocol::Response error;
   const CommandSpec* spec = ResolveCommand(args, false, &error);
   if (spec == nullptr) return error;

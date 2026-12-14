@@ -11,7 +11,7 @@
 
 namespace net {
 
-enum class ServerRole { kMaster, kReplica };
+enum class ServerRole : std::uint8_t { kMaster, kReplica };
 
 struct ServerConfig {
   std::string host = "127.0.0.1";

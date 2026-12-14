@@ -89,15 +89,31 @@ redis-cli -p 7402 GET replica:demo
 python3 tests/compare_cache_servers.py 127.0.0.1:7401 127.0.0.1:7402
 ```
 
-## 测试
+## 测试与 Lint
 
-完整测试需要 Bash、`tclsh`、`lsof` 和 Python 3。首次构建前先执行 `make init`，然后在仓库根目录运行以下命令。
+完整测试需要 Bash、`tclsh`、`lsof`、Python 3、`clang-format` 与 `clang-tidy`（macOS 可通过 `brew install llvm` 安装 `clang-tidy`，Linux 可通过 `apt install clang-tidy` 安装）。首次构建前先执行 `make init`，然后在仓库根目录运行以下命令。
 
 ```sh
 make test
 ```
 
-该命令构建项目，并通过 CTest 运行 C++ 用例、Redis 兼容用例、复制集成用例、数据比对工具单元测试和已注册的 libco 用例。Redis 兼容用例会自动启动使用系统分配端口的专用实例，并在测试结束后关闭它。
+该命令以严格编译器告警（`-Werror`，仅作用于本项目目标，隔离 `thirdparty/`）构建项目并生成 `build/compile_commands.json`，通过 CTest 运行 C++ 用例、Redis 兼容用例、复制集成用例、数据比对工具单元测试、Lint 自测用例和已注册的 libco 用例，随后执行全仓 C++ 格式校验（`.clang-format`）与 `clang-tidy` 静态分析（`.clang-tidy`）。Redis 兼容用例会自动启动使用系统分配端口的专用实例，并在测试结束后关闭它。
+
+单独执行代码格式化或静态检查：
+
+```sh
+make format
+make lint
+```
+
+运行 ASan / UBSan / TSan 构建与全量 CTest（使用独立构建目录 `build-asan`、`build-ubsan`、`build-tsan`，也可通过 CMake 参数 `-DCACHE_SERVER_SANITIZER=asan|ubsan|asan_ubsan|tsan` 配置，且不可与 `CACHE_SERVER_USE_JEMALLOC=ON` 联用）：
+
+```sh
+make test-asan
+make test-ubsan
+make test-tsan
+make test-sanitizers
+```
 
 复制集成测试会自行启动主节点和两个副本，默认使用 `7401`、`7402`、`7403`，运行前应释放这三个端口。用 `CACHE_SERVER_MASTER_PORT`、`CACHE_SERVER_REPLICA_A_PORT` 和 `CACHE_SERVER_REPLICA_B_PORT` 可以指定其他端口。
 

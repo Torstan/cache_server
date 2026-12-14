@@ -7,8 +7,7 @@ constexpr std::size_t kMaxExpiredKeysPerSlot = 64;
 
 }  // namespace
 
-ExpireSweeper::ExpireSweeper(cache::CacheEngine* engine,
-                             std::size_t slots_per_tick)
+ExpireSweeper::ExpireSweeper(cache::CacheEngine* engine, std::size_t slots_per_tick)
     : engine_(engine), slots_per_tick_(slots_per_tick) {}
 
 std::size_t ExpireSweeper::SweepOnce(std::uint64_t now_us) {
@@ -19,8 +18,7 @@ std::size_t ExpireSweeper::SweepOnce(std::uint64_t now_us) {
   std::size_t deleted = 0;
   const std::size_t slot_count = engine_->SlotCount();
   for (std::size_t i = 0; i < slots_per_tick_; ++i) {
-    deleted += engine_->DeleteExpiredInSlot(next_slot_, kMaxExpiredKeysPerSlot,
-                                            now_us);
+    deleted += engine_->DeleteExpiredInSlot(next_slot_, kMaxExpiredKeysPerSlot, now_us);
     next_slot_ = (next_slot_ + 1) % slot_count;
   }
   return deleted;

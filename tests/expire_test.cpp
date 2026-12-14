@@ -1,5 +1,3 @@
-#include "test_harness.h"
-
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -9,6 +7,7 @@
 #include "cache/redis_object.h"
 #include "common/hash.h"
 #include "expire/expire_sweeper.h"
+#include "test_harness.h"
 
 CACHE_TEST(ExpireSweeperDeletesExpiredKeysViaWritePath) {
   cache::CacheEngine engine;
@@ -29,6 +28,5 @@ CACHE_TEST(ExpireSweeperDeletesExpiredKeysViaWritePath) {
   expire::ExpireSweeper sweeper(&engine, 8);
   std::size_t deleted = sweeper.SweepOnce(now_us + 2'000'000);
   test::Require(deleted == 1, "one expired key deleted");
-  test::Require(!engine.Get("b7p", now_us + 2'000'000).has_value(),
-                "expired key is gone");
+  test::Require(!engine.Get("b7p", now_us + 2'000'000).has_value(), "expired key is gone");
 }

@@ -1,10 +1,8 @@
-#include "test_harness.h"
-
-#include <cstdint>
+#include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <initializer_list>
 #include <limits>
-#include <algorithm>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -13,11 +11,12 @@
 #include "cache/cache_engine.h"
 #include "command/command_dispatcher.h"
 #include "protocol/response.h"
+#include "test_harness.h"
 
 namespace {
 
-void RequireType(const protocol::Response& response,
-                 protocol::ResponseType expected, std::string_view message) {
+void RequireType(const protocol::Response& response, protocol::ResponseType expected,
+                 std::string_view message) {
   test::Require(response.type == expected, message);
 }
 
@@ -33,28 +32,24 @@ void RequireBulk(const protocol::Response& response, std::string_view expected,
   test::RequireEqual(response.text, expected, message);
 }
 
-void RequireNullBulk(const protocol::Response& response,
-                     std::string_view message) {
+void RequireNullBulk(const protocol::Response& response, std::string_view message) {
   RequireType(response, protocol::ResponseType::kNullBulkString, message);
 }
 
-void RequireSimpleString(const protocol::Response& response,
-                         std::string_view expected,
+void RequireSimpleString(const protocol::Response& response, std::string_view expected,
                          std::string_view message) {
   RequireType(response, protocol::ResponseType::kSimpleString, message);
   test::RequireEqual(response.text, expected, message);
 }
 
-void RequireErrorContaining(const protocol::Response& response,
-                            std::string_view expected,
+void RequireErrorContaining(const protocol::Response& response, std::string_view expected,
                             std::string_view message) {
   RequireType(response, protocol::ResponseType::kError, message);
   test::Require(response.text.find(expected) != std::string::npos, message);
 }
 
 void RequireArrayTexts(const protocol::Response& response,
-                       std::initializer_list<std::string_view> expected,
-                       std::string_view message) {
+                       std::initializer_list<std::string_view> expected, std::string_view message) {
   RequireType(response, protocol::ResponseType::kArray, message);
   test::Require(response.elements.size() == expected.size(), message);
   std::size_t index = 0;
@@ -66,8 +61,7 @@ void RequireArrayTexts(const protocol::Response& response,
 }
 
 void RequireArrayIntegers(const protocol::Response& response,
-                          std::initializer_list<std::int64_t> expected,
-                          std::string_view message) {
+                          std::initializer_list<std::int64_t> expected, std::string_view message) {
   RequireType(response, protocol::ResponseType::kArray, message);
   test::Require(response.elements.size() == expected.size(), message);
   std::size_t index = 0;
@@ -78,31 +72,25 @@ void RequireArrayIntegers(const protocol::Response& response,
   }
 }
 
-bool ArrayHasBulkText(const protocol::Response& response,
-                      std::string_view expected) {
+bool ArrayHasBulkText(const protocol::Response& response, std::string_view expected) {
   if (response.type != protocol::ResponseType::kArray) {
     return false;
   }
-  return std::any_of(response.elements.begin(), response.elements.end(),
-                     [&](const protocol::Response& element) {
-                       return element.type == protocol::ResponseType::kBulkString &&
-                              element.text == expected;
-                     });
+  return std::any_of(
+      response.elements.begin(), response.elements.end(), [&](const protocol::Response& element) {
+        return element.type == protocol::ResponseType::kBulkString && element.text == expected;
+      });
 }
 
-bool SlotHasLogCommand(cache::CacheEngine& engine, std::string_view key,
-                       std::string_view command) {
+bool SlotHasLogCommand(cache::CacheEngine& engine, std::string_view key, std::string_view command) {
   auto records = engine.SlotForKey(key).CopyLogsAfter(0, 100);
-  return std::any_of(records.begin(), records.end(),
-                     [&](const cache::BinlogRecord& record) {
-                       return !record.args.empty() && record.args[0] == command;
-                     });
+  return std::any_of(records.begin(), records.end(), [&](const cache::BinlogRecord& record) {
+    return !record.args.empty() && record.args[0] == command;
+  });
 }
 
-protocol::Response Exec(command::CommandDispatcher& dispatcher,
-                        cache::CacheEngine& engine,
-                        std::uint64_t now_us,
-                        std::initializer_list<std::string_view> args) {
+protocol::Response Exec(command::CommandDispatcher& dispatcher, cache::CacheEngine& engine,
+                        std::uint64_t now_us, std::initializer_list<std::string_view> args) {
   std::vector<std::string> owned_args;
   owned_args.reserve(args.size());
   for (std::string_view arg : args) {
@@ -110,7 +98,6 @@ protocol::Response Exec(command::CommandDispatcher& dispatcher,
   }
   return dispatcher.Execute(owned_args, engine, now_us);
 }
-
 
 }  // namespace
 
@@ -120,78 +107,62 @@ CACHE_TEST(StringAndKeyCommandsMatchRedisSubset) {
   const std::uint64_t now_us = 1'000'000;
 
   auto set_response = Exec(dispatcher, engine, now_us, {"SET", "k", "v"});
-  RequireType(set_response, protocol::ResponseType::kSimpleString,
-              "SET returns a simple string");
+  RequireType(set_response, protocol::ResponseType::kSimpleString, "SET returns a simple string");
   test::RequireEqual(set_response.text, "OK", "SET returns OK");
 
   auto get_response = Exec(dispatcher, engine, now_us, {"GET", "k"});
-  RequireType(get_response, protocol::ResponseType::kBulkString,
-              "GET returns a bulk string");
+  RequireType(get_response, protocol::ResponseType::kBulkString, "GET returns a bulk string");
   test::RequireEqual(get_response.text, "v", "GET returns value");
 
   auto ttl_no_expire_response = Exec(dispatcher, engine, now_us, {"TTL", "k"});
-  RequireType(ttl_no_expire_response, protocol::ResponseType::kInteger,
-              "TTL returns an integer");
-  test::Require(ttl_no_expire_response.integer == -1,
-                "TTL without expire returns -1");
+  RequireType(ttl_no_expire_response, protocol::ResponseType::kInteger, "TTL returns an integer");
+  test::Require(ttl_no_expire_response.integer == -1, "TTL without expire returns -1");
 
-  auto ttl_missing_response =
-      Exec(dispatcher, engine, now_us, {"TTL", "missing"});
+  auto ttl_missing_response = Exec(dispatcher, engine, now_us, {"TTL", "missing"});
   RequireType(ttl_missing_response, protocol::ResponseType::kInteger,
               "TTL missing key returns an integer");
-  test::Require(ttl_missing_response.integer == -2,
-                "TTL missing key returns -2");
+  test::Require(ttl_missing_response.integer == -2, "TTL missing key returns -2");
 
   auto expire_response = Exec(dispatcher, engine, now_us, {"EXPIRE", "k", "2"});
-  RequireType(expire_response, protocol::ResponseType::kInteger,
-              "EXPIRE returns an integer");
+  RequireType(expire_response, protocol::ResponseType::kInteger, "EXPIRE returns an integer");
   test::Require(expire_response.integer == 1, "EXPIRE existing key returns 1");
 
   auto ttl_response = Exec(dispatcher, engine, now_us + 500'000, {"TTL", "k"});
-  RequireType(ttl_response, protocol::ResponseType::kInteger,
-              "TTL with expire returns an integer");
+  RequireType(ttl_response, protocol::ResponseType::kInteger, "TTL with expire returns an integer");
   test::Require(ttl_response.integer == 1, "TTL floors remaining seconds");
 
-  auto expired_get_response =
-      Exec(dispatcher, engine, now_us + 2'000'000, {"GET", "k"});
+  auto expired_get_response = Exec(dispatcher, engine, now_us + 2'000'000, {"GET", "k"});
   RequireType(expired_get_response, protocol::ResponseType::kNullBulkString,
               "GET expired key returns null bulk");
 
-  auto reset_response =
-      Exec(dispatcher, engine, now_us + 2'000'000, {"SET", "k", "v2"});
+  auto reset_response = Exec(dispatcher, engine, now_us + 2'000'000, {"SET", "k", "v2"});
   RequireType(reset_response, protocol::ResponseType::kSimpleString,
               "SET after expire returns a simple string");
-  test::Require(Exec(dispatcher, engine, now_us + 2'000'000, {"TTL", "k"})
-                    .integer == -1,
+  test::Require(Exec(dispatcher, engine, now_us + 2'000'000, {"TTL", "k"}).integer == -1,
                 "SET clears prior TTL");
 
-  auto delete_now_response =
-      Exec(dispatcher, engine, now_us + 2'000'000, {"EXPIRE", "k", "0"});
+  auto delete_now_response = Exec(dispatcher, engine, now_us + 2'000'000, {"EXPIRE", "k", "0"});
   RequireType(delete_now_response, protocol::ResponseType::kInteger,
               "EXPIRE <= 0 returns an integer");
-  test::Require(delete_now_response.integer == 1,
-                "EXPIRE <= 0 deletes existing key");
+  test::Require(delete_now_response.integer == 1, "EXPIRE <= 0 deletes existing key");
   RequireType(Exec(dispatcher, engine, now_us + 2'000'000, {"GET", "k"}),
               protocol::ResponseType::kNullBulkString,
               "GET immediately deleted key returns null bulk");
 
-  auto missing_del_response =
-      Exec(dispatcher, engine, now_us + 2'000'000, {"DEL", "k"});
+  auto missing_del_response = Exec(dispatcher, engine, now_us + 2'000'000, {"DEL", "k"});
   RequireType(missing_del_response, protocol::ResponseType::kInteger,
               "DEL missing key returns an integer");
   test::Require(missing_del_response.integer == 0, "DEL missing key returns 0");
 
   (void)Exec(dispatcher, engine, now_us + 2'000'000, {"SET", "k", "v3"});
-  auto del_response =
-      Exec(dispatcher, engine, now_us + 2'000'000, {"DEL", "k"});
-  RequireType(del_response, protocol::ResponseType::kInteger,
-              "DEL returns an integer");
+  auto del_response = Exec(dispatcher, engine, now_us + 2'000'000, {"DEL", "k"});
+  RequireType(del_response, protocol::ResponseType::kInteger, "DEL returns an integer");
   test::Require(del_response.integer == 1, "DEL removes key");
 
   (void)Exec(dispatcher, engine, now_us + 2'000'000, {"SET", "k1", "v"});
   (void)Exec(dispatcher, engine, now_us + 2'000'000, {"SET", "k2", "v"});
-  auto multi_del_response = Exec(dispatcher, engine, now_us + 2'000'000,
-                                 {"DEL", "k1", "missing", "k2"});
+  auto multi_del_response =
+      Exec(dispatcher, engine, now_us + 2'000'000, {"DEL", "k1", "missing", "k2"});
   RequireInteger(multi_del_response, 2, "DEL removes multiple keys");
 }
 
@@ -202,14 +173,11 @@ CACHE_TEST(ExpireUsesSaturatedTtlInBinlog) {
 
   (void)Exec(dispatcher, engine, now_us, {"SET", "overflow", "v"});
 
-  const std::string max_int =
-      std::to_string(std::numeric_limits<std::int64_t>::max());
-  auto expire_response =
-      Exec(dispatcher, engine, now_us, {"EXPIRE", "overflow", max_int});
+  const std::string max_int = std::to_string(std::numeric_limits<std::int64_t>::max());
+  auto expire_response = Exec(dispatcher, engine, now_us, {"EXPIRE", "overflow", max_int});
   RequireType(expire_response, protocol::ResponseType::kInteger,
               "overflow EXPIRE returns an integer");
-  test::Require(expire_response.integer == 1,
-                "overflow EXPIRE succeeds for existing key");
+  test::Require(expire_response.integer == 1, "overflow EXPIRE succeeds for existing key");
 
   auto get_response = Exec(dispatcher, engine, now_us, {"GET", "overflow"});
   RequireType(get_response, protocol::ResponseType::kBulkString,
@@ -219,8 +187,7 @@ CACHE_TEST(ExpireUsesSaturatedTtlInBinlog) {
   auto logs = engine.SlotForKey("overflow").CopyLogsAfter(0, 10);
   test::Require(logs.size() == 2, "SET and EXPIRE logs are present");
   test::Require(logs[1].args[0] == "EXPIRE", "second log records EXPIRE");
-  test::Require(logs[1].deadline_us ==
-                    std::numeric_limits<std::uint64_t>::max(),
+  test::Require(logs[1].deadline_us == std::numeric_limits<std::uint64_t>::max(),
                 "EXPIRE log stores saturated absolute deadline");
 }
 
@@ -236,35 +203,26 @@ CACHE_TEST(HashSetAndZSetCommandsMatchRedisSubset) {
   command::CommandDispatcher dispatcher;
   const std::uint64_t now_us = 10'000;
 
-  test::Require(Exec(dispatcher, engine, now_us, {"HSET", "h", "f", "v"})
-                    .integer == 1,
+  test::Require(Exec(dispatcher, engine, now_us, {"HSET", "h", "f", "v"}).integer == 1,
                 "HSET new field returns 1");
-  test::Require(Exec(dispatcher, engine, now_us, {"HSET", "h", "f", "v2"})
-                    .integer == 0,
+  test::Require(Exec(dispatcher, engine, now_us, {"HSET", "h", "f", "v2"}).integer == 0,
                 "HSET existing field returns 0");
-  test::RequireEqual(
-      Exec(dispatcher, engine, now_us, {"HGET", "h", "f"}).text, "v2",
-      "HGET returns updated value");
+  test::RequireEqual(Exec(dispatcher, engine, now_us, {"HGET", "h", "f"}).text, "v2",
+                     "HGET returns updated value");
 
-  test::Require(Exec(dispatcher, engine, now_us, {"SADD", "s", "m"}).integer ==
-                    1,
+  test::Require(Exec(dispatcher, engine, now_us, {"SADD", "s", "m"}).integer == 1,
                 "SADD new member returns 1");
-  test::Require(Exec(dispatcher, engine, now_us, {"SADD", "s", "m"}).integer ==
-                    0,
+  test::Require(Exec(dispatcher, engine, now_us, {"SADD", "s", "m"}).integer == 0,
                 "SADD existing member returns 0");
-  test::Require(Exec(dispatcher, engine, now_us, {"SISMEMBER", "s", "m"})
-                    .integer == 1,
+  test::Require(Exec(dispatcher, engine, now_us, {"SISMEMBER", "s", "m"}).integer == 1,
                 "SISMEMBER returns 1");
 
-  test::Require(Exec(dispatcher, engine, now_us, {"ZADD", "z", "1.5", "m"})
-                    .integer == 1,
+  test::Require(Exec(dispatcher, engine, now_us, {"ZADD", "z", "1.5", "m"}).integer == 1,
                 "ZADD new member returns 1");
-  test::Require(Exec(dispatcher, engine, now_us, {"ZADD", "z", "2.5", "m"})
-                    .integer == 0,
+  test::Require(Exec(dispatcher, engine, now_us, {"ZADD", "z", "2.5", "m"}).integer == 0,
                 "ZADD existing member returns 0");
-  test::RequireEqual(
-      Exec(dispatcher, engine, now_us, {"ZSCORE", "z", "m"}).text, "2.5",
-      "ZSCORE returns score");
+  test::RequireEqual(Exec(dispatcher, engine, now_us, {"ZSCORE", "z", "m"}).text, "2.5",
+                     "ZSCORE returns score");
 }
 
 CACHE_TEST(StringCommandsMatchRedis62CoreSemantics) {
@@ -272,53 +230,42 @@ CACHE_TEST(StringCommandsMatchRedis62CoreSemantics) {
   command::CommandDispatcher dispatcher;
   const std::uint64_t now_us = 1'000'000;
 
-  RequireSimpleString(
-      Exec(dispatcher, engine, now_us, {"SET", "s", "one", "EX", "10"}),
-      "OK", "SET accepts EX");
-  RequireBulk(Exec(dispatcher, engine, now_us, {"SET", "s", "two", "GET"}),
-              "one", "SET GET returns old value");
+  RequireSimpleString(Exec(dispatcher, engine, now_us, {"SET", "s", "one", "EX", "10"}), "OK",
+                      "SET accepts EX");
+  RequireBulk(Exec(dispatcher, engine, now_us, {"SET", "s", "two", "GET"}), "one",
+              "SET GET returns old value");
   RequireInteger(Exec(dispatcher, engine, now_us, {"TTL", "s"}), -1,
                  "SET without KEEPTTL clears TTL");
 
-  RequireSimpleString(
-      Exec(dispatcher, engine, now_us, {"SET", "s", "ttl", "EX", "10"}),
-      "OK", "SET resets value with TTL");
-  RequireType(
-      Exec(dispatcher, engine, now_us, {"SET", "s", "blocked", "NX", "GET"}),
-      protocol::ResponseType::kError,
-      "Redis 6.2 rejects SET NX GET combination");
-  RequireNullBulk(
-      Exec(dispatcher, engine, now_us, {"SET", "s", "blocked", "NX"}),
-      "SET NX returns null bulk when condition fails");
+  RequireSimpleString(Exec(dispatcher, engine, now_us, {"SET", "s", "ttl", "EX", "10"}), "OK",
+                      "SET resets value with TTL");
+  RequireType(Exec(dispatcher, engine, now_us, {"SET", "s", "blocked", "NX", "GET"}),
+              protocol::ResponseType::kError, "Redis 6.2 rejects SET NX GET combination");
+  RequireNullBulk(Exec(dispatcher, engine, now_us, {"SET", "s", "blocked", "NX"}),
+                  "SET NX returns null bulk when condition fails");
   RequireBulk(Exec(dispatcher, engine, now_us, {"GET", "s"}), "ttl",
               "SET NX does not overwrite existing key");
-  RequireSimpleString(
-      Exec(dispatcher, engine, now_us, {"SET", "s", "kept", "XX", "KEEPTTL"}),
-      "OK", "SET XX KEEPTTL updates existing key");
+  RequireSimpleString(Exec(dispatcher, engine, now_us, {"SET", "s", "kept", "XX", "KEEPTTL"}), "OK",
+                      "SET XX KEEPTTL updates existing key");
   test::Require(Exec(dispatcher, engine, now_us, {"TTL", "s"}).integer > 0,
                 "SET KEEPTTL preserves TTL");
 
   const auto unix_now_seconds = now_us / 1'000'000;
-  RequireSimpleString(
-      Exec(dispatcher, engine, now_us,
-           {"SET", "abs-sec", "v", "EXAT",
-            std::to_string(unix_now_seconds + 10)}),
-      "OK", "SET accepts EXAT");
+  RequireSimpleString(Exec(dispatcher, engine, now_us,
+                           {"SET", "abs-sec", "v", "EXAT", std::to_string(unix_now_seconds + 10)}),
+                      "OK", "SET accepts EXAT");
   const auto exat_ttl = Exec(dispatcher, engine, now_us, {"TTL", "abs-sec"});
-  RequireType(exat_ttl, protocol::ResponseType::kInteger,
-              "SET EXAT stores a TTL");
+  RequireType(exat_ttl, protocol::ResponseType::kInteger, "SET EXAT stores a TTL");
   test::Require(exat_ttl.integer >= 5 && exat_ttl.integer <= 10,
                 "SET EXAT translates unix time to relative TTL");
 
   const auto unix_now_milliseconds = now_us / 1000;
   RequireSimpleString(
       Exec(dispatcher, engine, now_us,
-           {"SET", "abs-ms", "v", "PXAT",
-            std::to_string(unix_now_milliseconds + 10000)}),
+           {"SET", "abs-ms", "v", "PXAT", std::to_string(unix_now_milliseconds + 10000)}),
       "OK", "SET accepts PXAT");
   const auto pxat_ttl = Exec(dispatcher, engine, now_us, {"TTL", "abs-ms"});
-  RequireType(pxat_ttl, protocol::ResponseType::kInteger,
-              "SET PXAT stores a TTL");
+  RequireType(pxat_ttl, protocol::ResponseType::kInteger, "SET PXAT stores a TTL");
   test::Require(pxat_ttl.integer >= 5 && pxat_ttl.integer <= 10,
                 "SET PXAT translates unix time to relative TTL");
 
@@ -327,19 +274,17 @@ CACHE_TEST(StringCommandsMatchRedis62CoreSemantics) {
   RequireInteger(Exec(dispatcher, engine, now_us, {"SETNX", "new", "yes"}), 1,
                  "SETNX missing key returns 1");
   auto mget = Exec(dispatcher, engine, now_us, {"MGET", "s", "missing", "new"});
-  RequireType(mget, protocol::ResponseType::kArray,
-              "MGET returns an array");
+  RequireType(mget, protocol::ResponseType::kArray, "MGET returns an array");
   test::Require(mget.elements.size() == 3, "MGET returns one item per key");
   RequireBulk(mget.elements[0], "kept", "MGET returns first value");
   RequireNullBulk(mget.elements[1], "MGET missing element is null bulk");
   RequireBulk(mget.elements[2], "yes", "MGET returns last value");
 
-  RequireBulk(Exec(dispatcher, engine, now_us, {"GETSET", "new", "old"}),
-              "yes", "GETSET returns old value");
-  RequireBulk(Exec(dispatcher, engine, now_us, {"GET", "new"}), "old",
-              "GETSET stores new value");
-  RequireInteger(Exec(dispatcher, engine, now_us, {"APPEND", "new", "-tail"}),
-                 8, "APPEND returns new string length");
+  RequireBulk(Exec(dispatcher, engine, now_us, {"GETSET", "new", "old"}), "yes",
+              "GETSET returns old value");
+  RequireBulk(Exec(dispatcher, engine, now_us, {"GET", "new"}), "old", "GETSET stores new value");
+  RequireInteger(Exec(dispatcher, engine, now_us, {"APPEND", "new", "-tail"}), 8,
+                 "APPEND returns new string length");
   RequireInteger(Exec(dispatcher, engine, now_us, {"STRLEN", "new"}), 8,
                  "STRLEN returns string length");
   RequireBulk(Exec(dispatcher, engine, now_us, {"GET", "new"}), "old-tail",
@@ -347,28 +292,22 @@ CACHE_TEST(StringCommandsMatchRedis62CoreSemantics) {
 
   RequireInteger(Exec(dispatcher, engine, now_us, {"INCR", "counter"}), 1,
                  "INCR creates integer string");
-  RequireInteger(Exec(dispatcher, engine, now_us, {"INCRBY", "counter", "9"}),
-                 10, "INCRBY adds delta");
-  RequireInteger(Exec(dispatcher, engine, now_us, {"DECR", "counter"}), 9,
-                 "DECR subtracts one");
-  RequireInteger(Exec(dispatcher, engine, now_us, {"DECRBY", "counter", "4"}),
-                 5, "DECRBY subtracts delta");
+  RequireInteger(Exec(dispatcher, engine, now_us, {"INCRBY", "counter", "9"}), 10,
+                 "INCRBY adds delta");
+  RequireInteger(Exec(dispatcher, engine, now_us, {"DECR", "counter"}), 9, "DECR subtracts one");
+  RequireInteger(Exec(dispatcher, engine, now_us, {"DECRBY", "counter", "4"}), 5,
+                 "DECRBY subtracts delta");
 
-  RequireSimpleString(
-      Exec(dispatcher, engine, now_us, {"SET", "bad-int", "abc"}), "OK",
-      "SET stores non-integer string");
-  RequireType(Exec(dispatcher, engine, now_us, {"INCR", "bad-int"}),
-              protocol::ResponseType::kError,
+  RequireSimpleString(Exec(dispatcher, engine, now_us, {"SET", "bad-int", "abc"}), "OK",
+                      "SET stores non-integer string");
+  RequireType(Exec(dispatcher, engine, now_us, {"INCR", "bad-int"}), protocol::ResponseType::kError,
               "INCR rejects non-integer strings");
-  RequireSimpleString(
-      Exec(dispatcher, engine, now_us, {"SET", "bad-leading", " 11"}), "OK",
-      "SET stores leading-space integer string");
+  RequireSimpleString(Exec(dispatcher, engine, now_us, {"SET", "bad-leading", " 11"}), "OK",
+                      "SET stores leading-space integer string");
+  RequireErrorContaining(Exec(dispatcher, engine, now_us, {"INCR", "bad-leading"}),
+                         "not an integer", "INCR rejects leading whitespace");
   RequireErrorContaining(
-      Exec(dispatcher, engine, now_us, {"INCR", "bad-leading"}),
-      "not an integer", "INCR rejects leading whitespace");
-  RequireErrorContaining(
-      Exec(dispatcher, engine, now_us,
-           {"SET", "too-far", "v", "EX", "10000000000000000"}),
+      Exec(dispatcher, engine, now_us, {"SET", "too-far", "v", "EX", "10000000000000000"}),
       "invalid expire time in set",
       "SET EX rejects expiration that overflows Redis expire storage");
 }
@@ -378,40 +317,30 @@ CACHE_TEST(HashCommandsMatchRedis62CoreSemantics) {
   command::CommandDispatcher dispatcher;
   const std::uint64_t now_us = 2'000'000;
 
-  RequireInteger(
-      Exec(dispatcher, engine, now_us, {"HSET", "h", "a", "1", "b", "two"}),
-      2, "HSET accepts multiple field-value pairs");
-  RequireInteger(
-      Exec(dispatcher, engine, now_us, {"HSET", "h", "a", "3", "c", "4"}), 1,
-      "HSET counts only newly added fields");
-  RequireSimpleString(
-      Exec(dispatcher, engine, now_us, {"HMSET", "h", "d", "5", "e", "6"}),
-      "OK", "HMSET returns OK");
-  auto hmget = Exec(dispatcher, engine, now_us,
-                    {"HMGET", "h", "a", "missing", "d"});
-  RequireType(hmget, protocol::ResponseType::kArray,
-              "HMGET returns an array");
-  test::Require(hmget.elements.size() == 3,
-                "HMGET returns one item per field");
+  RequireInteger(Exec(dispatcher, engine, now_us, {"HSET", "h", "a", "1", "b", "two"}), 2,
+                 "HSET accepts multiple field-value pairs");
+  RequireInteger(Exec(dispatcher, engine, now_us, {"HSET", "h", "a", "3", "c", "4"}), 1,
+                 "HSET counts only newly added fields");
+  RequireSimpleString(Exec(dispatcher, engine, now_us, {"HMSET", "h", "d", "5", "e", "6"}), "OK",
+                      "HMSET returns OK");
+  auto hmget = Exec(dispatcher, engine, now_us, {"HMGET", "h", "a", "missing", "d"});
+  RequireType(hmget, protocol::ResponseType::kArray, "HMGET returns an array");
+  test::Require(hmget.elements.size() == 3, "HMGET returns one item per field");
   RequireBulk(hmget.elements[0], "3", "HMGET returns first field");
   RequireNullBulk(hmget.elements[1], "HMGET missing field is null bulk");
   RequireBulk(hmget.elements[2], "5", "HMGET returns last field");
   RequireInteger(Exec(dispatcher, engine, now_us, {"HEXISTS", "h", "b"}), 1,
                  "HEXISTS returns 1 for existing field");
-  RequireInteger(Exec(dispatcher, engine, now_us, {"HLEN", "h"}), 5,
-                 "HLEN counts fields");
+  RequireInteger(Exec(dispatcher, engine, now_us, {"HLEN", "h"}), 5, "HLEN counts fields");
   RequireInteger(Exec(dispatcher, engine, now_us, {"HSTRLEN", "h", "b"}), 3,
                  "HSTRLEN returns value length");
-  RequireInteger(Exec(dispatcher, engine, now_us, {"HINCRBY", "h", "a", "7"}),
-                 10, "HINCRBY updates integer field");
+  RequireInteger(Exec(dispatcher, engine, now_us, {"HINCRBY", "h", "a", "7"}), 10,
+                 "HINCRBY updates integer field");
   RequireBulk(Exec(dispatcher, engine, now_us, {"HGET", "h", "a"}), "10",
               "HINCRBY stores updated integer");
-  (void)Exec(dispatcher, engine, now_us,
-             {"HSET", "hincr-space", "space", " 11"});
-  RequireErrorContaining(
-      Exec(dispatcher, engine, now_us,
-           {"HINCRBY", "hincr-space", "space", "1"}),
-      "not an integer", "HINCRBY rejects leading whitespace");
+  (void)Exec(dispatcher, engine, now_us, {"HSET", "hincr-space", "space", " 11"});
+  RequireErrorContaining(Exec(dispatcher, engine, now_us, {"HINCRBY", "hincr-space", "space", "1"}),
+                         "not an integer", "HINCRBY rejects leading whitespace");
 
   auto keys = Exec(dispatcher, engine, now_us, {"HKEYS", "h"});
   test::Require(ArrayHasBulkText(keys, "a") && ArrayHasBulkText(keys, "e"),
@@ -423,19 +352,17 @@ CACHE_TEST(HashCommandsMatchRedis62CoreSemantics) {
   test::Require(ArrayHasBulkText(all, "a") && ArrayHasBulkText(all, "10"),
                 "HGETALL returns field-value entries");
 
-  RequireInteger(
-      Exec(dispatcher, engine, now_us, {"HDEL", "h", "a", "missing", "b"}),
-      2, "HDEL removes existing fields only");
-  RequireInteger(Exec(dispatcher, engine, now_us, {"HLEN", "h"}), 3,
-                 "HDEL updates field count");
+  RequireInteger(Exec(dispatcher, engine, now_us, {"HDEL", "h", "a", "missing", "b"}), 2,
+                 "HDEL removes existing fields only");
+  RequireInteger(Exec(dispatcher, engine, now_us, {"HLEN", "h"}), 3, "HDEL updates field count");
   RequireInteger(Exec(dispatcher, engine, now_us, {"HDEL", "single", "x"}), 0,
                  "HDEL missing key returns 0");
-  RequireInteger(Exec(dispatcher, engine, now_us, {"HSET", "single", "x", "y"}),
-                 1, "HSET creates single-field hash");
+  RequireInteger(Exec(dispatcher, engine, now_us, {"HSET", "single", "x", "y"}), 1,
+                 "HSET creates single-field hash");
   RequireInteger(Exec(dispatcher, engine, now_us, {"HDEL", "single", "x"}), 1,
                  "HDEL removes final field");
-  RequireInteger(Exec(dispatcher, engine, now_us, {"SETNX", "single", "str"}),
-                 1, "removing final hash field deletes key");
+  RequireInteger(Exec(dispatcher, engine, now_us, {"SETNX", "single", "str"}), 1,
+                 "removing final hash field deletes key");
 }
 
 CACHE_TEST(SetCommandsMatchRedis62CoreSemantics) {
@@ -443,38 +370,31 @@ CACHE_TEST(SetCommandsMatchRedis62CoreSemantics) {
   command::CommandDispatcher dispatcher;
   const std::uint64_t now_us = 3'000'000;
 
-  RequireInteger(Exec(dispatcher, engine, now_us,
-                      {"SADD", "s", "a", "b", "c", "a"}),
-                 3, "SADD accepts multiple members and counts new ones");
+  RequireInteger(Exec(dispatcher, engine, now_us, {"SADD", "s", "a", "b", "c", "a"}), 3,
+                 "SADD accepts multiple members and counts new ones");
   RequireInteger(Exec(dispatcher, engine, now_us, {"SCARD", "s"}), 3,
                  "SCARD returns set cardinality");
-  RequireArrayIntegers(
-      Exec(dispatcher, engine, now_us, {"SMISMEMBER", "s", "a", "x", "c"}),
-      {1, 0, 1}, "SMISMEMBER returns membership flags");
+  RequireArrayIntegers(Exec(dispatcher, engine, now_us, {"SMISMEMBER", "s", "a", "x", "c"}),
+                       {1, 0, 1}, "SMISMEMBER returns membership flags");
   auto members = Exec(dispatcher, engine, now_us, {"SMEMBERS", "s"});
   test::Require(ArrayHasBulkText(members, "a") && ArrayHasBulkText(members, "c"),
                 "SMEMBERS returns set members");
   RequireInteger(Exec(dispatcher, engine, now_us, {"SREM", "s", "b", "x"}), 1,
                  "SREM removes existing members only");
-  RequireInteger(Exec(dispatcher, engine, now_us, {"SCARD", "s"}), 2,
-                 "SREM updates cardinality");
+  RequireInteger(Exec(dispatcher, engine, now_us, {"SCARD", "s"}), 2, "SREM updates cardinality");
 
   auto random_one = Exec(dispatcher, engine, now_us, {"SRANDMEMBER", "s"});
   RequireType(random_one, protocol::ResponseType::kBulkString,
               "SRANDMEMBER without count returns one bulk string");
   auto random_many = Exec(dispatcher, engine, now_us, {"SRANDMEMBER", "s", "3"});
-  RequireType(random_many, protocol::ResponseType::kArray,
-              "SRANDMEMBER with count returns array");
+  RequireType(random_many, protocol::ResponseType::kArray, "SRANDMEMBER with count returns array");
   test::Require(random_many.elements.size() <= 2,
                 "positive SRANDMEMBER count does not exceed cardinality");
   RequireErrorContaining(
-      Exec(dispatcher, engine, now_us,
-           {"SRANDMEMBER", "s", "-9223372036854775808"}),
-      "value is out of range",
-      "SRANDMEMBER rejects minimum int64 count as out of range");
+      Exec(dispatcher, engine, now_us, {"SRANDMEMBER", "s", "-9223372036854775808"}),
+      "value is out of range", "SRANDMEMBER rejects minimum int64 count as out of range");
   auto popped = Exec(dispatcher, engine, now_us, {"SPOP", "s", "2"});
-  RequireType(popped, protocol::ResponseType::kArray,
-              "SPOP with count returns array");
+  RequireType(popped, protocol::ResponseType::kArray, "SPOP with count returns array");
   test::Require(popped.elements.size() == 2, "SPOP removes requested members");
   RequireInteger(Exec(dispatcher, engine, now_us, {"SCARD", "s"}), 0,
                  "SPOP removes popped members");
@@ -487,11 +407,11 @@ CACHE_TEST(ZSetCommandsMatchRedis62CoreSemantics) {
   command::CommandDispatcher dispatcher;
   const std::uint64_t now_us = 4'000'000;
 
-  RequireInteger(Exec(dispatcher, engine, now_us,
-                      {"ZADD", "z", "1", "one", "2", "two", "3", "three"}),
-                 3, "ZADD accepts multiple score-member pairs");
-  const std::initializer_list<std::string_view> nx_batch{
-      "ZADD", "z", "NX", "CH", "10", "one", "4", "four", "99", "two", "40", "four"};
+  RequireInteger(
+      Exec(dispatcher, engine, now_us, {"ZADD", "z", "1", "one", "2", "two", "3", "three"}), 3,
+      "ZADD accepts multiple score-member pairs");
+  const std::initializer_list<std::string_view> nx_batch{"ZADD", "z",    "NX", "CH",  "10", "one",
+                                                         "4",    "four", "99", "two", "40", "four"};
   RequireInteger(Exec(dispatcher, engine, now_us, nx_batch), 1,
                  "ZADD NX CH counts a repeated new member once");
   const auto nx_seq = engine.SlotForKey("z").Snapshot().published_seq;
@@ -501,54 +421,45 @@ CACHE_TEST(ZSetCommandsMatchRedis62CoreSemantics) {
                 "retrying ZADD NX CH does not publish another log");
   RequireBulk(Exec(dispatcher, engine, now_us, {"ZSCORE", "z", "one"}), "1",
               "ZADD NX does not update existing member");
-  RequireInteger(Exec(dispatcher, engine, now_us,
-                      {"ZADD", "z", "XX", "CH", "5", "two", "6", "missing"}),
-                 1, "ZADD XX CH counts changed existing members");
+  RequireInteger(
+      Exec(dispatcher, engine, now_us, {"ZADD", "z", "XX", "CH", "5", "two", "6", "missing"}), 1,
+      "ZADD XX CH counts changed existing members");
   RequireBulk(Exec(dispatcher, engine, now_us, {"ZSCORE", "z", "two"}), "5",
               "ZADD XX updates existing member");
-  RequireInteger(
-      Exec(dispatcher, engine, now_us, {"ZADD", "z", "GT", "CH", "4", "one"}),
-      1, "ZADD GT updates only greater scores");
-  RequireInteger(
-      Exec(dispatcher, engine, now_us, {"ZADD", "z", "LT", "CH", "3", "one"}),
-      1, "ZADD LT updates only lower scores");
-  RequireBulk(
-      Exec(dispatcher, engine, now_us, {"ZADD", "z", "INCR", "2", "one"}), "5",
-      "ZADD INCR returns incremented score");
-  RequireBulk(Exec(dispatcher, engine, now_us, {"ZINCRBY", "z", "1.5", "one"}),
-              "6.5", "ZINCRBY increments score");
-  RequireInteger(Exec(dispatcher, engine, now_us, {"ZCARD", "z"}), 4,
-                 "ZCARD returns cardinality");
+  RequireInteger(Exec(dispatcher, engine, now_us, {"ZADD", "z", "GT", "CH", "4", "one"}), 1,
+                 "ZADD GT updates only greater scores");
+  RequireInteger(Exec(dispatcher, engine, now_us, {"ZADD", "z", "LT", "CH", "3", "one"}), 1,
+                 "ZADD LT updates only lower scores");
+  RequireBulk(Exec(dispatcher, engine, now_us, {"ZADD", "z", "INCR", "2", "one"}), "5",
+              "ZADD INCR returns incremented score");
+  RequireBulk(Exec(dispatcher, engine, now_us, {"ZINCRBY", "z", "1.5", "one"}), "6.5",
+              "ZINCRBY increments score");
+  RequireInteger(Exec(dispatcher, engine, now_us, {"ZCARD", "z"}), 4, "ZCARD returns cardinality");
   RequireInteger(Exec(dispatcher, engine, now_us, {"ZRANK", "z", "three"}), 0,
                  "ZRANK returns zero-based rank");
   RequireInteger(Exec(dispatcher, engine, now_us, {"ZREVRANK", "z", "one"}), 0,
                  "ZREVRANK returns reverse rank");
-  RequireInteger(Exec(dispatcher, engine, now_us, {"ZCOUNT", "z", "(3", "+inf"}),
-                 3, "ZCOUNT supports exclusive and infinity bounds");
+  RequireInteger(Exec(dispatcher, engine, now_us, {"ZCOUNT", "z", "(3", "+inf"}), 3,
+                 "ZCOUNT supports exclusive and infinity bounds");
 
-  RequireArrayTexts(Exec(dispatcher, engine, now_us,
-                         {"ZRANGE", "z", "0", "-1", "WITHSCORES"}),
+  RequireArrayTexts(Exec(dispatcher, engine, now_us, {"ZRANGE", "z", "0", "-1", "WITHSCORES"}),
                     {"three", "3", "four", "4", "two", "5", "one", "6.5"},
                     "ZRANGE rank WITHSCORES returns ordered members and scores");
   RequireArrayTexts(Exec(dispatcher, engine, now_us,
-                         {"ZRANGE", "z", "+inf", "(4", "BYSCORE", "REV",
-                          "LIMIT", "0", "2"}),
+                         {"ZRANGE", "z", "+inf", "(4", "BYSCORE", "REV", "LIMIT", "0", "2"}),
                     {"one", "two"}, "ZRANGE BYSCORE REV LIMIT works");
-  RequireArrayTexts(Exec(dispatcher, engine, now_us,
-                         {"ZRANGE", "z", "[o", "+", "BYLEX"}),
-                    {"one", "three", "two"},
-                    "ZRANGE BYLEX filters lexicographic members");
+  RequireArrayTexts(Exec(dispatcher, engine, now_us, {"ZRANGE", "z", "[o", "+", "BYLEX"}),
+                    {"one", "three", "two"}, "ZRANGE BYLEX filters lexicographic members");
 
-  RequireInteger(Exec(dispatcher, engine, now_us, {"ZREM", "z", "one", "none"}),
-                 1, "ZREM removes existing members only");
-  RequireInteger(Exec(dispatcher, engine, now_us, {"ZCARD", "z"}), 3,
-                 "ZREM updates cardinality");
-  RequireInteger(Exec(dispatcher, engine, now_us, {"ZADD", "single-z", "1", "m"}),
-                 1, "ZADD creates single-member sorted set");
+  RequireInteger(Exec(dispatcher, engine, now_us, {"ZREM", "z", "one", "none"}), 1,
+                 "ZREM removes existing members only");
+  RequireInteger(Exec(dispatcher, engine, now_us, {"ZCARD", "z"}), 3, "ZREM updates cardinality");
+  RequireInteger(Exec(dispatcher, engine, now_us, {"ZADD", "single-z", "1", "m"}), 1,
+                 "ZADD creates single-member sorted set");
   RequireInteger(Exec(dispatcher, engine, now_us, {"ZREM", "single-z", "m"}), 1,
                  "ZREM removes final member");
-  RequireInteger(Exec(dispatcher, engine, now_us, {"SETNX", "single-z", "str"}),
-                 1, "removing final zset member deletes key");
+  RequireInteger(Exec(dispatcher, engine, now_us, {"SETNX", "single-z", "str"}), 1,
+                 "removing final zset member deletes key");
 }
 
 CACHE_TEST(CommandDispatcherParsesAndExecutesRespArgs) {
@@ -589,60 +500,46 @@ CACHE_TEST(CommandDispatcherParsesAndExecutesRespArgs) {
   test::Require(del.integer == 1, "dispatcher executes DEL");
 
   auto wrong_arity = Exec(dispatcher, engine, now_us, {"GET"});
-  test::Require(wrong_arity.type == protocol::ResponseType::kError,
-                "wrong arity returns error");
+  test::Require(wrong_arity.type == protocol::ResponseType::kError, "wrong arity returns error");
 
-  auto invalid_score =
-      Exec(dispatcher, engine, now_us, {"ZADD", "z", "nan", "m"});
+  auto invalid_score = Exec(dispatcher, engine, now_us, {"ZADD", "z", "nan", "m"});
   test::Require(invalid_score.type == protocol::ResponseType::kError,
                 "invalid score returns error");
 
-  auto invalid_integer =
-      Exec(dispatcher, engine, now_us, {"EXPIRE", "a", "oops"});
+  auto invalid_integer = Exec(dispatcher, engine, now_us, {"EXPIRE", "a", "oops"});
   test::Require(invalid_integer.type == protocol::ResponseType::kError,
                 "invalid integer returns error");
 
   auto unknown = Exec(dispatcher, engine, now_us, {"NOPE", "a"});
-  test::Require(unknown.type == protocol::ResponseType::kError,
-                "unknown command returns error");
+  test::Require(unknown.type == protocol::ResponseType::kError, "unknown command returns error");
 }
 
 CACHE_TEST(CommandDispatcherClassifiesWriteCommands) {
   command::CommandDispatcher dispatcher;
 
   test::Require(dispatcher.IsWriteCommand("SET"), "SET is write command");
-  test::Require(dispatcher.IsWriteCommand("set"),
-                "command classification is case-insensitive");
+  test::Require(dispatcher.IsWriteCommand("set"), "command classification is case-insensitive");
   test::Require(dispatcher.IsWriteCommand("HSET"), "HSET is write command");
   test::Require(dispatcher.IsWriteCommand("SADD"), "SADD is write command");
   test::Require(dispatcher.IsWriteCommand("ZADD"), "ZADD is write command");
   test::Require(dispatcher.IsWriteCommand("DEL"), "DEL is write command");
-  test::Require(dispatcher.IsWriteCommand("EXPIRE"),
-                "EXPIRE is write command");
-  for (std::string_view cmd :
-       {"SETNX", "GETSET", "APPEND", "INCR", "DECR", "INCRBY", "DECRBY",
-        "HDEL", "HMSET", "HINCRBY", "SREM", "SPOP", "ZREM", "ZINCRBY"}) {
-    test::Require(dispatcher.IsWriteCommand(cmd),
-                  "new write command is classified");
+  test::Require(dispatcher.IsWriteCommand("EXPIRE"), "EXPIRE is write command");
+  for (std::string_view cmd : {"SETNX", "GETSET", "APPEND", "INCR", "DECR", "INCRBY", "DECRBY",
+                               "HDEL", "HMSET", "HINCRBY", "SREM", "SPOP", "ZREM", "ZINCRBY"}) {
+    test::Require(dispatcher.IsWriteCommand(cmd), "new write command is classified");
   }
 
   test::Require(!dispatcher.IsWriteCommand("GET"), "GET is read command");
   test::Require(!dispatcher.IsWriteCommand("MGET"), "MGET is read command");
-  test::Require(!dispatcher.IsWriteCommand("STRLEN"),
-                "STRLEN is read command");
+  test::Require(!dispatcher.IsWriteCommand("STRLEN"), "STRLEN is read command");
   test::Require(!dispatcher.IsWriteCommand("HGET"), "HGET is read command");
   test::Require(!dispatcher.IsWriteCommand("HMGET"), "HMGET is read command");
   test::Require(!dispatcher.IsWriteCommand("HKEYS"), "HKEYS is read command");
-  test::Require(!dispatcher.IsWriteCommand("SISMEMBER"),
-                "SISMEMBER is read command");
-  test::Require(!dispatcher.IsWriteCommand("SMEMBERS"),
-                "SMEMBERS is read command");
-  test::Require(!dispatcher.IsWriteCommand("SRANDMEMBER"),
-                "SRANDMEMBER is read command");
-  test::Require(!dispatcher.IsWriteCommand("ZSCORE"),
-                "ZSCORE is read command");
-  test::Require(!dispatcher.IsWriteCommand("ZRANGE"),
-                "ZRANGE is read command");
+  test::Require(!dispatcher.IsWriteCommand("SISMEMBER"), "SISMEMBER is read command");
+  test::Require(!dispatcher.IsWriteCommand("SMEMBERS"), "SMEMBERS is read command");
+  test::Require(!dispatcher.IsWriteCommand("SRANDMEMBER"), "SRANDMEMBER is read command");
+  test::Require(!dispatcher.IsWriteCommand("ZSCORE"), "ZSCORE is read command");
+  test::Require(!dispatcher.IsWriteCommand("ZRANGE"), "ZRANGE is read command");
   test::Require(!dispatcher.IsWriteCommand("TTL"), "TTL is read command");
   test::Require(!dispatcher.IsWriteCommand("NO_SUCH_COMMAND"),
                 "unknown command is not classified as write");
@@ -655,26 +552,21 @@ CACHE_TEST(NewWriteCommandsStoreReplayableArgv) {
 
   (void)Exec(dispatcher, engine, now_us, {"SET", "str-log", "a"});
   (void)Exec(dispatcher, engine, now_us, {"APPEND", "str-log", "b"});
-  test::Require(SlotHasLogCommand(engine, "str-log", "APPEND"),
-                "APPEND stores replayable argv");
+  test::Require(SlotHasLogCommand(engine, "str-log", "APPEND"), "APPEND stores replayable argv");
 
   (void)Exec(dispatcher, engine, now_us, {"HSET", "hash-log", "f", "v"});
   (void)Exec(dispatcher, engine, now_us, {"HDEL", "hash-log", "f"});
-  test::Require(SlotHasLogCommand(engine, "hash-log", "HDEL"),
-                "HDEL stores replayable argv");
+  test::Require(SlotHasLogCommand(engine, "hash-log", "HDEL"), "HDEL stores replayable argv");
 
   (void)Exec(dispatcher, engine, now_us, {"SADD", "set-log", "m"});
   (void)Exec(dispatcher, engine, now_us, {"SREM", "set-log", "m"});
-  test::Require(SlotHasLogCommand(engine, "set-log", "SREM"),
-                "SREM stores replayable argv");
+  test::Require(SlotHasLogCommand(engine, "set-log", "SREM"), "SREM stores replayable argv");
 
   (void)Exec(dispatcher, engine, now_us, {"ZADD", "z-log", "1", "m"});
   (void)Exec(dispatcher, engine, now_us, {"ZINCRBY", "z-log", "2", "m"});
   (void)Exec(dispatcher, engine, now_us, {"ZREM", "z-log", "m"});
-  test::Require(SlotHasLogCommand(engine, "z-log", "ZINCRBY"),
-                "ZINCRBY stores replayable argv");
-  test::Require(SlotHasLogCommand(engine, "z-log", "ZREM"),
-                "ZREM stores replayable argv");
+  test::Require(SlotHasLogCommand(engine, "z-log", "ZINCRBY"), "ZINCRBY stores replayable argv");
+  test::Require(SlotHasLogCommand(engine, "z-log", "ZREM"), "ZREM stores replayable argv");
 }
 
 CACHE_TEST(UnsupportedRedis62CommandsRemainUnregistered) {
@@ -683,21 +575,19 @@ CACHE_TEST(UnsupportedRedis62CommandsRemainUnregistered) {
   const std::uint64_t now_us = 6'000'000;
 
   for (std::string_view cmd :
-       {"MSET", "MSETNX", "SETEX", "PSETEX", "GETDEL", "GETEX",
-        "GETRANGE", "SETRANGE", "GETBIT", "SETBIT", "BITCOUNT",
-        "BITFIELD", "BITFIELD_RO", "BITOP", "BITPOS", "INCRBYFLOAT",
-        "HSETNX", "HINCRBYFLOAT", "HRANDFIELD", "HSCAN", "SINTER",
-        "SUNION", "SDIFF", "SINTERCARD", "SINTERSTORE", "SUNIONSTORE",
-        "SDIFFSTORE", "SMOVE", "SSCAN", "ZMSCORE", "ZRANDMEMBER",
-        "ZPOPMIN", "ZPOPMAX", "BZPOPMIN", "BZPOPMAX", "ZUNION",
-        "ZINTER", "ZDIFF", "ZRANGEBYSCORE", "ZREVRANGEBYSCORE",
-        "ZRANGEBYLEX", "ZREVRANGEBYLEX", "ZREVRANGE",
-        "ZREMRANGEBYRANK", "ZREMRANGEBYSCORE", "ZREMRANGEBYLEX",
-        "ZLEXCOUNT", "ZRANGESTORE", "ZUNIONSTORE", "ZINTERSTORE",
-        "ZDIFFSTORE", "ZSCAN"}) {
+       {"MSET",           "MSETNX",         "SETEX",        "PSETEX",          "GETDEL",
+        "GETEX",          "GETRANGE",       "SETRANGE",     "GETBIT",          "SETBIT",
+        "BITCOUNT",       "BITFIELD",       "BITFIELD_RO",  "BITOP",           "BITPOS",
+        "INCRBYFLOAT",    "HSETNX",         "HINCRBYFLOAT", "HRANDFIELD",      "HSCAN",
+        "SINTER",         "SUNION",         "SDIFF",        "SINTERCARD",      "SINTERSTORE",
+        "SUNIONSTORE",    "SDIFFSTORE",     "SMOVE",        "SSCAN",           "ZMSCORE",
+        "ZRANDMEMBER",    "ZPOPMIN",        "ZPOPMAX",      "BZPOPMIN",        "BZPOPMAX",
+        "ZUNION",         "ZINTER",         "ZDIFF",        "ZRANGEBYSCORE",   "ZREVRANGEBYSCORE",
+        "ZRANGEBYLEX",    "ZREVRANGEBYLEX", "ZREVRANGE",    "ZREMRANGEBYRANK", "ZREMRANGEBYSCORE",
+        "ZREMRANGEBYLEX", "ZLEXCOUNT",      "ZRANGESTORE",  "ZUNIONSTORE",     "ZINTERSTORE",
+        "ZDIFFSTORE",     "ZSCAN"}) {
     auto response = Exec(dispatcher, engine, now_us, {cmd, "k"});
-    RequireType(response, protocol::ResponseType::kError,
-                "unsupported command returns error");
+    RequireType(response, protocol::ResponseType::kError, "unsupported command returns error");
     test::Require(response.text.find("ERR unknown command") == 0,
                   "unsupported command remains unregistered");
   }
@@ -709,8 +599,7 @@ CACHE_TEST(CommandDispatcherClassifiesReadAndWriteCommands) {
   test::Require(dispatcher.IsWriteCommand("del"), "DEL is write");
   test::Require(!dispatcher.IsWriteCommand("GET"), "GET is read");
   test::Require(!dispatcher.IsWriteCommand("ttl"), "TTL is read");
-  test::Require(!dispatcher.IsWriteCommand("NO_SUCH_COMMAND"),
-                "unknown command is not write");
+  test::Require(!dispatcher.IsWriteCommand("NO_SUCH_COMMAND"), "unknown command is not write");
 }
 
 CACHE_TEST(CollectionCommandsPreserveDuplicatesAndByteOrderAcrossPromotion) {
@@ -729,8 +618,7 @@ CACHE_TEST(CollectionCommandsPreserveDuplicatesAndByteOrderAcrossPromotion) {
                  "promotion counts an overwritten field and a new field correctly");
   request_value.front() = 'x';
   auto require_unordered = [](const protocol::Response& response,
-                              std::vector<std::string_view> expected,
-                              const char* label) {
+                              std::vector<std::string_view> expected, const char* label) {
     test::Require(response.type == protocol::ResponseType::kArray &&
                       response.elements.size() == expected.size(),
                   label);
@@ -760,10 +648,11 @@ CACHE_TEST(CollectionCommandsPreserveDuplicatesAndByteOrderAcrossPromotion) {
   request_value.front() = 'x';
   const auto seq = engine.SlotForKey("s").Snapshot().published_seq;
   RequireInteger(run({"SADD", "s", large, "10", large}), 0, "duplicate batch is a no-op");
-  test::Require(engine.SlotForKey("s").Snapshot().published_seq == seq, "no log for duplicate batch");
-  require_unordered(run({"SMEMBERS", "s"}), {"10", "2", large, binary},
-                    "promoted set members");
-  RequireInteger(run({"SREM", "s", large, "10", "2", binary, binary}), 4, "remove all members once");
+  test::Require(engine.SlotForKey("s").Snapshot().published_seq == seq,
+                "no log for duplicate batch");
+  require_unordered(run({"SMEMBERS", "s"}), {"10", "2", large, binary}, "promoted set members");
+  RequireInteger(run({"SREM", "s", large, "10", "2", binary, binary}), 4,
+                 "remove all members once");
   RequireInteger(run({"EXISTS", "s"}), 0, "deleting the last member removes the set");
 
   RequireInteger(run({"ZADD", "z", "NX", "1", binary, "2", "other", "9", binary}), 2,
@@ -816,8 +705,9 @@ CACHE_TEST(CollectionCommandsPreserveDuplicatesAndByteOrderAcrossPromotion) {
   RequireBulk(run({"ZSCORE", "z-nx", "z-member-long-12345"}), "9",
               "unsorted NX on empty key keeps the first score");
   // Multi-input ZADD where only one member actually updates takes single-update path.
-  RequireInteger(run({"ZADD", "z-nx", "NX", "99", "a-member-long-12345", "3", "m-member-long-12345"}),
-                 1, "multi-input NX with one effective update adds only the missing member");
+  RequireInteger(
+      run({"ZADD", "z-nx", "NX", "99", "a-member-long-12345", "3", "m-member-long-12345"}), 1,
+      "multi-input NX with one effective update adds only the missing member");
   RequireBulk(run({"ZSCORE", "z-nx", "m-member-long-12345"}), "3",
               "single effective update from multi-input batch is persisted");
   RequireBulk(run({"ZINCRBY", "z-nx", "2.5", "m-member-long-12345"}), "5.5",
@@ -836,8 +726,9 @@ CACHE_TEST(ZSetScientificNotationScoresDoNotTruncateExponentZero) {
   test::Require(big.type == protocol::ResponseType::kBulkString && std::stod(big.text) == 1.5e20,
                 "ZSCORE preserves 1.5e20");
   auto small = run({"ZSCORE", "zs", "small"});
-  test::Require(small.type == protocol::ResponseType::kBulkString && std::stod(small.text) == 1.5e-10,
-                "ZSCORE preserves 1.5e-10");
+  test::Require(
+      small.type == protocol::ResponseType::kBulkString && std::stod(small.text) == 1.5e-10,
+      "ZSCORE preserves 1.5e-10");
 }
 
 CACHE_TEST(SRandMemberRejectsHugeNegativeCountWithoutCrashing) {

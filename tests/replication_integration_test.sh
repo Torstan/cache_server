@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SERVER="${ROOT}/build/cache_server"
+SERVER="${1:-${ROOT}/build/cache_server}"
 HOST="127.0.0.1"
 
 MASTER_PORT="${CACHE_SERVER_MASTER_PORT:-7401}"
@@ -261,5 +261,26 @@ REPLICA_B_PID=$!
 wait_for_port "${REPLICA_B_PORT}" "replica-b without reads"
 expect_contains "replica-b reads disabled" "replica reads are disabled" \
   "$(cli_replica_b GET k1 2>&1 || true)"
+
+for pid in "${MASTER_PID}" "${REPLICA_A_PID}" "${REPLICA_B_PID}"; do
+  if [[ -n "${pid}" ]]; then
+    kill "${pid}" 2>/dev/null || true
+  fi
+done
+for pid in "${MASTER_PID}" "${REPLICA_A_PID}" "${REPLICA_B_PID}"; do
+  if [[ -n "${pid}" ]]; then
+    wait "${pid}" 2>/dev/null || true
+  fi
+done
+MASTER_PID=""
+REPLICA_A_PID=""
+REPLICA_B_PID=""
+
+SANITIZER_RE="ERROR: AddressSanitizer|ERROR: LeakSanitizer|WARNING: ThreadSanitizer|SUMMARY: UndefinedBehaviorSanitizer|runtime error:"
+if grep -E -q "${SANITIZER_RE}" "${MASTER_LOG}" "${REPLICA_A_LOG}" "${REPLICA_B_LOG}" 2>/dev/null; then
+  echo "FAIL [sanitizer]: detected sanitizer report in server logs" >&2
+  grep -E -n -C 3 "${SANITIZER_RE}" "${MASTER_LOG}" "${REPLICA_A_LOG}" "${REPLICA_B_LOG}" >&2 || true
+  exit 1
+fi
 
 echo "replication integration test PASSED"

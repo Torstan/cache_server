@@ -28,13 +28,12 @@ class HashSlot {
       std::uint64_t now_us,
       const std::function<void(const PackedString&, const RedisObject&)>& visitor) const;
   template <typename Mutator, typename RecordBuilder>
-  WriteResult MutateKey(std::string_view key, Mutator&& mutator,
-                        RecordBuilder&& build_record, std::uint64_t now_us) {
+  WriteResult MutateKey(std::string_view key, Mutator&& mutator, RecordBuilder&& build_record,
+                        std::uint64_t now_us) {
     std::lock_guard<std::mutex> write_lock(write_mutex_);
     ObjectMap current_map = SnapshotMap();
     const RedisObject* found = current_map.FindAs(key);
-    const RedisObject* live =
-        (found != nullptr && !found->IsExpired(now_us)) ? found : nullptr;
+    const RedisObject* live = (found != nullptr && !found->IsExpired(now_us)) ? found : nullptr;
     const bool had_existing = live != nullptr;
 
     MutationResult mutation = mutator(live);
@@ -80,8 +79,8 @@ class HashSlot {
 
  private:
   ObjectMap SnapshotMap() const;
-  std::uint64_t CommitUnlocked(ObjectMap next_map, BinlogRecord record,
-                               std::uint64_t now_us, std::uint64_t deadline_us);
+  std::uint64_t CommitUnlocked(ObjectMap next_map, BinlogRecord record, std::uint64_t now_us,
+                               std::uint64_t deadline_us);
 
   mutable std::mutex write_mutex_;
   mutable std::mutex value_mutex_;

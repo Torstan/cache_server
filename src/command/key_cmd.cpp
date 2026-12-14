@@ -1,5 +1,4 @@
 #include "command/command_handlers.h"
-
 #include "command/command_util.h"
 #include "common/parse_utils.h"
 
@@ -10,10 +9,14 @@ constexpr std::uint64_t kMicrosPerMillisecond = 1000ULL;
 
 const char* TypeName(cache::RedisObjectType type) {
   switch (type) {
-    case cache::RedisObjectType::kString: return "string";
-    case cache::RedisObjectType::kHash: return "hash";
-    case cache::RedisObjectType::kSet: return "set";
-    case cache::RedisObjectType::kZSet: return "zset";
+    case cache::RedisObjectType::kString:
+      return "string";
+    case cache::RedisObjectType::kHash:
+      return "hash";
+    case cache::RedisObjectType::kSet:
+      return "set";
+    case cache::RedisObjectType::kZSet:
+      return "zset";
   }
   return "none";
 }
@@ -44,8 +47,7 @@ protocol::Response ExecPTtl(CommandArgsView args, cache::CacheEngine& engine,
       static_cast<std::int64_t>((object->DeadlineUs() - now_us) / kMicrosPerMillisecond));
 }
 
-protocol::Response ExecDel(CommandArgsView args, cache::CacheEngine& engine,
-                           std::uint64_t now_us) {
+protocol::Response ExecDel(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us) {
   std::int64_t deleted = 0;
   for (std::size_t i = 1; i < args.size(); ++i) {
     if (engine.Del(args[i], now_us).changed) ++deleted;
@@ -62,8 +64,7 @@ protocol::Response ExecExpire(CommandArgsView args, cache::CacheEngine& engine,
   return protocol::Response::Integer(engine.Expire(args[1], seconds, now_us) ? 1 : 0);
 }
 
-protocol::Response ExecTtl(CommandArgsView args, cache::CacheEngine& engine,
-                           std::uint64_t now_us) {
+protocol::Response ExecTtl(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us) {
   return protocol::Response::Integer(engine.Ttl(args[1], now_us));
 }
 

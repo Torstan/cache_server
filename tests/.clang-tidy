@@ -1,0 +1,8 @@
+---
+# Inherit repository root .clang-tidy rules.
+# Tests validate std::optional presence via test::Require(opt.has_value(), ...),
+# which clang-tidy's intra-procedural dataflow analyzer does not model across calls.
+# Production code under src/ keeps bugprone-unchecked-optional-access enabled.
+InheritParentConfig: true
+Checks: '-bugprone-unchecked-optional-access'
+...

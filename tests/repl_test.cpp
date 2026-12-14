@@ -1,6 +1,3 @@
-#include "test_harness.h"
-#include "replication_test_access.h"
-
 #include <array>
 #include <cstdint>
 #include <limits>
@@ -21,6 +18,8 @@
 #include "repl/replication_link.h"
 #include "repl/slave_replicator.h"
 #include "repl/snapshot_codec.h"
+#include "replication_test_access.h"
+#include "test_harness.h"
 
 namespace {
 
@@ -31,19 +30,16 @@ cache::BinlogRecord MakeRecord(std::uint64_t seq, std::vector<std::string> args)
   return record;
 }
 
-void WriteString(cache::CacheEngine& engine, std::string_view key,
-                 std::string_view value, std::uint64_t now_us) {
+void WriteString(cache::CacheEngine& engine, std::string_view key, std::string_view value,
+                 std::uint64_t now_us) {
   engine.MutateKey(
       key,
       [value](const cache::RedisObject*) {
         return cache::MutationResult{true, cache::RedisObject::MakeString(value)};
       },
-      [key, value]() {
-        return MakeRecord(0, {"SET", std::string(key), std::string(value)});
-      },
+      [key, value]() { return MakeRecord(0, {"SET", std::string(key), std::string(value)}); },
       now_us);
 }
-
 
 std::string FindKeyForSlotAtLeast(std::size_t min_slot) {
   for (std::size_t i = 0;; ++i) {
@@ -68,12 +64,11 @@ std::vector<std::string> FindKeysForSlotsBelow(std::size_t max_slot) {
   return keys;
 }
 
-void RequireString(cache::CacheEngine& engine, std::string_view key,
-                   std::uint64_t now_us, std::string_view expected) {
+void RequireString(cache::CacheEngine& engine, std::string_view key, std::uint64_t now_us,
+                   std::string_view expected) {
   auto obj = engine.Get(key, now_us);
   test::Require(obj.has_value(), "string key exists");
-  test::Require(obj->Type() == cache::RedisObjectType::kString,
-                "object is string");
+  test::Require(obj->Type() == cache::RedisObjectType::kString, "object is string");
   const cache::PackedString* value = obj->StringValue();
   test::Require(value != nullptr, "string value pointer exists");
   test::RequireEqual(value->ToString(), expected, "string value");
@@ -101,7 +96,7 @@ CACHE_TEST(BinlogRecordContainsCommandArguments) {
   record.seq = 1;
   record.args = {"SET", "key", "value"};
 
-  test::RequireEqual(record.args[0], std::string("SET"), "command in args[0]");
+  test::RequireEqual(record.args[0], "SET", "command in args[0]");
   test::Require(record.args.size() == 3, "args complete");
 }
 
@@ -119,9 +114,8 @@ CACHE_TEST(ReplFrameEncodesCommandNameDirectly) {
   test::Require(decoded->slot_id == 5, "slot_id preserved");
   test::Require(decoded->record.seq == 42, "seq preserved");
   test::Require(decoded->record.args.size() == 2, "args count");
-  test::RequireEqual(decoded->record.args[0], std::string("DEL"),
-                     "command name");
-  test::RequireEqual(decoded->record.args[1], std::string("mykey"), "key");
+  test::RequireEqual(decoded->record.args[0], "DEL", "command name");
+  test::RequireEqual(decoded->record.args[1], "mykey", "key");
 }
 
 CACHE_TEST(ReplFrameDecodesUnknownCommandNameDirectly) {
@@ -144,9 +138,8 @@ CACHE_TEST(ReplFrameDecodesUnknownCommandNameDirectly) {
   test::Require(decoded->slot_id == 5, "slot_id preserved");
   test::Require(decoded->record.seq == 42, "seq preserved");
   test::Require(decoded->record.args.size() == 2, "args count");
-  test::RequireEqual(decoded->record.args[0], std::string("CUSTOM.WRITE"),
-                     "command name");
-  test::RequireEqual(decoded->record.args[1], std::string("mykey"), "key");
+  test::RequireEqual(decoded->record.args[0], "CUSTOM.WRITE", "command name");
+  test::RequireEqual(decoded->record.args[1], "mykey", "key");
 }
 
 CACHE_TEST(ReplFrameRejectsMismatchedCommandElement) {
@@ -164,8 +157,7 @@ CACHE_TEST(ReplFrameRejectsMismatchedCommandElement) {
   redis::PackBulkString("mykey", &wire);
   redis::PackBulkString("myvalue", &wire);
 
-  test::Require(!repl::DecodeFrame(wire).has_value(),
-                "mismatched command element is rejected");
+  test::Require(!repl::DecodeFrame(wire).has_value(), "mismatched command element is rejected");
 }
 
 CACHE_TEST(ReplFrameRoundTripsEmptyArgsLog) {
@@ -184,19 +176,14 @@ CACHE_TEST(ReplFrameRoundTripsEmptyArgsLog) {
   test::Require(decoded->record.args.empty(), "args remain empty");
 
   std::array<redis::RespValue, 16> scratch{};
-  redis::RespResult parsed =
-      redis::UnpackOne(wire, scratch.data(), scratch.size(), {});
-  test::Require(parsed.status == redis::RespStatus::kOk,
-                "encoded frame parses");
+  redis::RespResult parsed = redis::UnpackOne(wire, scratch.data(), scratch.size(), {});
+  test::Require(parsed.status == redis::RespStatus::kOk, "encoded frame parses");
   test::Require(parsed.value != nullptr, "encoded frame has value");
-  test::Require(parsed.value->type == redis::RespType::kArray,
-                "encoded frame array");
-  test::Require(parsed.value->element_count == 8,
-                "empty args log element count");
+  test::Require(parsed.value->type == redis::RespType::kArray, "encoded frame array");
+  test::Require(parsed.value->element_count == 8, "empty args log element count");
   test::Require(parsed.value->elements[5].type == redis::RespType::kBulkString,
                 "command metadata is bulk string");
-  test::Require(parsed.value->elements[5].text == "0",
-                "empty args log has empty command metadata");
+  test::Require(parsed.value->elements[5].text == "0", "empty args log has empty command metadata");
 }
 
 CACHE_TEST(ReplFrameRejectsMalformedAckCount) {
@@ -207,18 +194,15 @@ CACHE_TEST(ReplFrameRejectsMalformedAckCount) {
   redis::PackBulkString("test-session", &wire);
   redis::PackBulkString("999999999999999999", &wire);
 
-  test::Require(!repl::DecodeFrame(wire).has_value(),
-                "malformed ACK count is rejected");
+  test::Require(!repl::DecodeFrame(wire).has_value(), "malformed ACK count is rejected");
 }
 
 CACHE_TEST(SlaveRequestsSnapshotForOutOfOrderLogs) {
   cache::CacheEngine engine;
   repl::SlaveReplicator slave(&engine);
 
-  cache::BinlogRecord seq2 =
-      MakeRecord(2, {"SET", "k", "v2"});
-  cache::BinlogRecord seq1 =
-      MakeRecord(1, {"SET", "k", "v1"});
+  cache::BinlogRecord seq2 = MakeRecord(2, {"SET", "k", "v2"});
+  cache::BinlogRecord seq1 = MakeRecord(1, {"SET", "k", "v1"});
 
   const std::size_t slot = common::SlotForKey("k");
   repl::ReplicatorTestAccess::ApplyLog(slave, slot, seq2, 1000);
@@ -234,24 +218,21 @@ CACHE_TEST(SlaveApplyDoesNotAdvanceSeqForMalformedLog) {
   cache::CacheEngine engine;
   repl::SlaveReplicator slave(&engine);
 
-  cache::BinlogRecord malformed =
-      MakeRecord(1, {"SET", "k"});
+  cache::BinlogRecord malformed = MakeRecord(1, {"SET", "k"});
 
   const std::size_t slot = common::SlotForKey("k");
   repl::ReplicatorTestAccess::ApplyLog(slave, slot, malformed, 1000);
 
   test::Require(repl::ReplicatorTestAccess::AppliedSeq(slave, slot) == 0,
                 "malformed log does not advance seq");
-  test::Require(!engine.Get("k", 1000).has_value(),
-                "malformed log does not mutate data");
+  test::Require(!engine.Get("k", 1000).has_value(), "malformed log does not mutate data");
 }
 
 CACHE_TEST(SlaveApplyUsesRecordedCommandName) {
   cache::CacheEngine engine;
   repl::SlaveReplicator slave(&engine);
 
-  cache::BinlogRecord mismatch =
-      MakeRecord(1, {"SET", "k", "v"});
+  cache::BinlogRecord mismatch = MakeRecord(1, {"SET", "k", "v"});
 
   const std::size_t slot = common::SlotForKey("k");
   repl::ReplicatorTestAccess::ApplyLog(slave, slot, mismatch, 1000);
@@ -281,10 +262,8 @@ CACHE_TEST(SlaveApplyAdvancesSeqForSuccessfulNoOpWriteCommand) {
   repl::SlaveReplicator slave(&engine);
   const std::uint64_t now_us = 1000;
 
-  cache::BinlogRecord first =
-      MakeRecord(1, {"SADD", "s", "m"});
-  cache::BinlogRecord duplicate =
-      MakeRecord(2, {"SADD", "s", "m"});
+  cache::BinlogRecord first = MakeRecord(1, {"SADD", "s", "m"});
+  cache::BinlogRecord duplicate = MakeRecord(2, {"SADD", "s", "m"});
 
   const std::size_t slot = common::SlotForKey("s");
   repl::ReplicatorTestAccess::ApplyLog(slave, slot, first, now_us);
@@ -294,12 +273,10 @@ CACHE_TEST(SlaveApplyAdvancesSeqForSuccessfulNoOpWriteCommand) {
                 "successful write command advances seq even when response is 0");
   auto obj = engine.Get("s", now_us);
   test::Require(obj.has_value(), "set key exists");
-  test::Require(obj->Type() == cache::RedisObjectType::kSet,
-                "set type is preserved");
+  test::Require(obj->Type() == cache::RedisObjectType::kSet, "set type is preserved");
   const cache::SetValue* set = obj->Set();
   test::Require(set != nullptr, "set pointer exists");
-  test::Require(set->Contains(cache::PackedString("m")),
-                "member remains present");
+  test::Require(set->Contains(cache::PackedString("m")), "member remains present");
 }
 
 CACHE_TEST(SlaveApplyDecodedDelFrame) {
@@ -313,15 +290,13 @@ CACHE_TEST(SlaveApplyDecodedDelFrame) {
   cache::BinlogRecord record;
   record.seq = 1;
   record.args = {"DEL", "k"};
-  repl::Frame frame = repl::Frame::Log("test-session", common::SlotForKey("k"),
-                                       std::move(record));
+  repl::Frame frame = repl::Frame::Log("test-session", common::SlotForKey("k"), std::move(record));
   auto decoded = repl::DecodeFrame(repl::EncodeFrame(frame));
   test::Require(decoded.has_value(), "frame decodes");
 
-  slave.EnqueueFrame(std::move(*decoded));
+  slave.EnqueueFrame(*decoded);
 
-  test::Require(!engine.Get("k", now_us).has_value(),
-                "decoded DEL frame applies");
+  test::Require(!engine.Get("k", now_us).has_value(), "decoded DEL frame applies");
 }
 
 CACHE_TEST(SlaveApplyRejectsDecodedReadFrame) {
@@ -335,12 +310,11 @@ CACHE_TEST(SlaveApplyRejectsDecodedReadFrame) {
   cache::BinlogRecord record;
   record.seq = 1;
   record.args = {"GET", "k"};
-  repl::Frame frame = repl::Frame::Log("test-session", common::SlotForKey("k"),
-                                       std::move(record));
+  repl::Frame frame = repl::Frame::Log("test-session", common::SlotForKey("k"), std::move(record));
   auto decoded = repl::DecodeFrame(repl::EncodeFrame(frame));
   test::Require(decoded.has_value(), "frame decodes");
 
-  slave.EnqueueFrame(std::move(*decoded));
+  slave.EnqueueFrame(*decoded);
 
   test::Require(repl::ReplicatorTestAccess::AppliedSeq(slave, common::SlotForKey("k")) == 0,
                 "decoded read frame does not advance seq");
@@ -359,17 +333,15 @@ CACHE_TEST(SlaveApplyRejectsFrameSlotKeyMismatch) {
   cache::BinlogRecord record;
   record.seq = 1;
   record.args = {"SET", key, "v"};
-  repl::Frame frame = repl::Frame::Log("test-session", frame_slot,
-                                       std::move(record));
+  repl::Frame frame = repl::Frame::Log("test-session", frame_slot, std::move(record));
   auto decoded = repl::DecodeFrame(repl::EncodeFrame(frame));
   test::Require(decoded.has_value(), "frame decodes");
 
-  slave.EnqueueFrame(std::move(*decoded));
+  slave.EnqueueFrame(*decoded);
 
   test::Require(repl::ReplicatorTestAccess::AppliedSeq(slave, frame_slot) == 0,
                 "mismatched frame slot does not advance");
-  test::Require(!engine.Get(key, now_us).has_value(),
-                "mismatched frame slot does not mutate key");
+  test::Require(!engine.Get(key, now_us).has_value(), "mismatched frame slot does not mutate key");
 }
 
 CACHE_TEST(ReplEndToEndCommandAgnostic) {
@@ -385,25 +357,21 @@ CACHE_TEST(ReplEndToEndCommandAgnostic) {
   test::Require(logs.size() == 1, "one log entry");
 
   repl::Frame frame =
-      repl::Frame::Log("test-session", common::SlotForKey("key1"),
-                       std::move(logs[0]));
+      repl::Frame::Log("test-session", common::SlotForKey("key1"), std::move(logs[0]));
   std::string wire = repl::EncodeFrame(frame);
   auto decoded = repl::DecodeFrame(wire);
   test::Require(decoded.has_value(), "frame decodes");
   test::Require(decoded->record.args.size() == 3, "decoded args count");
-  test::RequireEqual(decoded->record.args[0], std::string("SET"),
-                     "decoded command name");
+  test::RequireEqual(decoded->record.args[0], "SET", "decoded command name");
 
-  replicator.EnqueueFrame(std::move(*decoded));
+  replicator.EnqueueFrame(*decoded);
 
   auto result = slave_engine.Get("key1", now_us);
   test::Require(result.has_value(), "key replicated");
-  test::Require(result->Type() == cache::RedisObjectType::kString,
-                "type preserved");
+  test::Require(result->Type() == cache::RedisObjectType::kString, "type preserved");
   const cache::PackedString* value = result->StringValue();
   test::Require(value != nullptr, "string value pointer exists");
-  test::RequireEqual(value->ToString(), std::string("value1"),
-                     "value preserved");
+  test::RequireEqual(value->ToString(), "value1", "value preserved");
 }
 
 CACHE_TEST(SlaveApplyViaCommandDispatcher) {
@@ -419,19 +387,16 @@ CACHE_TEST(SlaveApplyViaCommandDispatcher) {
 
   auto result = engine.Get("key1", 1000000);
   test::Require(result.has_value(), "key exists");
-  test::Require(result->Type() == cache::RedisObjectType::kString,
-                "is string");
+  test::Require(result->Type() == cache::RedisObjectType::kString, "is string");
   const cache::PackedString* value = result->StringValue();
-  test::RequireEqual(value->ToString(), std::string("value1"),
-                     "value matches");
+  test::RequireEqual(value->ToString(), "value1", "value matches");
 }
 
 CACHE_TEST(SlaveApplyUsesAbsoluteDeadline) {
   cache::CacheEngine engine;
   repl::SlaveReplicator slave(&engine);
 
-  cache::BinlogRecord set =
-      MakeRecord(1, {"SET", "ttl", "v"});
+  cache::BinlogRecord set = MakeRecord(1, {"SET", "ttl", "v"});
 
   cache::BinlogRecord expire;
   expire.seq = 2;
@@ -452,13 +417,11 @@ CACHE_TEST(SlaveApplyViaCommandDispatcherRejectsUnknownCommand) {
   cache::CacheEngine engine;
   repl::SlaveReplicator slave(&engine);
 
-  cache::BinlogRecord record =
-      MakeRecord(1, {"NO_SUCH_COMMAND", "k", "v"});
+  cache::BinlogRecord record = MakeRecord(1, {"NO_SUCH_COMMAND", "k", "v"});
 
   test::Require(!repl::ReplicatorTestAccess::ApplyRecord(slave, record, 1000),
                 "dispatcher errors are rejected");
-  test::Require(!engine.Get("k", 1000).has_value(),
-                "unknown command does not mutate data");
+  test::Require(!engine.Get("k", 1000).has_value(), "unknown command does not mutate data");
 }
 
 CACHE_TEST(SlaveApplyAllCommandTypesViaDispatcher) {
@@ -467,8 +430,7 @@ CACHE_TEST(SlaveApplyAllCommandTypesViaDispatcher) {
   const std::uint64_t now_us = 1000000;
   std::map<std::size_t, std::uint64_t> next_seq;
 
-  auto apply = [&](std::vector<std::string> args,
-                   std::uint64_t ttl_us = 0) {
+  auto apply = [&](std::vector<std::string> args, std::uint64_t ttl_us = 0) {
     const std::size_t slot = common::SlotForKey(args[1]);
     cache::BinlogRecord rec;
     rec.seq = ++next_seq[slot];
@@ -482,29 +444,25 @@ CACHE_TEST(SlaveApplyAllCommandTypesViaDispatcher) {
   apply({"SET", "str_key", "str_val"});
   auto str_obj = engine.Get("str_key", now_us);
   test::Require(str_obj.has_value(), "SET creates key");
-  test::Require(str_obj->Type() == cache::RedisObjectType::kString,
-                "SET creates string");
+  test::Require(str_obj->Type() == cache::RedisObjectType::kString, "SET creates string");
 
   // HSET
   apply({"HSET", "hash_key", "field1", "val1"});
   auto hash_obj = engine.Get("hash_key", now_us);
   test::Require(hash_obj.has_value(), "HSET creates key");
-  test::Require(hash_obj->Type() == cache::RedisObjectType::kHash,
-                "HSET creates hash");
+  test::Require(hash_obj->Type() == cache::RedisObjectType::kHash, "HSET creates hash");
 
   // SADD
   apply({"SADD", "set_key", "member1"});
   auto set_obj = engine.Get("set_key", now_us);
   test::Require(set_obj.has_value(), "SADD creates key");
-  test::Require(set_obj->Type() == cache::RedisObjectType::kSet,
-                "SADD creates set");
+  test::Require(set_obj->Type() == cache::RedisObjectType::kSet, "SADD creates set");
 
   // ZADD
   apply({"ZADD", "zset_key", "1.5", "member1"});
   auto zset_obj = engine.Get("zset_key", now_us);
   test::Require(zset_obj.has_value(), "ZADD creates key");
-  test::Require(zset_obj->Type() == cache::RedisObjectType::kZSet,
-                "ZADD creates zset");
+  test::Require(zset_obj->Type() == cache::RedisObjectType::kZSet, "ZADD creates zset");
 
   // DEL
   apply({"DEL", "str_key"});
@@ -520,8 +478,7 @@ CACHE_TEST(SlaveApplySaturatedExpireDoesNotDeleteKey) {
   cache::CacheEngine engine;
   repl::SlaveReplicator slave(&engine);
 
-  cache::BinlogRecord set =
-      MakeRecord(1, {"SET", "ttl", "v"});
+  cache::BinlogRecord set = MakeRecord(1, {"SET", "ttl", "v"});
 
   cache::BinlogRecord expire;
   expire.seq = 2;
@@ -556,8 +513,7 @@ CACHE_TEST(SlaveApplyReplaysGenericCommandTypes) {
   apply({"HSET", "h", "f", "v"});
   auto hash = engine.Get("h", now_us);
   test::Require(hash.has_value(), "hash key exists");
-  test::Require(hash->Type() == cache::RedisObjectType::kHash,
-                "hash type replays");
+  test::Require(hash->Type() == cache::RedisObjectType::kHash, "hash type replays");
   const cache::HashValue* hash_map = hash->Hash();
   test::Require(hash_map != nullptr, "hash pointer exists");
   const auto hash_value = hash_map->FindView(std::string_view("f"));
@@ -567,18 +523,15 @@ CACHE_TEST(SlaveApplyReplaysGenericCommandTypes) {
   apply({"SADD", "s", "m"});
   auto set = engine.Get("s", now_us);
   test::Require(set.has_value(), "set key exists");
-  test::Require(set->Type() == cache::RedisObjectType::kSet,
-                "set type replays");
+  test::Require(set->Type() == cache::RedisObjectType::kSet, "set type replays");
   const cache::SetValue* set_value = set->Set();
   test::Require(set_value != nullptr, "set pointer exists");
-  test::Require(set_value->Contains(cache::PackedString("m")),
-                "set member exists");
+  test::Require(set_value->Contains(cache::PackedString("m")), "set member exists");
 
   apply({"ZADD", "z", "1.5", "m"});
   auto zset = engine.Get("z", now_us);
   test::Require(zset.has_value(), "zset key exists");
-  test::Require(zset->Type() == cache::RedisObjectType::kZSet,
-                "zset type replays");
+  test::Require(zset->Type() == cache::RedisObjectType::kZSet, "zset type replays");
   const cache::ZSetValue* zset_value = zset->ZSet();
   test::Require(zset_value != nullptr, "zset pointer exists");
   const double* score = zset_value->Find(cache::PackedString("m"));
@@ -590,8 +543,8 @@ CACHE_TEST(SlaveApplyReplaysGenericCommandTypes) {
 }
 
 CACHE_TEST(ReplFrameRoundTripsHelloWithSlotPositions) {
-  repl::Frame frame = repl::Frame::Hello(
-      "replica-a", repl::kProtocolVersion, "old-session", {{3, 7}, {5, 9}});
+  repl::Frame frame =
+      repl::Frame::Hello("replica-a", repl::kProtocolVersion, "old-session", {{3, 7}, {5, 9}});
 
   auto decoded = repl::DecodeFrame(repl::EncodeFrame(frame));
   test::Require(decoded.has_value(), "HELLO decodes");
@@ -649,13 +602,12 @@ CACHE_TEST(SlaveAppliesSnapshotAtomicallyForCurrentSession) {
   WriteString(engine, "old", "value", 1000);
 
   cache::ObjectMap map;
-  map = map.Set(cache::PackedString("fresh"),
-                cache::RedisObject::MakeString("snapshot"));
+  map = map.Set(cache::PackedString("fresh"), cache::RedisObject::MakeString("snapshot"));
   std::string payload = repl::EncodeSnapshotPayload(map);
-  repl::Frame snapshot = repl::Frame::Snapshot(
-      "session-1", common::SlotForKey("fresh"), 12, payload);
+  repl::Frame snapshot =
+      repl::Frame::Snapshot("session-1", common::SlotForKey("fresh"), 12, payload);
 
-  slave.EnqueueFrame(std::move(snapshot));
+  slave.EnqueueFrame(snapshot);
 
   RequireString(engine, "fresh", 1000, "snapshot");
   test::Require(repl::ReplicatorTestAccess::AppliedSeq(slave, common::SlotForKey("fresh")) == 12,
@@ -673,11 +625,9 @@ CACHE_TEST(SlaveRejectsOldSessionFrames) {
   cache::BinlogRecord record;
   record.seq = 1;
   record.args = {"SET", "k", "v"};
-  slave.EnqueueFrame(repl::Frame::Log("old", common::SlotForKey("k"),
-                                      std::move(record)));
+  slave.EnqueueFrame(repl::Frame::Log("old", common::SlotForKey("k"), std::move(record)));
 
-  test::Require(!engine.Get("k", 1000).has_value(),
-                "old session log ignored");
+  test::Require(!engine.Get("k", 1000).has_value(), "old session log ignored");
   test::Require(repl::ReplicatorTestAccess::AppliedSeq(slave, common::SlotForKey("k")) == 0,
                 "old session does not advance seq");
 }
@@ -690,9 +640,9 @@ CACHE_TEST(SlaveKeepsSlotOfflineAfterBadSnapshotPayload) {
 
   slave.EnqueueFrame(repl::Frame::Snapshot("session-1", slot, 3, "bad"));
 
-  test::Require(repl::ReplicatorTestAccess::State(slave, slot) ==
-                    repl::SlaveReplicator::SlotState::kOffline,
-                "bad snapshot leaves slot offline");
+  test::Require(
+      repl::ReplicatorTestAccess::State(slave, slot) == repl::SlaveReplicator::SlotState::kOffline,
+      "bad snapshot leaves slot offline");
   test::Require(repl::ReplicatorTestAccess::AppliedSeq(slave, slot) == 0,
                 "bad snapshot does not ack");
 }
@@ -703,16 +653,16 @@ CACHE_TEST(MasterHelloStreamsLogsWhenBacklogAvailable) {
   WriteString(engine, "k", "v2", 200);
 
   repl::MasterReplicator master(&engine);
-  auto previous = repl::ReplicatorTestAccess::Hello(master, repl::Frame::Hello(
-      "replica-a", repl::kProtocolVersion, "", {{common::SlotForKey("k"), 0}}));
-  repl::Frame hello = repl::Frame::Hello(
-      "replica-a", repl::kProtocolVersion, previous, {{common::SlotForKey("k"), 1}});
+  auto previous = repl::ReplicatorTestAccess::Hello(
+      master,
+      repl::Frame::Hello("replica-a", repl::kProtocolVersion, "", {{common::SlotForKey("k"), 0}}));
+  repl::Frame hello = repl::Frame::Hello("replica-a", repl::kProtocolVersion, previous,
+                                         {{common::SlotForKey("k"), 1}});
   std::string session = repl::ReplicatorTestAccess::Hello(master, hello);
 
   auto frames = repl::ReplicatorTestAccess::Frames(master, "replica-a", 16);
   test::Require(!frames.empty(), "master emits frames");
-  test::Require(frames[0].subcmd == repl::Subcmd::kLog,
-                "available backlog streams LOG");
+  test::Require(frames[0].subcmd == repl::Subcmd::kLog, "available backlog streams LOG");
   test::RequireEqual(frames[0].session_id, session, "session id attached");
   test::Require(frames[0].record.seq == 2, "streams next log");
 }
@@ -729,8 +679,7 @@ CACHE_TEST(MasterStreamsMultipleLogsForSlotWithinBudget) {
   (void)repl::ReplicatorTestAccess::Hello(master, hello);
 
   auto frames = repl::ReplicatorTestAccess::Frames(master, "replica-a", 16);
-  test::Require(frames.size() == 3,
-                "streams consecutive logs for one slot in one poll");
+  test::Require(frames.size() == 3, "streams consecutive logs for one slot in one poll");
   for (const auto& frame : frames) {
     test::Require(frame.subcmd == repl::Subcmd::kLog, "streams LOG frames");
     test::Require(frame.slot_id == slot, "streams one slot");
@@ -759,8 +708,7 @@ CACHE_TEST(MasterSlotCountBudgetReachesHighSlotLog) {
   repl::Frame hello = repl::Frame::Hello("replica-a", 1, "", positions);
   (void)repl::ReplicatorTestAccess::Hello(master, hello);
 
-  auto small_budget_frames =
-      repl::ReplicatorTestAccess::Frames(master, "replica-a", small_budget);
+  auto small_budget_frames = repl::ReplicatorTestAccess::Frames(master, "replica-a", small_budget);
   test::Require(small_budget_frames.size() == small_budget,
                 "small budget is consumed before high slot");
   for (const auto& frame : small_budget_frames) {
@@ -770,14 +718,10 @@ CACHE_TEST(MasterSlotCountBudgetReachesHighSlotLog) {
 
   auto slot_budget_frames =
       repl::ReplicatorTestAccess::Frames(master, "replica-a", engine.SlotCount());
-  test::Require(slot_budget_frames.size() == 1,
-                "slot-count frame budget reaches high slot log");
-  test::Require(slot_budget_frames[0].subcmd == repl::Subcmd::kLog,
-                "high slot emits LOG");
-  test::Require(slot_budget_frames[0].slot_id == high_slot,
-                "emits the high slot log");
-  test::Require(slot_budget_frames[0].record.seq == 1,
-                "emits the pending high slot seq");
+  test::Require(slot_budget_frames.size() == 1, "slot-count frame budget reaches high slot log");
+  test::Require(slot_budget_frames[0].subcmd == repl::Subcmd::kLog, "high slot emits LOG");
+  test::Require(slot_budget_frames[0].slot_id == high_slot, "emits the high slot log");
+  test::Require(slot_budget_frames[0].record.seq == 1, "emits the pending high slot seq");
 }
 
 CACHE_TEST(MasterHelloSnapshotsWhenBacklogMissing) {
@@ -792,8 +736,7 @@ CACHE_TEST(MasterHelloSnapshotsWhenBacklogMissing) {
 
   auto frames = repl::ReplicatorTestAccess::Frames(master, "replica-a", 16);
   test::Require(!frames.empty(), "master emits frames");
-  test::Require(frames[0].subcmd == repl::Subcmd::kSnapshot,
-                "missing backlog sends snapshot");
+  test::Require(frames[0].subcmd == repl::Subcmd::kSnapshot, "missing backlog sends snapshot");
   test::RequireEqual(frames[0].session_id, session, "session id attached");
   test::Require(frames[0].slot_id == slot, "snapshot slot");
 }
@@ -834,8 +777,7 @@ CACHE_TEST(MasterBudgetPressureMarksLaggingSlotForSnapshot) {
 
   auto frames = repl::ReplicatorTestAccess::Frames(master, "lagging", 16);
   test::Require(!frames.empty(), "budget pressure emits frame");
-  test::Require(frames[0].subcmd == repl::Subcmd::kSnapshot,
-                "lagging slot resyncs by snapshot");
+  test::Require(frames[0].subcmd == repl::Subcmd::kSnapshot, "lagging slot resyncs by snapshot");
 }
 
 CACHE_TEST(ReplicationLinkBuildsHelloFromSlaveState) {
@@ -843,14 +785,12 @@ CACHE_TEST(ReplicationLinkBuildsHelloFromSlaveState) {
   repl::SlaveReplicator slave(&engine);
   repl::ReplicatorTestAccess::StartSession(slave, "old-session");
 
-  repl::Frame hello =
-      repl::Frame::Hello("replica-a", 1, "old-session", slave.Positions());
+  repl::Frame hello = repl::Frame::Hello("replica-a", 1, "old-session", slave.Positions());
 
   test::Require(hello.subcmd == repl::Subcmd::kHello, "builds HELLO");
   test::RequireEqual(hello.replica_id, "replica-a", "replica id");
   test::RequireEqual(hello.session_id, "old-session", "previous session");
-  test::Require(hello.slot_positions.size() == engine.SlotCount(),
-                "reports every slot");
+  test::Require(hello.slot_positions.size() == engine.SlotCount(), "reports every slot");
 }
 
 CACHE_TEST(MasterHelloTreatsInitialEmptyBacklogSlotAsCaughtUp) {
@@ -858,15 +798,13 @@ CACHE_TEST(MasterHelloTreatsInitialEmptyBacklogSlotAsCaughtUp) {
   repl::MasterReplicator master(&engine);
   const std::size_t slot = common::SlotForKey("empty-slot-key");
 
-  std::string session =
-      repl::ReplicatorTestAccess::Hello(master, repl::Frame::Hello("replica-a", 1, "", {{slot, 0}}));
+  std::string session = repl::ReplicatorTestAccess::Hello(
+      master, repl::Frame::Hello("replica-a", 1, "", {{slot, 0}}));
 
-  auto frames =
-      repl::ReplicatorTestAccess::Frames(master, "replica-a", engine.SlotCount());
+  auto frames = repl::ReplicatorTestAccess::Frames(master, "replica-a", engine.SlotCount());
   test::Require(!session.empty(), "initial hello creates an epoch-qualified session");
   for (const repl::Frame& frame : frames) {
-    test::Require(frame.slot_id != slot,
-                  "initially empty slot needs no snapshot or log frame");
+    test::Require(frame.slot_id != slot, "initially empty slot needs no snapshot or log frame");
   }
 }
 
@@ -876,14 +814,13 @@ CACHE_TEST(MasterHelloReusesPreviousSessionForReconnect) {
 
   repl::MasterReplicator master(&engine);
   const std::size_t slot = common::SlotForKey("k");
-  std::string first_session =
-      repl::ReplicatorTestAccess::Hello(master, repl::Frame::Hello("replica-a", 1, "", {{slot, 0}}));
+  std::string first_session = repl::ReplicatorTestAccess::Hello(
+      master, repl::Frame::Hello("replica-a", 1, "", {{slot, 0}}));
 
-  std::string resumed_session = repl::ReplicatorTestAccess::Hello(master,
-      repl::Frame::Hello("replica-a", 1, first_session, {{slot, 1}}));
+  std::string resumed_session = repl::ReplicatorTestAccess::Hello(
+      master, repl::Frame::Hello("replica-a", 1, first_session, {{slot, 1}}));
 
-  test::RequireEqual(resumed_session, first_session,
-                     "matching previous session resumes");
+  test::RequireEqual(resumed_session, first_session, "matching previous session resumes");
 }
 
 CACHE_TEST(MasterStartsNewSessionForUnknownPreviousSession) {
@@ -891,13 +828,12 @@ CACHE_TEST(MasterStartsNewSessionForUnknownPreviousSession) {
   repl::MasterReplicator master(&engine);
   const std::size_t slot = common::SlotForKey("k");
 
-  std::string first_session =
-      repl::ReplicatorTestAccess::Hello(master, repl::Frame::Hello("replica-a", 1, "", {{slot, 0}}));
-  std::string new_session = repl::ReplicatorTestAccess::Hello(master,
-      repl::Frame::Hello("replica-a", 1, "stale-session", {{slot, 0}}));
+  std::string first_session = repl::ReplicatorTestAccess::Hello(
+      master, repl::Frame::Hello("replica-a", 1, "", {{slot, 0}}));
+  std::string new_session = repl::ReplicatorTestAccess::Hello(
+      master, repl::Frame::Hello("replica-a", 1, "stale-session", {{slot, 0}}));
 
-  test::Require(new_session != first_session,
-                "stale previous session starts a new session");
+  test::Require(new_session != first_session, "stale previous session starts a new session");
 }
 
 CACHE_TEST(ReplicaConvergesAfterInitialEmptyPoll) {
@@ -917,23 +853,20 @@ CACHE_TEST(ReplicaConvergesAfterInitialEmptyPoll) {
 
   WriteString(master_engine, "k4", "100", 1000);
   command::CommandDispatcher dispatcher;
-  (void)dispatcher.Execute(std::vector<std::string>{"INCR", "k4"},
-                           master_engine, 1000);
-  (void)dispatcher.Execute(std::vector<std::string>{"INCRBY", "k4", "10"},
-                           master_engine, 1000);
+  (void)dispatcher.Execute(std::vector<std::string>{"INCR", "k4"}, master_engine, 1000);
+  (void)dispatcher.Execute(std::vector<std::string>{"INCRBY", "k4", "10"}, master_engine, 1000);
 
   for (int poll = 0; poll < 3; ++poll) {
     repl::Frame hello =
         repl::Frame::Hello("replica-a", 1, replica.CurrentSessionId(), replica.Positions());
     (void)repl::ReplicatorTestAccess::Hello(master, hello);
-    for (repl::Frame& frame : repl::ReplicatorTestAccess::Frames(master,
-             "replica-a", master_engine.SlotCount())) {
-      if (frame.subcmd == repl::Subcmd::kSnapshot ||
-          frame.subcmd == repl::Subcmd::kLog) {
+    for (repl::Frame& frame :
+         repl::ReplicatorTestAccess::Frames(master, "replica-a", master_engine.SlotCount())) {
+      if (frame.subcmd == repl::Subcmd::kSnapshot || frame.subcmd == repl::Subcmd::kLog) {
         if (replica.CurrentSessionId().empty()) {
           repl::ReplicatorTestAccess::StartSession(replica, frame.session_id);
         }
-        replica.EnqueueFrame(std::move(frame));
+        replica.EnqueueFrame(frame);
       }
     }
   }
@@ -960,10 +893,10 @@ CACHE_TEST(MasterTwoReplicasEventuallyReceiveSameLog) {
   WriteString(master_engine, "k", "v", 1000);
 
   for (repl::Frame& frame : repl::ReplicatorTestAccess::Frames(master, "a", 16)) {
-    replica_a.EnqueueFrame(std::move(frame));
+    replica_a.EnqueueFrame(frame);
   }
   for (repl::Frame& frame : repl::ReplicatorTestAccess::Frames(master, "b", 16)) {
-    replica_b.EnqueueFrame(std::move(frame));
+    replica_b.EnqueueFrame(frame);
   }
 
   RequireString(replica_a_engine, "k", 1000, "v");
@@ -983,8 +916,7 @@ CACHE_TEST(MasterResetClearsOmittedPreviouslySyncedSlots) {
   master.Poll(repl::Frame::Hello("replica-r", repl::kProtocolVersion, s1, {{slot, 1}}), 16);
 
   // Reconnect with empty session and omitted slot_positions (triggers reset=true).
-  auto frames = master.Poll(
-      repl::Frame::Hello("replica-r", repl::kProtocolVersion, "", {}), 16);
+  auto frames = master.Poll(repl::Frame::Hello("replica-r", repl::kProtocolVersion, "", {}), 16);
   bool saw_snapshot = false;
   for (const auto& f : frames) {
     if (f.subcmd == repl::Subcmd::kSnapshot && f.slot_id == slot) saw_snapshot = true;

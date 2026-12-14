@@ -1,5 +1,3 @@
-#include "command/command_handlers.h"
-
 #include <algorithm>
 #include <cstdint>
 #include <limits>
@@ -9,6 +7,7 @@
 #include <utility>
 #include <vector>
 
+#include "command/command_handlers.h"
 #include "command/command_util.h"
 #include "common/parse_utils.h"
 
@@ -62,16 +61,16 @@ protocol::Response ExecSAdd(CommandArgsView args, cache::CacheEngine& engine,
           auto next = current->InsertView(args[2]);
           if (!next) return {false, std::nullopt};
           added_count = 1;
-          return {true, WithOptionalDeadline(cache::RedisObject::MakeSet(std::move(*next)),
-                                             deadline_us)};
+          return {true,
+                  WithOptionalDeadline(cache::RedisObject::MakeSet(std::move(*next)), deadline_us)};
         }
         const std::size_t before = current->Size();
-        auto next = current->InsertBatchViews(args.size() - 2,
-                                              [&](std::size_t i) { return args[2 + i]; });
+        auto next =
+            current->InsertBatchViews(args.size() - 2, [&](std::size_t i) { return args[2 + i]; });
         added_count = static_cast<std::int64_t>(next.Size() - before);
         if (added_count == 0) return {false, std::nullopt};
-        return {true, WithOptionalDeadline(cache::RedisObject::MakeSet(std::move(next)),
-                                           deadline_us)};
+        return {true,
+                WithOptionalDeadline(cache::RedisObject::MakeSet(std::move(next)), deadline_us)};
       },
       [&]() { return MakeRecord(args); }, now_us);
 
@@ -81,8 +80,8 @@ protocol::Response ExecSAdd(CommandArgsView args, cache::CacheEngine& engine,
 
 protocol::Response ExecSIsMember(CommandArgsView args, cache::CacheEngine& engine,
                                  std::uint64_t now_us) {
-  return CollectionContains<cache::RedisObjectType::kSet>(
-      args, engine, now_us, &cache::RedisObject::Set);
+  return CollectionContains<cache::RedisObjectType::kSet>(args, engine, now_us,
+                                                          &cache::RedisObject::Set);
 }
 
 protocol::Response ExecSRem(CommandArgsView args, cache::CacheEngine& engine,
@@ -93,21 +92,19 @@ protocol::Response ExecSRem(CommandArgsView args, cache::CacheEngine& engine,
 
 protocol::Response ExecSCard(CommandArgsView args, cache::CacheEngine& engine,
                              std::uint64_t now_us) {
-  return CollectionSize<cache::RedisObjectType::kSet>(
-      args, engine, now_us, &cache::RedisObject::Set);
+  return CollectionSize<cache::RedisObjectType::kSet>(args, engine, now_us,
+                                                      &cache::RedisObject::Set);
 }
 
 protocol::Response ExecSMembers(CommandArgsView args, cache::CacheEngine& engine,
                                 std::uint64_t now_us) {
   return ReadTyped<cache::RedisObjectType::kSet>(
-      engine, args[1], now_us, &cache::RedisObject::Set,
-      [](const cache::SetValue* set) {
+      engine, args[1], now_us, &cache::RedisObject::Set, [](const cache::SetValue* set) {
         std::vector<protocol::Response> values;
         if (set) {
           values.reserve(set->Size());
-          set->ForEachView([&](std::string_view m) {
-            values.push_back(protocol::Response::BulkString(m));
-          });
+          set->ForEachView(
+              [&](std::string_view m) { values.push_back(protocol::Response::BulkString(m)); });
         }
         return protocol::Response::Array(std::move(values));
       });
@@ -116,13 +113,11 @@ protocol::Response ExecSMembers(CommandArgsView args, cache::CacheEngine& engine
 protocol::Response ExecSMIsMember(CommandArgsView args, cache::CacheEngine& engine,
                                   std::uint64_t now_us) {
   return ReadTyped<cache::RedisObjectType::kSet>(
-      engine, args[1], now_us, &cache::RedisObject::Set,
-      [&](const cache::SetValue* set) {
+      engine, args[1], now_us, &cache::RedisObject::Set, [&](const cache::SetValue* set) {
         std::vector<protocol::Response> flags;
         flags.reserve(args.size() - 2);
         for (std::size_t i = 2; i < args.size(); ++i) {
-          flags.push_back(
-              protocol::Response::Integer(set && set->ContainsAs(args[i]) ? 1 : 0));
+          flags.push_back(protocol::Response::Integer(set && set->ContainsAs(args[i]) ? 1 : 0));
         }
         return protocol::Response::Array(std::move(flags));
       });
@@ -204,8 +199,7 @@ protocol::Response ExecSRandMember(CommandArgsView args, cache::CacheEngine& eng
       engine, args[1], now_us, &cache::RedisObject::Set,
       [&](const cache::SetValue* set) -> protocol::Response {
         if (!set || set->Empty()) {
-          return has_count ? protocol::Response::Array({})
-                           : protocol::Response::NullBulk();
+          return has_count ? protocol::Response::Array({}) : protocol::Response::NullBulk();
         }
         auto views = CollectViews(*set);
         if (!has_count) {

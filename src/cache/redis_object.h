@@ -33,8 +33,7 @@ using SetCollectionPolicy = immutable_container::HashTriePolicy<128, 4096, 3, 32
 using ZSetCollectionPolicy = immutable_container::HashTriePolicy<128, 4096, 3, 32, 2048>;
 
 template <typename Value, typename Policy>
-using CollectionBackend =
-    immutable_container::AdaptiveImmutableHash<Value, AtomicRefCount, Policy>;
+using CollectionBackend = immutable_container::AdaptiveImmutableHash<Value, AtomicRefCount, Policy>;
 
 using HashValue = ImtMap<PackedString, PackedString, PackedStringLess, AtomicRefCount,
                          CollectionBackend<PackedString, HashCollectionPolicy>>;
@@ -43,7 +42,7 @@ using SetValue = ImtSet<PackedString, PackedStringLess, AtomicRefCount,
 using ZSetValue = ImtMap<PackedString, double, PackedStringLess, AtomicRefCount,
                          CollectionBackend<double, ZSetCollectionPolicy>>;
 
-enum class RedisObjectType { kString, kHash, kSet, kZSet };
+enum class RedisObjectType : std::uint8_t { kString, kHash, kSet, kZSet };
 
 class RedisObject {
  public:
@@ -82,8 +81,7 @@ class RedisObject {
 
  private:
   using ValueVariant = std::variant<PackedString, HashValue, SetValue, ZSetValue>;
-  RedisObject(RedisObjectType type, ValueVariant value)
-      : type_(type), value_(std::move(value)) {}
+  RedisObject(RedisObjectType type, ValueVariant value) : type_(type), value_(std::move(value)) {}
 
   RedisObjectType type_ = RedisObjectType::kString;
   std::uint64_t deadline_us_ = 0;
@@ -94,12 +92,11 @@ static_assert(sizeof(RedisObject) == 40, "Collection handles must fit the existi
 
 struct MutationResult {
   bool changed = false;
-  std::optional<RedisObject> object;
+  std::optional<RedisObject> object = std::nullopt;
   // Operations such as SPOP determine the replay arguments inside the lock.
-  std::optional<BinlogRecord> record;
+  std::optional<BinlogRecord> record = std::nullopt;
 };
 
-using ObjectMap =
-    ImtMap<PackedString, RedisObject, PackedStringLess, AtomicRefCount>;
+using ObjectMap = ImtMap<PackedString, RedisObject, PackedStringLess, AtomicRefCount>;
 
 }  // namespace cache

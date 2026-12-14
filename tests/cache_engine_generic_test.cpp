@@ -1,5 +1,3 @@
-#include "test_harness.h"
-
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -10,6 +8,7 @@
 #include "cache/binlog.h"
 #include "cache/cache_engine.h"
 #include "cache/redis_object.h"
+#include "test_harness.h"
 
 namespace {
 
@@ -23,10 +22,7 @@ cache::WriteResult PutObject(cache::CacheEngine& engine, std::string_view key,
                              cache::RedisObject obj, std::vector<std::string> args,
                              std::uint64_t now_us) {
   return engine.MutateKey(
-      key,
-      [&](const cache::RedisObject*) {
-        return cache::MutationResult{true, std::move(obj)};
-      },
+      key, [&](const cache::RedisObject*) { return cache::MutationResult{true, std::move(obj)}; },
       [&]() { return MakeRecord(std::move(args)); }, now_us);
 }
 
@@ -36,16 +32,15 @@ CACHE_TEST(GenericSetAndGet) {
   cache::CacheEngine engine;
   const std::uint64_t now = 1'000'000;
 
-  auto r = PutObject(engine, "k", cache::RedisObject::MakeString("v"),
-                     {"SET", "k", "v"}, now);
+  auto r = PutObject(engine, "k", cache::RedisObject::MakeString("v"), {"SET", "k", "v"}, now);
   test::Require(r.changed, "set changed");
   test::Require(r.created, "created");
 
   auto obj = engine.Get("k", now);
   test::Require(obj.has_value(), "get found");
-  const cache::PackedString* value = obj->StringValue();
+  const cache::PackedString* value = obj.value().StringValue();
   test::Require(value != nullptr, "string pointer exists");
-  test::RequireEqual(value->ToString(), std::string("v"), "value");
+  test::RequireEqual(value->ToString(), "v", "value");
 }
 
 CACHE_TEST(GenericGetMissing) {
@@ -68,16 +63,16 @@ CACHE_TEST(GenericUpdateCreates) {
 
   test::Require(r.created, "created");
   auto obj = engine.Get("k", now);
-  const cache::PackedString* value = obj->StringValue();
+  test::Require(obj.has_value(), "created key found");
+  const cache::PackedString* value = obj.value().StringValue();
   test::Require(value != nullptr, "string pointer exists");
-  test::RequireEqual(value->ToString(), std::string("new"), "value");
+  test::RequireEqual(value->ToString(), "new", "value");
 }
 
 CACHE_TEST(GenericUpdateModifies) {
   cache::CacheEngine engine;
   const std::uint64_t now = 1'000'000;
-  PutObject(engine, "k", cache::RedisObject::MakeString("old"),
-            {"SET", "k", "old"}, now);
+  PutObject(engine, "k", cache::RedisObject::MakeString("old"), {"SET", "k", "old"}, now);
 
   auto r = engine.MutateKey(
       "k",
@@ -89,43 +84,34 @@ CACHE_TEST(GenericUpdateModifies) {
 
   test::Require(!r.created, "not created");
   auto obj = engine.Get("k", now);
-  const cache::PackedString* value = obj->StringValue();
+  test::Require(obj.has_value(), "modified key found");
+  const cache::PackedString* value = obj.value().StringValue();
   test::Require(value != nullptr, "string pointer exists");
-  test::RequireEqual(value->ToString(), std::string("new"), "value");
+  test::RequireEqual(value->ToString(), "new", "value");
 }
 
 CACHE_TEST(GenericUpdateCancels) {
   cache::CacheEngine engine;
   const std::uint64_t now = 1'000'000;
-  PutObject(engine, "k", cache::RedisObject::MakeString("v"),
-            {"SET", "k", "v"}, now);
-  const std::size_t before_logs =
-      engine.SlotForKey("k").CopyLogsAfter(0, 10).size();
+  PutObject(engine, "k", cache::RedisObject::MakeString("v"), {"SET", "k", "v"}, now);
+  const std::size_t before_logs = engine.SlotForKey("k").CopyLogsAfter(0, 10).size();
 
   auto r = engine.MutateKey(
-      "k",
-      [](const cache::RedisObject*) -> cache::MutationResult {
-        return {false, std::nullopt};
-      },
+      "k", [](const cache::RedisObject*) -> cache::MutationResult { return {false, std::nullopt}; },
       []() { return MakeRecord({"SET", "k", "ignored"}); }, now);
 
   test::Require(!r.changed, "not changed");
-  const std::size_t after_logs =
-      engine.SlotForKey("k").CopyLogsAfter(0, 10).size();
+  const std::size_t after_logs = engine.SlotForKey("k").CopyLogsAfter(0, 10).size();
   test::Require(after_logs == before_logs, "cancel does not append binlog");
 }
 
 CACHE_TEST(GenericMutateDeletesExistingKey) {
   cache::CacheEngine engine;
   const std::uint64_t now = 10;
-  PutObject(engine, "k", cache::RedisObject::MakeString("v"),
-            {"SET", "k", "v"}, now);
+  PutObject(engine, "k", cache::RedisObject::MakeString("v"), {"SET", "k", "v"}, now);
 
   auto result = engine.MutateKey(
-      "k",
-      [](const cache::RedisObject*) {
-        return cache::MutationResult{true, std::nullopt};
-      },
+      "k", [](const cache::RedisObject*) { return cache::MutationResult{true, std::nullopt}; },
       []() { return MakeRecord({"CUSTOMDEL", "k"}); }, now);
 
   test::Require(result.changed, "MutateKey delete changes key");
@@ -138,9 +124,7 @@ CACHE_TEST(GenericMutateNoOpDoesNotAppendLog) {
 
   auto result = engine.MutateKey(
       "missing",
-      [](const cache::RedisObject*) {
-        return cache::MutationResult{false, std::nullopt};
-      },
+      [](const cache::RedisObject*) { return cache::MutationResult{false, std::nullopt}; },
       []() { return MakeRecord({"NOOP", "missing"}); }, now);
 
   test::Require(!result.changed, "MutateKey no-op reports unchanged");
@@ -153,21 +137,17 @@ CACHE_TEST(GenericMutateDeleteExpiredKeyIsNoOp) {
   const std::uint64_t now = 10;
   PutObject(engine, "k", cache::RedisObject::MakeString("v").WithDeadline(now + 1),
             {"SET", "k", "v"}, now);
-  const std::size_t before_logs =
-      engine.SlotForKey("k").CopyLogsAfter(0, 10).size();
+  const std::size_t before_logs = engine.SlotForKey("k").CopyLogsAfter(0, 10).size();
 
   auto result = engine.MutateKey(
       "k",
       [](const cache::RedisObject* existing) {
-        test::Require(existing == nullptr,
-                      "expired object is not passed to mutator");
+        test::Require(existing == nullptr, "expired object is not passed to mutator");
         return cache::MutationResult{true, std::nullopt};
       },
       []() { return MakeRecord({"CUSTOMDEL", "k"}); }, now + 2);
 
   test::Require(!result.changed, "MutateKey delete expired key is unchanged");
-  const std::size_t after_logs =
-      engine.SlotForKey("k").CopyLogsAfter(0, 10).size();
-  test::Require(after_logs == before_logs,
-                "MutateKey delete expired key does not append binlog");
+  const std::size_t after_logs = engine.SlotForKey("k").CopyLogsAfter(0, 10).size();
+  test::Require(after_logs == before_logs, "MutateKey delete expired key does not append binlog");
 }

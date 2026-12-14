@@ -8,7 +8,7 @@
 
 namespace protocol {
 
-enum class ResponseType {
+enum class ResponseType : std::uint8_t {
   kSimpleString,
   kError,
   kInteger,
@@ -29,9 +29,7 @@ struct Response {
   static Response Error(std::string value) {
     return {ResponseType::kError, std::move(value), 0, {}};
   }
-  static Response Integer(std::int64_t value) {
-    return {ResponseType::kInteger, {}, value, {}};
-  }
+  static Response Integer(std::int64_t value) { return {ResponseType::kInteger, {}, value, {}}; }
   static Response BulkString(std::string value) {
     return {ResponseType::kBulkString, std::move(value), 0, {}};
   }

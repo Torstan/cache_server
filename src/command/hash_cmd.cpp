@@ -1,10 +1,9 @@
-#include "command/command_handlers.h"
-
 #include <cstdint>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "command/command_handlers.h"
 #include "command/command_util.h"
 #include "common/parse_utils.h"
 
@@ -28,35 +27,30 @@ protocol::Response ExecHashSet(CommandArgsView args, cache::CacheEngine& engine,
         }
         const std::size_t before = current->Size();
         cache::HashValue next =
-            args.size() == 4
-                ? current->SetView(args[2], args[3])
-                : current->SetBatchViews((args.size() - 2) / 2, [&](std::size_t i) {
-                    return std::pair{args[2 + 2 * i], args[3 + 2 * i]};
-                  });
+            args.size() == 4 ? current->SetView(args[2], args[3])
+                             : current->SetBatchViews((args.size() - 2) / 2, [&](std::size_t i) {
+                                 return std::pair{args[2 + 2 * i], args[3 + 2 * i]};
+                               });
         added = static_cast<std::int64_t>(next.Size() - before);
-        return {true, WithOptionalDeadline(cache::RedisObject::MakeHash(std::move(next)),
-                                           deadline_us)};
+        return {true,
+                WithOptionalDeadline(cache::RedisObject::MakeHash(std::move(next)), deadline_us)};
       },
       [&]() { return MakeRecord(args); }, now_us);
 
   if (wrong_type) return protocol::Response::Error(kWrongTypeError);
-  return return_ok ? protocol::Response::SimpleString("OK")
-                   : protocol::Response::Integer(added);
+  return return_ok ? protocol::Response::SimpleString("OK") : protocol::Response::Integer(added);
 }
 
 template <typename Emit>
 protocol::Response CollectHash(CommandArgsView args, cache::CacheEngine& engine,
-                               std::uint64_t now_us, std::size_t per_entry,
-                               Emit&& emit) {
+                               std::uint64_t now_us, std::size_t per_entry, Emit&& emit) {
   return ReadTyped<cache::RedisObjectType::kHash>(
-      engine, args[1], now_us, &cache::RedisObject::Hash,
-      [&](const cache::HashValue* hash) {
+      engine, args[1], now_us, &cache::RedisObject::Hash, [&](const cache::HashValue* hash) {
         std::vector<protocol::Response> values;
         if (hash) {
           values.reserve(hash->Size() * per_entry);
-          hash->ForEachView([&](std::string_view field, std::string_view value) {
-            emit(values, field, value);
-          });
+          hash->ForEachView(
+              [&](std::string_view field, std::string_view value) { emit(values, field, value); });
         }
         return protocol::Response::Array(std::move(values));
       });
@@ -77,11 +71,9 @@ protocol::Response ExecHMSet(CommandArgsView args, cache::CacheEngine& engine,
 protocol::Response ExecHGet(CommandArgsView args, cache::CacheEngine& engine,
                             std::uint64_t now_us) {
   return ReadTyped<cache::RedisObjectType::kHash>(
-      engine, args[1], now_us, &cache::RedisObject::Hash,
-      [&](const cache::HashValue* hash) {
+      engine, args[1], now_us, &cache::RedisObject::Hash, [&](const cache::HashValue* hash) {
         const auto found = hash ? hash->FindView(args[2]) : std::nullopt;
-        return found ? protocol::Response::BulkString(*found)
-                     : protocol::Response::NullBulk();
+        return found ? protocol::Response::BulkString(*found) : protocol::Response::NullBulk();
       });
 }
 
@@ -93,32 +85,29 @@ protocol::Response ExecHDel(CommandArgsView args, cache::CacheEngine& engine,
 
 protocol::Response ExecHExists(CommandArgsView args, cache::CacheEngine& engine,
                                std::uint64_t now_us) {
-  return CollectionContains<cache::RedisObjectType::kHash>(
-      args, engine, now_us, &cache::RedisObject::Hash);
+  return CollectionContains<cache::RedisObjectType::kHash>(args, engine, now_us,
+                                                           &cache::RedisObject::Hash);
 }
 
 protocol::Response ExecHLen(CommandArgsView args, cache::CacheEngine& engine,
                             std::uint64_t now_us) {
-  return CollectionSize<cache::RedisObjectType::kHash>(
-      args, engine, now_us, &cache::RedisObject::Hash);
+  return CollectionSize<cache::RedisObjectType::kHash>(args, engine, now_us,
+                                                       &cache::RedisObject::Hash);
 }
 
 protocol::Response ExecHStrLen(CommandArgsView args, cache::CacheEngine& engine,
                                std::uint64_t now_us) {
   return ReadTyped<cache::RedisObjectType::kHash>(
-      engine, args[1], now_us, &cache::RedisObject::Hash,
-      [&](const cache::HashValue* hash) {
+      engine, args[1], now_us, &cache::RedisObject::Hash, [&](const cache::HashValue* hash) {
         const auto found = hash ? hash->FindView(args[2]) : std::nullopt;
-        return protocol::Response::Integer(
-            found ? static_cast<std::int64_t>(found->size()) : 0);
+        return protocol::Response::Integer(found ? static_cast<std::int64_t>(found->size()) : 0);
       });
 }
 
 protocol::Response ExecHMGet(CommandArgsView args, cache::CacheEngine& engine,
                              std::uint64_t now_us) {
   return ReadTyped<cache::RedisObjectType::kHash>(
-      engine, args[1], now_us, &cache::RedisObject::Hash,
-      [&](const cache::HashValue* hash) {
+      engine, args[1], now_us, &cache::RedisObject::Hash, [&](const cache::HashValue* hash) {
         std::vector<protocol::Response> values;
         values.reserve(args.size() - 2);
         for (std::size_t i = 2; i < args.size(); ++i) {
@@ -188,13 +177,11 @@ protocol::Response ExecHIncrBy(CommandArgsView args, cache::CacheEngine& engine,
         const std::string encoded = std::to_string(result);
         return {true,
                 WithOptionalDeadline(
-                    cache::RedisObject::MakeHash(current->SetView(args[2], encoded)),
-                    deadline_us)};
+                    cache::RedisObject::MakeHash(current->SetView(args[2], encoded)), deadline_us)};
       },
       [&]() { return MakeRecord(args); }, now_us);
 
-  return error ? protocol::Response::Error(error)
-               : protocol::Response::Integer(result);
+  return error ? protocol::Response::Error(error) : protocol::Response::Integer(result);
 }
 
 }  // namespace command

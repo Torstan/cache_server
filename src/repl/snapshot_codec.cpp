@@ -29,8 +29,10 @@ void PackOrdered(const Collection& col, Collect&& collect, PackItem&& pack_item)
   items.reserve(col.Size());
   col.ForEachView([&](auto&&... args) { items.push_back(collect(args...)); });
   std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
-    if constexpr (std::is_same_v<Item, std::string_view>) return a < b;
-    else return a.first < b.first;
+    if constexpr (std::is_same_v<Item, std::string_view>)
+      return a < b;
+    else
+      return a.first < b.first;
   });
   for (const Item& item : items) pack_item(item);
 }
@@ -46,10 +48,18 @@ std::string EncodeSnapshotPayload(const cache::ObjectMap& map) {
     ++object_count;
     elements += 4;
     switch (object.Type()) {
-      case cache::RedisObjectType::kString: elements += 1; break;
-      case cache::RedisObjectType::kHash: elements += object.Hash()->Size() * 2; break;
-      case cache::RedisObjectType::kSet: elements += object.Set()->Size(); break;
-      case cache::RedisObjectType::kZSet: elements += object.ZSet()->Size() * 2; break;
+      case cache::RedisObjectType::kString:
+        elements += 1;
+        break;
+      case cache::RedisObjectType::kHash:
+        elements += object.Hash()->Size() * 2;
+        break;
+      case cache::RedisObjectType::kSet:
+        elements += object.Set()->Size();
+        break;
+      case cache::RedisObjectType::kZSet:
+        elements += object.ZSet()->Size() * 2;
+        break;
     }
   });
 
@@ -71,8 +81,7 @@ std::string EncodeSnapshotPayload(const cache::ObjectMap& map) {
         redis::PackBulkString("hash", &out);
         PackUintBulk(hash->Size() * 2, &out);
         PackOrdered<cache::HashValue, std::pair<std::string_view, std::string_view>>(
-            *hash,
-            [](std::string_view f, std::string_view v) { return std::pair{f, v}; },
+            *hash, [](std::string_view f, std::string_view v) { return std::pair{f, v}; },
             [&](const auto& item) {
               redis::PackBulkString(item.first, &out);
               redis::PackBulkString(item.second, &out);
@@ -93,8 +102,7 @@ std::string EncodeSnapshotPayload(const cache::ObjectMap& map) {
         redis::PackBulkString("zset", &out);
         PackUintBulk(zset->Size() * 2, &out);
         PackOrdered<cache::ZSetValue, std::pair<std::string_view, double>>(
-            *zset,
-            [](std::string_view m, double s) { return std::pair{m, s}; },
+            *zset, [](std::string_view m, double s) { return std::pair{m, s}; },
             [&](const auto& item) {
               redis::PackBulkString(item.first, &out);
               redis::PackBulkString(common::FormatDouble(item.second), &out);
@@ -108,8 +116,7 @@ std::string EncodeSnapshotPayload(const cache::ObjectMap& map) {
 
 std::optional<cache::ObjectMap> DecodeSnapshotPayload(std::string_view payload) {
   std::vector<std::string_view> elems;
-  const std::size_t max_elems =
-      std::max<std::size_t>(kMaxSnapshotElements, payload.size() / 6);
+  const std::size_t max_elems = std::max<std::size_t>(kMaxSnapshotElements, payload.size() / 6);
   const auto parsed =
       protocol::UnpackBulkArray(payload, &elems, redis::RespLimits{payload.size(), max_elems, 1});
   if (parsed.status != redis::RespStatus::kOk || parsed.consumed != payload.size() ||
@@ -128,8 +135,8 @@ std::optional<cache::ObjectMap> DecodeSnapshotPayload(std::string_view payload) 
     if (!common::ParseUint64(elems[index++], &deadline)) return std::nullopt;
     const std::string_view type = elems[index++];
     std::uint64_t field_count = 0;
-    if (!common::ParseUint64(elems[index++], &field_count) ||
-        field_count > elems.size() - index) {
+    const std::string_view field_count_sv = elems[index++];
+    if (!common::ParseUint64(field_count_sv, &field_count) || field_count > elems.size() - index) {
       return std::nullopt;
     }
     const std::string_view* fields = elems.data() + index;
@@ -142,9 +149,8 @@ std::optional<cache::ObjectMap> DecodeSnapshotPayload(std::string_view payload) 
     } else if (type == "hash") {
       if ((field_count % 2) != 0) return std::nullopt;
       object = cache::RedisObject::MakeHash(cache::HashValue::FromEntryViews(
-          static_cast<std::size_t>(field_count / 2), [&](std::size_t i) {
-            return std::pair{fields[2 * i], fields[2 * i + 1]};
-          }));
+          static_cast<std::size_t>(field_count / 2),
+          [&](std::size_t i) { return std::pair{fields[2 * i], fields[2 * i + 1]}; }));
     } else if (type == "set") {
       object = cache::RedisObject::MakeSet(cache::SetValue::FromKeyViews(
           static_cast<std::size_t>(field_count), [&](std::size_t i) { return fields[i]; }));

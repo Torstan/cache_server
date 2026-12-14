@@ -1,8 +1,8 @@
-#include "test_harness.h"
+#include "protocol/resp_codec.h"
 
 #include <limits>
 
-#include "protocol/resp_codec.h"
+#include "test_harness.h"
 
 using protocol::RespCodec;
 using protocol::Response;
@@ -75,8 +75,7 @@ CACHE_TEST(RespCodecDefaultLimitsAcceptRedisUnitBigPayload) {
   test::Require(parsed.has_value(), "big payload command parses");
   test::RequireEqual(parsed->args[0], "SET", "big payload command name");
   test::RequireEqual(parsed->args[1], "big", "big payload key");
-  test::Require(parsed->args[2].size() == payload.size(),
-                "big payload value length is preserved");
+  test::Require(parsed->args[2].size() == payload.size(), "big payload value length is preserved");
 }
 
 CACHE_TEST(RespCodecDefaultLimitsAcceptRedisUnitWideHashCommand) {
@@ -93,8 +92,7 @@ CACHE_TEST(RespCodecDefaultLimitsAcceptRedisUnitWideHashCommand) {
   auto parsed = codec.NextCommand();
   test::Require(parsed.has_value(), "wide hash command parses");
   test::RequireEqual(parsed->args[0], "HSET", "wide hash command name");
-  test::Require(parsed->args.size() == 258,
-                "wide hash command preserves every argument");
+  test::Require(parsed->args.size() == 258, "wide hash command preserves every argument");
 }
 
 CACHE_TEST(RespCodecParsesCommandAtArrayLimit) {
@@ -107,27 +105,24 @@ CACHE_TEST(RespCodecParsesCommandAtArrayLimit) {
   test::Require(codec.AppendBytes(command), "limit-sized command appends");
   auto parsed = codec.NextCommand();
   test::Require(parsed.has_value(), "limit-sized command parses");
-  test::Require(parsed->args.size() == 1024,
-                "array at configured limit preserves every argument");
+  test::Require(parsed->args.size() == 1024, "array at configured limit preserves every argument");
 }
 
 CACHE_TEST(RespCodecNextCommandViewsParsesPipelineAndTrailingPartial) {
   RespCodec codec;
   std::vector<std::string_view> views;
-  test::Require(
-      codec.AppendBytes("*2\r\n$3\r\nGET\r\n$1\r\na\r\n"
-                        "*3\r\n$3\r\nSET\r\n$1\r\nb\r\n$3\r\nxyz\r\n"
-                        "*2\r\n$3\r\nGET\r\n$2\r\n"),
-      "pipeline with trailing partial appends");
+  test::Require(codec.AppendBytes("*2\r\n$3\r\nGET\r\n$1\r\na\r\n"
+                                  "*3\r\n$3\r\nSET\r\n$1\r\nb\r\n$3\r\nxyz\r\n"
+                                  "*2\r\n$3\r\nGET\r\n$2\r\n"),
+                "pipeline with trailing partial appends");
 
   test::Require(codec.NextCommandViews(&views), "first view command parses");
   test::Require(views.size() == 2 && views[0] == "GET" && views[1] == "a",
                 "first view command args match");
 
   test::Require(codec.NextCommandViews(&views), "second view command parses");
-  test::Require(
-      views.size() == 3 && views[0] == "SET" && views[1] == "b" && views[2] == "xyz",
-      "second view command args match");
+  test::Require(views.size() == 3 && views[0] == "SET" && views[1] == "b" && views[2] == "xyz",
+                "second view command args match");
 
   test::Require(!codec.NextCommandViews(&views) && !codec.HasProtocolError(),
                 "trailing partial waits for more bytes");
@@ -208,8 +203,7 @@ CACHE_TEST(RespCodecRejectsInvalidBulkElementsAndTrailers) {
     RespCodec codec;
     std::vector<std::string_view> views;
     codec.AppendBytes("*0\r\n");
-    test::Require(codec.NextCommandViews(&views) && views.empty() &&
-                      !codec.HasProtocolError(),
+    test::Require(codec.NextCommandViews(&views) && views.empty() && !codec.HasProtocolError(),
                   "empty array parses cleanly");
   }
 }

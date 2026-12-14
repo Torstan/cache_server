@@ -25,8 +25,7 @@ struct BulkArrayResult {
 // by `input`. Optional `accept` runs once the first element arrives, before
 // sizing `out` to the full array.
 BulkArrayResult UnpackBulkArray(
-    std::string_view input, std::vector<std::string_view>* out,
-    redis::RespLimits limits,
+    std::string_view input, std::vector<std::string_view>* out, redis::RespLimits limits,
     const std::function<bool(std::string_view, std::size_t)>& accept = {});
 
 class RespCodec {
@@ -40,9 +39,8 @@ class RespCodec {
       const std::function<bool(std::string_view, std::size_t)>& accept = {});
   // Parses one command into zero-copy views backed by the codec's internal stream.
   // Views remain valid until the next AppendBytes(), Compact(), or NextCommand() call.
-  bool NextCommandViews(
-      std::vector<std::string_view>* args_out,
-      const std::function<bool(std::string_view, std::size_t)>& accept = {});
+  bool NextCommandViews(std::vector<std::string_view>* args_out,
+                        const std::function<bool(std::string_view, std::size_t)>& accept = {});
   void Compact();
   bool HasProtocolError() const { return protocol_error_; }
   const std::string& ProtocolError() const { return protocol_error_text_; }

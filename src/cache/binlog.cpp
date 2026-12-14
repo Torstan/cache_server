@@ -18,14 +18,12 @@ void BinlogBuffer::Append(BinlogRecord record) {
   records_.push_back(std::move(record));
 }
 
-std::vector<BinlogRecord> BinlogBuffer::CopyAfter(std::uint64_t seq,
-                                                  std::size_t limit,
+std::vector<BinlogRecord> BinlogBuffer::CopyAfter(std::uint64_t seq, std::size_t limit,
                                                   std::size_t max_bytes) const {
   std::vector<BinlogRecord> result;
   if (limit == 0) return result;
-  auto it = std::upper_bound(
-      records_.begin(), records_.end(), seq,
-      [](std::uint64_t s, const BinlogRecord& r) { return s < r.seq; });
+  auto it = std::upper_bound(records_.begin(), records_.end(), seq,
+                             [](std::uint64_t s, const BinlogRecord& r) { return s < r.seq; });
   result.reserve(std::min<std::size_t>(limit, static_cast<std::size_t>(records_.end() - it)));
   std::size_t copied_bytes = 0;
   for (; it != records_.end(); ++it) {

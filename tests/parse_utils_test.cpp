@@ -1,9 +1,10 @@
-#include "test_harness.h"
 #include "common/parse_utils.h"
 
 #include <cmath>
 #include <cstdint>
 #include <string>
+
+#include "test_harness.h"
 
 CACHE_TEST(ParseInt64Valid) {
   std::int64_t v = 0;
@@ -45,7 +46,7 @@ CACHE_TEST(ParseFiniteDoubleInvalid) {
 }
 
 CACHE_TEST(ToUpperAscii) {
-  test::RequireEqual(common::ToUpperAscii("hello"), std::string("HELLO"), "lower");
-  test::RequireEqual(common::ToUpperAscii("WORLD"), std::string("WORLD"), "upper");
-  test::RequireEqual(common::ToUpperAscii("set123"), std::string("SET123"), "mixed");
+  test::RequireEqual(common::ToUpperAscii("hello"), "HELLO", "lower");
+  test::RequireEqual(common::ToUpperAscii("WORLD"), "WORLD", "upper");
+  test::RequireEqual(common::ToUpperAscii("set123"), "SET123", "mixed");
 }

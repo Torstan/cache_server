@@ -15,12 +15,11 @@ SlaveReplicator::SlaveReplicator(cache::CacheEngine* engine)
   if (engine_) engine_->DisableBinlog();
 }
 
-bool SlaveReplicator::EnqueueFrame(Frame frame) {
+bool SlaveReplicator::EnqueueFrame(const Frame& frame) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!engine_) return false;
   if (frame.subcmd == Subcmd::kBegin) {
-    if (frame.session_id.empty() ||
-        (!frame.reset && frame.session_id != session_id_)) return false;
+    if (frame.session_id.empty() || (!frame.reset && frame.session_id != session_id_)) return false;
     if (frame.reset) {
       for (std::size_t slot = 0; slot < slots_.size(); ++slot) {
         slots_[slot] = {};
@@ -36,14 +35,16 @@ bool SlaveReplicator::EnqueueFrame(Frame frame) {
       if (item.first >= slots_.size()) return false;
       auto& state = slots_[item.first];
       if (!state.need_snapshot) {
-        state.state = state.applied_seq >= item.second ? SlotState::kOnline : SlotState::kCatchingUp;
+        state.state =
+            state.applied_seq >= item.second ? SlotState::kOnline : SlotState::kCatchingUp;
       }
     }
     return true;
   }
   if (frame.slot_id >= slots_.size()) return false;
   if (frame.subcmd == Subcmd::kSnapshot) return ApplySnapshot(frame);
-  if (frame.subcmd == Subcmd::kLog) return ApplyLog(frame.slot_id, frame.record, common::NowMicros());
+  if (frame.subcmd == Subcmd::kLog)
+    return ApplyLog(frame.slot_id, frame.record, common::NowMicros());
   return false;
 }
 
@@ -64,11 +65,11 @@ bool SlaveReplicator::ApplyLog(std::size_t slot, const cache::BinlogRecord& reco
   return true;
 }
 
-bool SlaveReplicator::ApplyRecord(const cache::BinlogRecord& record,
-                                  std::uint64_t now, std::size_t slot) {
-  if (!engine_ || record.args.size() < 2 ||
-      common::SlotForKey(record.args[1]) != slot ||
-      !dispatcher_.IsWriteCommand(record.args[0])) return false;
+bool SlaveReplicator::ApplyRecord(const cache::BinlogRecord& record, std::uint64_t now,
+                                  std::size_t slot) {
+  if (!engine_ || record.args.size() < 2 || common::SlotForKey(record.args[1]) != slot ||
+      !dispatcher_.IsWriteCommand(record.args[0]))
+    return false;
   // The primary emits one DEL per key; replay must never write another slot.
   if (common::ToUpperAscii(record.args[0]) == "DEL") {
     if (record.args.size() != 2) return false;
@@ -77,8 +78,8 @@ bool SlaveReplicator::ApplyRecord(const cache::BinlogRecord& record,
     engine_->Del(record.args[1], 0);
     return true;
   }
-  auto result = dispatcher_.Execute(record.args, *engine_,
-                 record.written_at_us ? record.written_at_us : now);
+  auto result =
+      dispatcher_.Execute(record.args, *engine_, record.written_at_us ? record.written_at_us : now);
   if (result.type == protocol::ResponseType::kError) return false;
   if (record.written_at_us) {
     engine_->SlotById(slot).SetReplicaDeadline(record.args[1], record.deadline_us);
@@ -90,9 +91,10 @@ bool SlaveReplicator::ApplySnapshot(const Frame& frame) {
   auto& state = slots_[frame.slot_id];
   auto map = DecodeSnapshotPayload(frame.snapshot_payload);
   bool valid = map.has_value();
-  if (map) map->ForEach([&](const cache::PackedString& key, const cache::RedisObject&) {
-    if (common::SlotForKey(key.View()) != frame.slot_id) valid = false;
-  });
+  if (map)
+    map->ForEach([&](const cache::PackedString& key, const cache::RedisObject&) {
+      if (common::SlotForKey(key.View()) != frame.slot_id) valid = false;
+    });
   if (!valid) {
     state.state = SlotState::kOffline;
     state.need_snapshot = true;
@@ -107,12 +109,11 @@ bool SlaveReplicator::ApplySnapshot(const Frame& frame) {
 
 protocol::Response SlaveReplicator::ExecuteRead(const std::vector<std::string>& args,
                                                 std::uint64_t now, bool enabled) {
-  return ExecuteReadViews(std::vector<std::string_view>(args.begin(), args.end()),
-                          now, enabled);
+  return ExecuteReadViews(std::vector<std::string_view>(args.begin(), args.end()), now, enabled);
 }
 
-protocol::Response SlaveReplicator::ExecuteReadViews(
-    const std::vector<std::string_view>& args, std::uint64_t now, bool enabled) {
+protocol::Response SlaveReplicator::ExecuteReadViews(const std::vector<std::string_view>& args,
+                                                     std::uint64_t now, bool enabled) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!engine_) return protocol::Response::Error("TRYAGAIN replica is unavailable");
   if (!enabled) {
@@ -140,7 +141,7 @@ std::vector<std::pair<std::size_t, std::uint64_t>> SlaveReplicator::Positions() 
   positions.reserve(slots_.size());
   for (std::size_t i = 0; i < slots_.size(); ++i) {
     positions.emplace_back(i, slots_[i].need_snapshot ? std::numeric_limits<std::uint64_t>::max()
-                                                     : slots_[i].applied_seq);
+                                                      : slots_[i].applied_seq);
   }
   return positions;
 }

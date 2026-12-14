@@ -26,8 +26,7 @@ class AdaptiveCoalescer {
   // `tick_elapsed_us` is the full tick-to-tick period (including any prior
   // coalesce sleep) so low-rate open-loop traffic cannot self-latch.
   std::uint32_t OnTick(std::size_t active_connections, std::uint32_t io_events,
-                       std::uint32_t commands,
-                       std::uint64_t tick_elapsed_us) noexcept {
+                       std::uint32_t commands, std::uint64_t tick_elapsed_us) noexcept {
     if (active_connections < kMinActiveConnections || io_events == 0) {
       Reset();
       return 0;
@@ -42,8 +41,8 @@ class AdaptiveCoalescer {
       ++active_streak_;
       return 0;
     }
-    const std::uint32_t target_batch = static_cast<std::uint32_t>(
-        std::min<std::size_t>(active_connections, kMaxTargetBatch));
+    const std::uint32_t target_batch =
+        static_cast<std::uint32_t>(std::min<std::size_t>(active_connections, kMaxTargetBatch));
     if (io_events >= target_batch) {
       coalesce_us_ = coalesce_us_ > kStepUs ? coalesce_us_ - kStepUs : 0;
     } else if (io_events * 2 < target_batch) {

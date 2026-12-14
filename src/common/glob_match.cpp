@@ -8,12 +8,11 @@ namespace common {
 namespace {
 
 bool ParseClassAtom(std::string_view pattern, std::size_t first_member_index,
-                    std::size_t* pattern_index, unsigned char* atom,
-                    bool* escaped, bool allow_closing_bracket) {
+                    std::size_t* pattern_index, unsigned char* atom, bool* escaped,
+                    bool allow_closing_bracket) {
   std::size_t index = *pattern_index;
   if (index >= pattern.size() ||
-      (pattern[index] == ']' && index != first_member_index &&
-       !allow_closing_bracket)) {
+      (pattern[index] == ']' && index != first_member_index && !allow_closing_bracket)) {
     return false;
   }
 
@@ -27,8 +26,7 @@ bool ParseClassAtom(std::string_view pattern, std::size_t first_member_index,
   return true;
 }
 
-bool MatchClass(std::string_view pattern, std::size_t* pattern_index,
-                unsigned char value) {
+bool MatchClass(std::string_view pattern, std::size_t* pattern_index, unsigned char value) {
   std::size_t index = *pattern_index;
   bool negate = false;
   if (index < pattern.size() && pattern[index] == '^') {
@@ -48,18 +46,16 @@ bool MatchClass(std::string_view pattern, std::size_t* pattern_index,
 
     unsigned char first = 0;
     bool first_escaped = false;
-    if (!ParseClassAtom(pattern, first_member_index, &index, &first,
-                        &first_escaped, false)) {
+    if (!ParseClassAtom(pattern, first_member_index, &index, &first, &first_escaped, false)) {
       break;
     }
 
-    if (!first_escaped && index + 1 < pattern.size() &&
-        pattern[index] == '-') {
+    if (!first_escaped && index + 1 < pattern.size() && pattern[index] == '-') {
       std::size_t range_end_index = index + 1;
       unsigned char last = 0;
       bool last_escaped = false;
-      if (ParseClassAtom(pattern, first_member_index, &range_end_index, &last,
-                         &last_escaped, true)) {
+      if (ParseClassAtom(pattern, first_member_index, &range_end_index, &last, &last_escaped,
+                         true)) {
         if (first > last) {
           std::swap(first, last);
         }
@@ -87,8 +83,7 @@ bool MatchClass(std::string_view pattern, std::size_t* pattern_index,
   return negate ? !matched : matched;
 }
 
-bool MatchOne(std::string_view pattern, std::size_t* pattern_index,
-              unsigned char value) {
+bool MatchOne(std::string_view pattern, std::size_t* pattern_index, unsigned char value) {
   const char token = pattern[*pattern_index];
   if (token == '*') {
     return false;
@@ -141,8 +136,7 @@ bool GlobMatch(std::string_view pattern, std::string_view value) {
 
     if (pattern_index < pattern.size()) {
       std::size_t next_pattern_index = pattern_index;
-      if (MatchOne(pattern, &next_pattern_index,
-                   static_cast<unsigned char>(value[value_index]))) {
+      if (MatchOne(pattern, &next_pattern_index, static_cast<unsigned char>(value[value_index]))) {
         pattern_index = next_pattern_index;
         ++value_index;
         continue;

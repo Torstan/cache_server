@@ -1,5 +1,3 @@
-#include "command/command_handlers.h"
-
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -7,6 +5,7 @@
 #include <utility>
 #include <vector>
 
+#include "command/command_handlers.h"
 #include "command/command_util.h"
 #include "common/parse_utils.h"
 
@@ -53,8 +52,7 @@ const char* ComputeDeadline(std::string_view option, std::string_view amount_tex
   return nullptr;
 }
 
-const char* ParseSetOptions(CommandArgsView args, std::uint64_t now_us,
-                            SetOptions* options) {
+const char* ParseSetOptions(CommandArgsView args, std::uint64_t now_us, SetOptions* options) {
   bool has_expiration = false;
   for (std::size_t i = 3; i < args.size(); ++i) {
     const std::string opt = common::ToUpperAscii(args[i]);
@@ -80,10 +78,8 @@ const char* ParseSetOptions(CommandArgsView args, std::uint64_t now_us,
   return (options->nx && options->get) ? kSyntaxError : nullptr;
 }
 
-protocol::Response ExecIntegerMutation(CommandArgsView args,
-                                       cache::CacheEngine& engine,
-                                       std::uint64_t now_us,
-                                       std::int64_t operand, bool subtract) {
+protocol::Response ExecIntegerMutation(CommandArgsView args, cache::CacheEngine& engine,
+                                       std::uint64_t now_us, std::int64_t operand, bool subtract) {
   const char* error = nullptr;
   std::int64_t next_value = 0;
 
@@ -110,20 +106,16 @@ protocol::Response ExecIntegerMutation(CommandArgsView args,
           error = kOverflowError;
           return {false, std::nullopt};
         }
-        return {true,
-                WithOptionalDeadline(
-                    cache::RedisObject::MakeString(std::to_string(next_value)),
-                    deadline_us)};
+        return {true, WithOptionalDeadline(
+                          cache::RedisObject::MakeString(std::to_string(next_value)), deadline_us)};
       },
       [&]() { return MakeRecord(args); }, now_us);
 
-  return error ? protocol::Response::Error(error)
-               : protocol::Response::Integer(next_value);
+  return error ? protocol::Response::Error(error) : protocol::Response::Integer(next_value);
 }
 
-protocol::Response ApplySet(CommandArgsView args, cache::CacheEngine& engine,
-                            std::uint64_t now_us, const SetOptions& options,
-                            bool integer_reply) {
+protocol::Response ApplySet(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                            const SetOptions& options, bool integer_reply) {
   bool wrong_type = false;
   bool wrote = false;
   std::optional<std::string> old_value;
@@ -144,12 +136,10 @@ protocol::Response ApplySet(CommandArgsView args, cache::CacheEngine& engine,
           return {false, std::nullopt};
         }
         const std::uint64_t deadline =
-            options.deadline_us != 0
-                ? options.deadline_us
-                : (options.keep_ttl && exists ? existing->DeadlineUs() : 0);
+            options.deadline_us != 0 ? options.deadline_us
+                                     : (options.keep_ttl && exists ? existing->DeadlineUs() : 0);
         wrote = true;
-        return {true,
-                WithOptionalDeadline(cache::RedisObject::MakeString(args[2]), deadline)};
+        return {true, WithOptionalDeadline(cache::RedisObject::MakeString(args[2]), deadline)};
       },
       [&]() { return MakeRecord(args); }, now_us);
 
@@ -164,8 +154,7 @@ protocol::Response ApplySet(CommandArgsView args, cache::CacheEngine& engine,
 
 }  // namespace
 
-protocol::Response ExecSet(CommandArgsView args, cache::CacheEngine& engine,
-                           std::uint64_t now_us) {
+protocol::Response ExecSet(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us) {
   SetOptions options;
   if (const char* error = ParseSetOptions(args, now_us, &options)) {
     return protocol::Response::Error(error);
@@ -173,8 +162,7 @@ protocol::Response ExecSet(CommandArgsView args, cache::CacheEngine& engine,
   return ApplySet(args, engine, now_us, options, false);
 }
 
-protocol::Response ExecGet(CommandArgsView args, cache::CacheEngine& engine,
-                           std::uint64_t now_us) {
+protocol::Response ExecGet(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us) {
   return ReadTyped<cache::RedisObjectType::kString>(
       engine, args[1], now_us, &cache::RedisObject::StringValue,
       [](const cache::PackedString* value) {
@@ -216,8 +204,7 @@ protocol::Response ExecStrLen(CommandArgsView args, cache::CacheEngine& engine,
   return ReadTyped<cache::RedisObjectType::kString>(
       engine, args[1], now_us, &cache::RedisObject::StringValue,
       [](const cache::PackedString* value) {
-        return protocol::Response::Integer(
-            value ? static_cast<std::int64_t>(value->Size()) : 0);
+        return protocol::Response::Integer(value ? static_cast<std::int64_t>(value->Size()) : 0);
       });
 }
 
@@ -242,8 +229,7 @@ protocol::Response ExecAppend(CommandArgsView args, cache::CacheEngine& engine,
         }
         next.append(args[2]);
         length = static_cast<std::int64_t>(next.size());
-        return {true,
-                WithOptionalDeadline(cache::RedisObject::MakeString(next), deadline_us)};
+        return {true, WithOptionalDeadline(cache::RedisObject::MakeString(next), deadline_us)};
       },
       [&]() { return MakeRecord(args); }, now_us);
 

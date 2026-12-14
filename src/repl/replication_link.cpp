@@ -1,11 +1,11 @@
 #include "repl/replication_link.h"
 
-#include <cerrno>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -39,7 +39,9 @@ bool PollReplicaOnce(const std::string& master_host, std::uint16_t master_port,
   if (sock.fd < 0) return false;
 
   const int flags = fcntl(sock.fd, F_GETFL, 0);
-  if (flags < 0 || fcntl(sock.fd, F_SETFL, flags | O_NONBLOCK) != 0) return false;
+  const int nonblock_flags =
+      static_cast<int>(static_cast<unsigned int>(flags) | static_cast<unsigned int>(O_NONBLOCK));
+  if (flags < 0 || fcntl(sock.fd, F_SETFL, nonblock_flags) != 0) return false;
 
   if (connect(sock.fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
     if (errno != EINPROGRESS && errno != EINTR) return false;
@@ -50,16 +52,15 @@ bool PollReplicaOnce(const std::string& master_host, std::uint16_t master_port,
     } while (prc < 0 && errno == EINTR);
     int error = 0;
     socklen_t error_size = sizeof(error);
-    if (prc <= 0 ||
-        getsockopt(sock.fd, SOL_SOCKET, SO_ERROR, &error, &error_size) != 0 ||
+    if (prc <= 0 || getsockopt(sock.fd, SOL_SOCKET, SO_ERROR, &error, &error_size) != 0 ||
         error != 0) {
       return false;
     }
   }
   if (fcntl(sock.fd, F_SETFL, flags) != 0) return false;
 
-  const std::string hello = EncodeFrame(Frame::Hello(
-      replica_id, kProtocolVersion, slave->CurrentSessionId(), slave->Positions()));
+  const std::string hello = EncodeFrame(
+      Frame::Hello(replica_id, kProtocolVersion, slave->CurrentSessionId(), slave->Positions()));
   timeval timeout{5, 0};
   setsockopt(sock.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
   setsockopt(sock.fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
@@ -71,8 +72,7 @@ bool PollReplicaOnce(const std::string& master_host, std::uint16_t master_port,
   }
 
   constexpr std::size_t kMaxReplStreamBytes = 256 * 1024 * 1024;
-  protocol::RespCodec codec(kMaxReplStreamBytes, kMaxReplStreamBytes,
-                            kMaxReplStreamBytes / 6);
+  protocol::RespCodec codec(kMaxReplStreamBytes, kMaxReplStreamBytes, kMaxReplStreamBytes / 6);
   char buffer[64 * 1024];
   std::vector<std::string_view> args;
   bool started = false;
@@ -91,7 +91,7 @@ bool PollReplicaOnce(const std::string& master_host, std::uint16_t master_port,
       }
       started = true;
       const bool done = frame->subcmd == Subcmd::kDone;
-      if (!slave->EnqueueFrame(std::move(*frame))) return false;
+      if (!slave->EnqueueFrame(*frame)) return false;
       if (done) return true;
     }
     if (codec.HasProtocolError()) return false;

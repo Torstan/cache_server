@@ -13,8 +13,7 @@ constexpr std::uint64_t kMicrosPerSecond = 1'000'000ULL;
 std::uint64_t SaturatingDeadlineUs(std::uint64_t now_us, std::int64_t seconds) {
   constexpr std::uint64_t kMax = std::numeric_limits<std::uint64_t>::max();
   const std::uint64_t sec_u = static_cast<std::uint64_t>(seconds);
-  const std::uint64_t ttl_us =
-      sec_u > kMax / kMicrosPerSecond ? kMax : sec_u * kMicrosPerSecond;
+  const std::uint64_t ttl_us = sec_u > kMax / kMicrosPerSecond ? kMax : sec_u * kMicrosPerSecond;
   return ttl_us > kMax - now_us ? kMax : now_us + ttl_us;
 }
 
@@ -26,8 +25,7 @@ ObjectMap HashSlot::SnapshotMap() const {
 }
 
 std::uint64_t HashSlot::CommitUnlocked(ObjectMap next_map, BinlogRecord record,
-                                       std::uint64_t now_us,
-                                       std::uint64_t deadline_us) {
+                                       std::uint64_t now_us, std::uint64_t deadline_us) {
   const std::uint64_t next_seq = slot_seq_ + 1;
   if (log_writes_) {
     record.seq = next_seq;
@@ -44,8 +42,7 @@ std::uint64_t HashSlot::CommitUnlocked(ObjectMap next_map, BinlogRecord record,
   return next_seq;
 }
 
-std::optional<RedisObject> HashSlot::Get(std::string_view key,
-                                         std::uint64_t now_us) const {
+std::optional<RedisObject> HashSlot::Get(std::string_view key, std::uint64_t now_us) const {
   std::lock_guard<std::mutex> value_lock(value_mutex_);
   const RedisObject* found = redis_obj_map_.FindAs(key);
   if (found == nullptr || found->IsExpired(now_us)) return std::nullopt;
@@ -54,8 +51,7 @@ std::optional<RedisObject> HashSlot::Get(std::string_view key,
 
 void HashSlot::ForEachLiveObject(
     std::uint64_t now_us,
-    const std::function<void(const PackedString&, const RedisObject&)>& visitor)
-    const {
+    const std::function<void(const PackedString&, const RedisObject&)>& visitor) const {
   SnapshotMap().ForEach([&](const PackedString& key, const RedisObject& object) {
     if (!object.IsExpired(now_us)) visitor(key, object);
   });
@@ -64,9 +60,7 @@ void HashSlot::ForEachLiveObject(
 WriteResult HashSlot::Del(std::string_view key, std::uint64_t now_us) {
   return MutateKey(
       key,
-      [](const RedisObject* live) -> MutationResult {
-        return {live != nullptr, std::nullopt};
-      },
+      [](const RedisObject* live) -> MutationResult { return {live != nullptr, std::nullopt}; },
       [key]() { return BinlogRecord{0, {"DEL", std::string(key)}, 0, 0}; }, now_us);
 }
 
@@ -99,8 +93,7 @@ std::size_t HashSlot::DeleteExpired(std::size_t max_keys, std::uint64_t now_us) 
   return deleted;
 }
 
-bool HashSlot::Expire(std::string_view key, std::int64_t seconds,
-                      std::uint64_t now_us) {
+bool HashSlot::Expire(std::string_view key, std::int64_t seconds, std::uint64_t now_us) {
   if (seconds <= 0) return Del(key, now_us).changed;
   const std::uint64_t deadline_us = SaturatingDeadlineUs(now_us, seconds);
   return MutateKey(
@@ -110,8 +103,7 @@ bool HashSlot::Expire(std::string_view key, std::int64_t seconds,
                return {true, live->WithDeadline(deadline_us)};
              },
              [key, seconds]() {
-               return BinlogRecord{
-                   0, {"EXPIRE", std::string(key), std::to_string(seconds)}, 0, 0};
+               return BinlogRecord{0, {"EXPIRE", std::string(key), std::to_string(seconds)}, 0, 0};
              },
              now_us)
       .changed;
@@ -146,8 +138,7 @@ void HashSlot::MarkReplicaAppliedSeq(std::uint64_t seq) {
   if (seq > published_seq_) published_seq_ = seq;
 }
 
-std::vector<BinlogRecord> HashSlot::CopyLogsAfter(std::uint64_t seq,
-                                                  std::size_t limit,
+std::vector<BinlogRecord> HashSlot::CopyLogsAfter(std::uint64_t seq, std::size_t limit,
                                                   std::size_t max_bytes) const {
   std::lock_guard<std::mutex> write_lock(write_mutex_);
   return binlog_buffer_.CopyAfter(seq, limit, max_bytes);

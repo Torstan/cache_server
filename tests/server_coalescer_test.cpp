@@ -1,6 +1,5 @@
-#include "test_harness.h"
-
 #include "net/adaptive_coalescer.h"
+#include "test_harness.h"
 
 using net::AdaptiveCoalescer;
 
@@ -21,18 +20,15 @@ CACHE_TEST(AdaptiveCoalescerSkipsOpenLoopLowRateAndPipelinedTraffic) {
   AdaptiveCoalescer c;
   // Simulate B5 40k QPS on 4w (10k/worker => ~100 us per single read).
   for (int i = 0; i < 8; ++i) {
-    test::Require(c.OnTick(25, 1, 1, 100) == 0,
-                  "open-loop 10k/worker stays zero");
+    test::Require(c.OnTick(25, 1, 1, 100) == 0, "open-loop 10k/worker stays zero");
   }
   // Simulate B5 40k QPS on 2w (20k/worker => ~50 us per single read).
   for (int i = 0; i < 8; ++i) {
-    test::Require(c.OnTick(50, 1, 1, 50) == 0,
-                  "open-loop 20k/worker stays zero");
+    test::Require(c.OnTick(50, 1, 1, 50) == 0, "open-loop 20k/worker stays zero");
   }
   // Simulate B2 d64 pipelined reads (64 commands per single read event).
   for (int i = 0; i < 8; ++i) {
-    test::Require(c.OnTick(12, 1, 64, 15) == 0,
-                  "pipelined traffic stays zero");
+    test::Require(c.OnTick(12, 1, 64, 15) == 0, "pipelined traffic stays zero");
   }
 }
 
@@ -74,13 +70,10 @@ CACHE_TEST(AdaptiveCoalescerRampsUpHoldsAndBacksOffWithHysteresis) {
                 "re-engages when small batches return while streak is warm");
   test::Require(c.OnTick(25, 2, 2, 100) == 0,
                 "low full-period arrival rate unlatches window immediately");
-  test::Require(c.OnTick(25, 2, 2, 20) == 0,
-                "streak was cleared by low-rate reset");
+  test::Require(c.OnTick(25, 2, 2, 20) == 0, "streak was cleared by low-rate reset");
   test::Require(c.OnTick(25, 2, 2, 20) == 0, "warmup tick 2 after reset");
   test::Require(c.OnTick(25, 2, 2, 20) == AdaptiveCoalescer::kMinCoalesceUs,
                 "re-engages after two busy ticks");
-  test::Require(c.OnTick(25, 2, 128, 20) == 0,
-                "pipelined batch resets window immediately");
-  test::Require(c.OnTick(25, 2, 2, 20) == 0,
-                "streak was cleared by pipeline reset");
+  test::Require(c.OnTick(25, 2, 128, 20) == 0, "pipelined batch resets window immediately");
+  test::Require(c.OnTick(25, 2, 2, 20) == 0, "streak was cleared by pipeline reset");
 }

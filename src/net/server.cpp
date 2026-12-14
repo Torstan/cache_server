@@ -44,13 +44,13 @@
 namespace net {
 namespace {
 
-using co::Coroutine;
-using co::FdWatcher;
-using co::ThreadWorker;
 using co::co_create;
 using co::co_poll;
 using co::co_resume;
 using co::co_yield_ct;
+using co::Coroutine;
+using co::FdWatcher;
+using co::ThreadWorker;
 
 constexpr std::size_t kPendingFdLimit = 4096;
 constexpr std::size_t kClientMaxArrayElements = 1024;
@@ -81,8 +81,7 @@ ssize_t RawWrite(int fd, const void* buf, std::size_t len) {
 }
 
 bool IsCacheReplCommand(const std::vector<std::string_view>& args) {
-  return !args.empty() && args[0].size() == 10 &&
-         common::ToUpperAscii(args[0]) == "CACHE.REPL";
+  return !args.empty() && args[0].size() == 10 && common::ToUpperAscii(args[0]) == "CACHE.REPL";
 }
 
 struct Task {
@@ -93,8 +92,7 @@ struct Task {
 class Worker {
  public:
   Worker(int worker_id, const ServerConfig* config, cache::CacheEngine* engine,
-         const command::CommandDispatcher* dispatcher,
-         repl::SlaveReplicator* slave_replicator,
+         const command::CommandDispatcher* dispatcher, repl::SlaveReplicator* slave_replicator,
          repl::MasterReplicator* master_replicator)
       : worker_id_(worker_id),
         config_(config),
@@ -157,8 +155,7 @@ class Worker {
   void MaybeCoalesce() {
     const std::uint32_t events = std::exchange(tick_io_events_, 0);
     const std::uint32_t commands = std::exchange(tick_commands_, 0);
-    if (events == 0 ||
-        active_connections_ < AdaptiveCoalescer::kMinActiveConnections) {
+    if (events == 0 || active_connections_ < AdaptiveCoalescer::kMinActiveConnections) {
       coalescer_.Reset();
       has_last_tick_ = false;
       return;
@@ -207,8 +204,7 @@ class Worker {
     std::size_t written = 0;
     int timeouts = 0;
     while (written < bytes.size()) {
-      const ssize_t ret =
-          RawWrite(fd, bytes.data() + written, bytes.size() - written);
+      const ssize_t ret = RawWrite(fd, bytes.data() + written, bytes.size() - written);
       if (ret > 0) {
         written += static_cast<std::size_t>(ret);
         timeouts = 0;
@@ -226,7 +222,10 @@ class Worker {
           if (++timeouts >= kWritePollMaxTimeouts) return false;
           continue;
         }
-        if ((revents & (POLLERR | POLLNVAL)) != 0) return false;
+        if ((static_cast<unsigned short>(revents) &
+             static_cast<unsigned short>(POLLERR | POLLNVAL)) != 0) {
+          return false;
+        }
         continue;
       }
       return false;
@@ -243,11 +242,9 @@ class Worker {
     if (out->capacity() > kMaxRetainedOutBufferBytes) std::string().swap(*out);
   }
 
-  bool ProcessInput(Task* task, protocol::RespCodec* codec,
-                    std::vector<std::string_view>* args, std::string* out,
-                    FdWatcher* watcher) {
-    const bool repl_master =
-        master_replicator_ && config_ && config_->role == ServerRole::kMaster;
+  bool ProcessInput(Task* task, protocol::RespCodec* codec, std::vector<std::string_view>* args,
+                    std::string* out, FdWatcher* watcher) {
+    const bool repl_master = master_replicator_ && config_ && config_->role == ServerRole::kMaster;
     std::function<bool(std::string_view, std::size_t)> accept;
     if (repl_master) {
       accept = [](std::string_view name, std::size_t count) {
@@ -264,8 +261,8 @@ class Worker {
       if (repl_master && IsCacheReplCommand(*args)) {
         auto frame = repl::DecodeFrame(*args);
         if (!frame || frame->subcmd != repl::Subcmd::kHello) {
-          protocol::PackResponse(
-              protocol::Response::Error("ERR invalid repl frame or version"), out);
+          protocol::PackResponse(protocol::Response::Error("ERR invalid repl frame or version"),
+                                 out);
           continue;
         }
         auto frames = master_replicator_->Poll(*frame, 4096);
@@ -277,23 +274,20 @@ class Worker {
         return false;
       }
       if (config_ && config_->role == ServerRole::kReplica) {
-        auto response =
-            slave_replicator_
-                ? slave_replicator_->ExecuteReadViews(
-                      *args, common::NowMicros(), config_->replica_reads)
-                : protocol::Response::Error("TRYAGAIN replica is unavailable");
+        auto response = slave_replicator_
+                            ? slave_replicator_->ExecuteReadViews(*args, common::NowMicros(),
+                                                                  config_->replica_reads)
+                            : protocol::Response::Error("TRYAGAIN replica is unavailable");
         protocol::PackResponse(response, out);
         continue;
       }
-      protocol::PackResponse(
-          dispatcher_->Execute(*args, *engine_, common::NowMicros()), out);
+      protocol::PackResponse(dispatcher_->Execute(*args, *engine_, common::NowMicros()), out);
     }
     if (!codec->HasProtocolError()) {
       codec->Compact();
       return true;
     }
-    protocol::PackResponse(
-        protocol::Response::Error("ERR " + codec->ProtocolError()), out);
+    protocol::PackResponse(protocol::Response::Error("ERR " + codec->ProtocolError()), out);
     WriteAll(task->fd, watcher, *out);
     return false;
   }
@@ -310,9 +304,8 @@ class Worker {
         continue;
       }
 
-      const bool repl_listener =
-          config_ != nullptr && config_->role == ServerRole::kMaster &&
-          master_replicator_ != nullptr;
+      const bool repl_listener = config_ != nullptr && config_->role == ServerRole::kMaster &&
+                                 master_replicator_ != nullptr;
       protocol::RespCodec codec(
           64 * 1024 * 1024, 64 * 1024 * 1024,
           repl_listener ? kReplicationMaxArrayElements : kClientMaxArrayElements);
@@ -338,11 +331,9 @@ class Worker {
           ++tick_io_events_;
 #endif
           const bool filled = static_cast<std::size_t>(ret) == sizeof(buffer);
-          if (!codec.AppendBytes(
-                  std::string_view(buffer, static_cast<std::size_t>(ret)))) {
+          if (!codec.AppendBytes(std::string_view(buffer, static_cast<std::size_t>(ret)))) {
             out.clear();
-            protocol::PackResponse(
-                protocol::Response::Error("ERR " + codec.ProtocolError()), &out);
+            protocol::PackResponse(protocol::Response::Error("ERR " + codec.ProtocolError()), &out);
             WriteAll(task->fd, &watcher, out);
             CloseTask(task, &watcher);
             break;
@@ -376,8 +367,7 @@ class Worker {
   }
 
   void ReapFds() {
-    const std::size_t available =
-        idle_tasks_.size() + (max_coroutines_ - created_coroutines_);
+    const std::size_t available = idle_tasks_.size() + (max_coroutines_ - created_coroutines_);
     if (available == 0 || !has_pending_fds_.load(std::memory_order_acquire)) {
       return;
     }
@@ -475,8 +465,7 @@ void AcceptRoutine(int listen_fd, std::vector<std::unique_ptr<Worker>>* workers)
 }  // namespace
 
 Server::Server(ServerConfig config, cache::CacheEngine* engine,
-               repl::SlaveReplicator* slave_replicator,
-               repl::MasterReplicator* master_replicator)
+               repl::SlaveReplicator* slave_replicator, repl::MasterReplicator* master_replicator)
     : config_(std::move(config)),
       engine_(engine),
       slave_replicator_(slave_replicator),
@@ -501,8 +490,8 @@ int Server::Run() {
   std::vector<std::unique_ptr<Worker>> workers;
   workers.reserve(static_cast<std::size_t>(config_.worker_count));
   for (int i = 0; i < config_.worker_count; ++i) {
-    auto worker = std::make_unique<Worker>(
-        i, &config_, engine_, &dispatcher_, slave_replicator_, master_replicator_);
+    auto worker = std::make_unique<Worker>(i, &config_, engine_, &dispatcher_, slave_replicator_,
+                                           master_replicator_);
     if (!worker->Valid()) {
       fprintf(stderr, "failed to initialize worker notifier\n");
       ::close(listen_fd);
@@ -513,9 +502,7 @@ int Server::Run() {
   for (auto& worker : workers) {
     Worker* worker_ptr = worker.get();
     const int coroutine_count = config_.coroutine_count_per_worker;
-    std::thread([worker_ptr, coroutine_count]() {
-      worker_ptr->Run(coroutine_count);
-    }).detach();
+    std::thread([worker_ptr, coroutine_count]() { worker_ptr->Run(coroutine_count); }).detach();
   }
 
   Coroutine* accept_coroutine =

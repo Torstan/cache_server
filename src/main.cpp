@@ -1,35 +1,47 @@
+#include <signal.h>
+#include <unistd.h>
+
 #include <atomic>
-#include <cstdlib>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <thread>
-#include <signal.h>
-#include <unistd.h>
 
 #include "cache/cache_engine.h"
-#include "common/time.h"
 #include "common/parse_utils.h"
-#include "expire/expire_sweeper.h"
+#include "common/time.h"
 #include "conn_util/endpoint.h"
+#include "expire/expire_sweeper.h"
 #include "net/server.h"
 #include "repl/master_replicator.h"
 #include "repl/replication_link.h"
 #include "repl/slave_replicator.h"
+
+namespace {
+
+int ParseCliInt(const char* text) {
+  char* end = nullptr;
+  const long value = std::strtol(text, &end, 10);
+  if (end == text) return 0;
+  return static_cast<int>(value);
+}
+
+}  // namespace
 
 int main(int argc, char** argv) {
   signal(SIGPIPE, SIG_IGN);
 
   net::ServerConfig config;
   if (argc >= 2) {
-    config.port = static_cast<std::uint16_t>(std::atoi(argv[1]));
+    config.port = static_cast<std::uint16_t>(ParseCliInt(argv[1]));
   }
   if (argc >= 3) {
-    config.worker_count = std::atoi(argv[2]);
+    config.worker_count = ParseCliInt(argv[2]);
   }
   if (argc >= 4) {
-    config.coroutine_count_per_worker = std::atoi(argv[3]);
+    config.coroutine_count_per_worker = ParseCliInt(argv[3]);
   }
 
   for (int i = 4; i < argc; ++i) {
@@ -50,12 +62,12 @@ int main(int argc, char** argv) {
       if (!common::ParseInt64(arg.substr(16), &bytes) || bytes < 0) return 2;
       config.binlog_budget_bytes = static_cast<std::size_t>(bytes);
     } else if (arg.rfind("--replica-id=", 0) == 0) {
-
       config.replica_id = std::string(arg.substr(13));
     }
   }
 
-  if (config.replica_id.empty()) config.replica_id = config.host + ":" + std::to_string(config.port);
+  if (config.replica_id.empty())
+    config.replica_id = config.host + ":" + std::to_string(config.port);
   cache::CacheEngine engine;
   std::unique_ptr<repl::SlaveReplicator> slave;
   if (config.role == net::ServerRole::kReplica) {
@@ -72,7 +84,10 @@ int main(int argc, char** argv) {
       unsigned ticks = 0;
       while (!stopping.load()) {
         sweeper.SweepOnce(common::NowMicros());
-        if (++ticks == 100) { master_ptr->Maintain(); ticks = 0; }
+        if (++ticks == 100) {
+          master_ptr->Maintain();
+          ticks = 0;
+        }
         usleep(10'000);
       }
     });
@@ -81,8 +96,7 @@ int main(int argc, char** argv) {
   if (config.role == net::ServerRole::kReplica && slave != nullptr) {
     background = std::thread([&config, &stopping, slave_ptr = slave.get()]() {
       while (!stopping.load()) {
-        repl::PollReplicaOnce(config.master_host, config.master_port,
-                              config.replica_id, slave_ptr);
+        repl::PollReplicaOnce(config.master_host, config.master_port, config.replica_id, slave_ptr);
         sleep(1);
       }
     });

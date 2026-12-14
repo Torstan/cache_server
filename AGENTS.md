@@ -30,6 +30,6 @@
 
 - 遵循 `~/.codex/AGENTS.md` 的访问边界、设计范围和工程流程。首次修改代码前说明方案并取得明确确认。新增或改变可观察行为时，先用独立用例复现，再用同一用例验收。纯重构在前后运行同一组相关检查。
 - 维护边界时从规则归属处修改。协议改动核对 [`RespCodec`](src/protocol/resp_codec.h)、网络入口和协议集成用例。命令改动核对分派的读写分类、副本读检查和必要的复制重放。存储改动核对槽锁、序号和过期语义。复制改动核对主节点批次、线协议、副本应用及客户端可见性。
-- 每次提交代码前，必须在仓库根目录运行 `make test`，确认所有测试通过后再提交。该命令构建项目，并通过 CTest 运行 C++ 用例、Redis 兼容用例、复制集成用例、数据比对工具单元测试和已注册的 libco 用例。[构建说明](README.md#构建) · [测试说明](README.md#测试) · [Redis 6.2 命令兼容范围](tests/redis/unit/manifest.json)
+- 每次提交代码前，必须在仓库根目录运行 `make test`，确认所有测试与 Lint 门禁通过后再提交。该命令在严格编译器告警（`-Werror`，隔离 `thirdparty/`）下构建项目，通过 CTest 运行 C++ 用例、Redis 兼容用例、复制集成用例、数据比对工具单元测试、Lint 自测用例和已注册的 libco 用例，并执行 `make lint`（`.clang-format` 格式校验与 `.clang-tidy` 静态分析）。日常格式化与单独检查可运行 `make format`、`make lint`；涉及内存安全、并发或未定义行为变更时可运行 `make test-asan`、`make test-ubsan`、`make test-tsan` 或 `make test-sanitizers`。[构建说明](README.md#构建) · [测试与 Lint 说明](README.md#测试与-lint) · [Redis 6.2 命令兼容范围](tests/redis/unit/manifest.json)
 - 复制一致性变更同时核对 [C++ 回归用例](tests/replication_regression_test.cpp) 与 [主从进程集成用例](tests/replication_integration_test.sh)。比对工具有独立入口 `python3 -B tests/compare_cache_servers_test.py`。热点变更可按 [单线程压测](README.md#单线程压测) 对照相同负载。
 - 每次修改实现后对照源码核对 [architecture.html](architecture.html)，在同一变更更新受影响部分。架构事实变化时同步更新本总览。使用、配置和验证契约维护在 [README.md](README.md)。重大架构决策与重大延期在首次需要时记录到根目录 `DECISIONS.md`，并从相关架构说明链接对应条目。

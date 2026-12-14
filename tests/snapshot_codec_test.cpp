@@ -1,4 +1,4 @@
-#include "test_harness.h"
+#include "repl/snapshot_codec.h"
 
 #include <algorithm>
 #include <initializer_list>
@@ -8,7 +8,7 @@
 #include "cache/redis_object.h"
 #include "common/parse_utils.h"
 #include "redis/resp.h"
-#include "repl/snapshot_codec.h"
+#include "test_harness.h"
 
 namespace {
 
@@ -39,25 +39,20 @@ CACHE_TEST(SnapshotCodecRoundTripsAllObjectTypes) {
   auto decoded = repl::DecodeSnapshotPayload(payload);
   test::Require(decoded.has_value(), "snapshot payload decodes");
 
-  const cache::RedisObject* str =
-      decoded->Find(cache::PackedString("str"));
+  const cache::RedisObject* str = decoded->Find(cache::PackedString("str"));
   test::Require(str != nullptr, "string key decoded");
   test::Require(str->DeadlineUs() == 5000, "deadline preserved");
   test::RequireEqual(str->StringValue()->ToString(), "value", "string value");
 
-  const cache::RedisObject* hash =
-      decoded->Find(cache::PackedString("hash"));
+  const cache::RedisObject* hash = decoded->Find(cache::PackedString("hash"));
   test::Require(hash != nullptr, "hash key decoded");
-  test::Require(hash->Hash()->FindView(std::string_view("field")) == "hvalue",
-                "hash field value");
+  test::Require(hash->Hash()->FindView(std::string_view("field")) == "hvalue", "hash field value");
 
   const cache::RedisObject* set = decoded->Find(cache::PackedString("set"));
   test::Require(set != nullptr, "set key decoded");
-  test::Require(set->Set()->Contains(cache::PackedString("member")),
-                "set member decoded");
+  test::Require(set->Set()->Contains(cache::PackedString("member")), "set member decoded");
 
-  const cache::RedisObject* zset =
-      decoded->Find(cache::PackedString("zset"));
+  const cache::RedisObject* zset = decoded->Find(cache::PackedString("zset"));
   test::Require(zset != nullptr, "zset key decoded");
   const double* score = zset->ZSet()->Find(cache::PackedString("zmember"));
   test::Require(score != nullptr && *score == 1.5, "zset score decoded");
@@ -76,8 +71,7 @@ CACHE_TEST(SnapshotCodecPreservesExpiredObjectsForSubsequentReplay) {
   const auto* expired = decoded->Find(cache::PackedString("expired"));
   test::Require(expired != nullptr && expired->IsExpired(2000),
                 "stored object and expiry survive the snapshot");
-  test::Require(decoded->Find(cache::PackedString("live")) != nullptr,
-                "live object retained");
+  test::Require(decoded->Find(cache::PackedString("live")) != nullptr, "live object retained");
 }
 
 CACHE_TEST(SnapshotCodecRejectsMalformedPayload) {
@@ -95,14 +89,59 @@ CACHE_TEST(SnapshotV1CanonicalizesUnsortedDuplicateCollectionsAtEitherSize) {
   const std::string_view binary("b\0\xff", 3);
   for (std::size_t length : {1, 5000}) {
     const std::string member(length, 'a');
-    const auto legacy = wire({"CACHE.SNAPSHOT.V1", "3",
-        "z", "0", "zset", "6", binary, "-1", member, "1.5", binary, "2",
-        "s", "0", "set", "3", binary, member, binary,
-        "h", "5000", "hash", "6", binary, "first", member, "", binary, "last"});
-    const auto expected = wire({"CACHE.SNAPSHOT.V1", "3",
-        "h", "5000", "hash", "4", member, "", binary, "last",
-        "s", "0", "set", "2", member, binary,
-        "z", "0", "zset", "4", member, "1.5", binary, "2"});
+    const auto legacy = wire({"CACHE.SNAPSHOT.V1",
+                              "3",
+                              "z",
+                              "0",
+                              "zset",
+                              "6",
+                              binary,
+                              "-1",
+                              member,
+                              "1.5",
+                              binary,
+                              "2",
+                              "s",
+                              "0",
+                              "set",
+                              "3",
+                              binary,
+                              member,
+                              binary,
+                              "h",
+                              "5000",
+                              "hash",
+                              "6",
+                              binary,
+                              "first",
+                              member,
+                              "",
+                              binary,
+                              "last"});
+    const auto expected = wire({"CACHE.SNAPSHOT.V1",
+                                "3",
+                                "h",
+                                "5000",
+                                "hash",
+                                "4",
+                                member,
+                                "",
+                                binary,
+                                "last",
+                                "s",
+                                "0",
+                                "set",
+                                "2",
+                                member,
+                                binary,
+                                "z",
+                                "0",
+                                "zset",
+                                "4",
+                                member,
+                                "1.5",
+                                binary,
+                                "2"});
     for (auto input : {legacy, expected}) {
       auto decoded = repl::DecodeSnapshotPayload(input);
       test::Require(decoded.has_value(), "accept canonical and unsorted duplicate V1 entries");

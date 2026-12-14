@@ -1,10 +1,9 @@
-#include "command/command_handlers.h"
-
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "command/command_handlers.h"
 #include "command/command_util.h"
 #include "common/glob_match.h"
 #include "common/parse_utils.h"
@@ -37,8 +36,7 @@ std::optional<cache::RedisObjectType> ParseTypeFilter(std::string_view text) {
   return std::nullopt;
 }
 
-const char* ParseOptions(CommandArgsView args, cache::CacheEngine& engine,
-                         ScanOptions* options) {
+const char* ParseOptions(CommandArgsView args, cache::CacheEngine& engine, ScanOptions* options) {
   if (!ParseNonNegativeSize(args[1], &options->cursor)) return kIntegerError;
   if (options->cursor >= engine.SlotCount()) return "ERR invalid cursor";
 
@@ -48,11 +46,9 @@ const char* ParseOptions(CommandArgsView args, cache::CacheEngine& engine,
       if (i + 1 >= args.size() || !ParseNonNegativeSize(args[i + 1], &options->count)) {
         return kIntegerError;
       }
-    } else if (i + 1 >= args.size()) {
-      return kSyntaxError;
-    } else if (option == "MATCH") {
+    } else if (option == "MATCH" && i + 1 < args.size()) {
       options->match = args[i + 1];
-    } else if (option == "TYPE") {
+    } else if (option == "TYPE" && i + 1 < args.size()) {
       options->type = ParseTypeFilter(args[i + 1]);
       if (!options->type) return kSyntaxError;
     } else {
@@ -69,9 +65,9 @@ protocol::Response ExecScan(CommandArgsView args, cache::CacheEngine& engine,
   return ExecuteScan(args, engine, now_us, {});
 }
 
-protocol::Response ExecuteScan(
-    CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
-    const std::function<bool(std::size_t)>& can_read) {
+protocol::Response ExecuteScan(CommandArgsView args, cache::CacheEngine& engine,
+                               std::uint64_t now_us,
+                               const std::function<bool(std::size_t)>& can_read) {
   ScanOptions options;
   if (const char* error = ParseOptions(args, engine, &options)) {
     return protocol::Response::Error(error);
@@ -85,8 +81,7 @@ protocol::Response ExecuteScan(
       return protocol::Response::Error("TRYAGAIN slot is syncing");
     }
     engine.ForEachLiveObjectInSlot(
-        slot, now_us,
-        [&](const cache::PackedString& key, const cache::RedisObject& object) {
+        slot, now_us, [&](const cache::PackedString& key, const cache::RedisObject& object) {
           ++scanned_keys;
           if ((!options.type || object.Type() == *options.type) &&
               (!options.match || common::GlobMatch(*options.match, key.View()))) {

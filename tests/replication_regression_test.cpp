@@ -1,20 +1,17 @@
-#include "test_harness.h"
-#include "replication_test_access.h"
-
 #include <set>
 
 #include "cache/cache_engine.h"
 #include "command/command_dispatcher.h"
 #include "common/hash.h"
 #include "repl/master_replicator.h"
-#include "repl/slave_replicator.h"
 #include "repl/repl_frame.h"
+#include "repl/slave_replicator.h"
+#include "replication_test_access.h"
+#include "test_harness.h"
 
 namespace {
-protocol::Response Run(command::CommandDispatcher& dispatcher,
-                       cache::CacheEngine& engine,
-                       std::initializer_list<std::string> args,
-                       std::uint64_t now = 1'000'000) {
+protocol::Response Run(command::CommandDispatcher& dispatcher, cache::CacheEngine& engine,
+                       std::initializer_list<std::string> args, std::uint64_t now = 1'000'000) {
   return dispatcher.Execute(std::vector<std::string>(args), engine, now);
 }
 
@@ -26,24 +23,24 @@ CACHE_TEST(ReplicationWirePreservesPrimaryTimeAndDeadline) {
   record.deadline_us = 2'000'000;
   auto decoded = repl::DecodeFrame(repl::EncodeFrame(repl::Frame::Log("s", 1, record)));
   test::Require(decoded.has_value(), "log frame decoded");
-  test::Require(decoded->record.written_at_us == 1'000'000 &&
-                decoded->record.deadline_us == 2'000'000,
-                "wire must preserve the primary time domain");
+  test::Require(
+      decoded->record.written_at_us == 1'000'000 && decoded->record.deadline_us == 2'000'000,
+      "wire must preserve the primary time domain");
 }
 
 void Poll(repl::MasterReplicator& master, repl::SlaveReplicator& replica,
           std::size_t limit = 4096) {
-  auto hello = repl::Frame::Hello("replica", repl::kProtocolVersion,
-                                 replica.CurrentSessionId(), replica.Positions());
+  auto hello = repl::Frame::Hello("replica", repl::kProtocolVersion, replica.CurrentSessionId(),
+                                  replica.Positions());
   auto frames = master.Poll(hello, limit);
   test::Require(!frames.empty(), "every poll has a control response");
   for (const auto& frame : frames) {
     auto decoded = repl::DecodeFrame(repl::EncodeFrame(frame));
-    test::Require(decoded && replica.EnqueueFrame(std::move(*decoded)),
+    test::Require(decoded && replica.EnqueueFrame(*decoded),
                   "a complete batch applies through the wire codec");
   }
 }
-}
+}  // namespace
 
 CACHE_TEST(SpopLogsTheMembersActuallyRemoved) {
   cache::CacheEngine engine;
@@ -98,7 +95,7 @@ CACHE_TEST(EmptyReplicationPollMakesSlotsReadable) {
   auto session = repl::ReplicatorTestAccess::Hello(master, hello);
   replica.EnqueueFrame(repl::Frame::Begin(session, true));
   for (auto& frame : repl::ReplicatorTestAccess::Frames(master, "replica", 10)) {
-    replica.EnqueueFrame(std::move(frame));
+    replica.EnqueueFrame(frame);
   }
   replica.EnqueueFrame(repl::Frame::Done(session, {{0, 0}}));
   test::Require(replica.CanReadSlot(0), "empty slots complete synchronization");
@@ -115,18 +112,22 @@ CACHE_TEST(ReplicaReadPolicyChecksAllKeysAndActualScanSlots) {
   replica.EnqueueFrame(repl::Frame::Log("s", slot, record));
   replica.EnqueueFrame(repl::Frame::Done("s", {{slot, 1}}));
   test::Require(replica.ExecuteRead({"GET", "ready"}, 1'000'000, false).type ==
-                    protocol::ResponseType::kError, "disabled reads are rejected");
+                    protocol::ResponseType::kError,
+                "disabled reads are rejected");
   test::Require(replica.ExecuteRead({"MGET", "ready", "offline"}, 1'000'000, true).type ==
-                    protocol::ResponseType::kError, "every MGET slot must be ready");
+                    protocol::ResponseType::kError,
+                "every MGET slot must be ready");
   test::Require(replica.ExecuteRead({"EXISTS", "ready", "offline"}, 1'000'000, true).type ==
-                    protocol::ResponseType::kError, "every EXISTS slot must be ready");
-  const auto scan = replica.ExecuteRead({"SCAN", std::to_string(slot), "COUNT", "1"},
-                                         1'000'000, true);
-  test::Require(scan.type == protocol::ResponseType::kArray &&
-                    scan.elements[1].elements.size() == 1,
-                "SCAN validates visited slots, not a hash of its cursor");
+                    protocol::ResponseType::kError,
+                "every EXISTS slot must be ready");
+  const auto scan =
+      replica.ExecuteRead({"SCAN", std::to_string(slot), "COUNT", "1"}, 1'000'000, true);
+  test::Require(
+      scan.type == protocol::ResponseType::kArray && scan.elements[1].elements.size() == 1,
+      "SCAN validates visited slots, not a hash of its cursor");
   test::Require(replica.ExecuteRead({"SET", "ready", "bad"}, 1'000'000, true).type ==
-                    protocol::ResponseType::kError, "writes remain disabled");
+                    protocol::ResponseType::kError,
+                "writes remain disabled");
 }
 
 CACHE_TEST(ReplicaResumesAfterBudgetEvictionAndPrimaryReplacement) {
@@ -136,15 +137,18 @@ CACHE_TEST(ReplicaResumesAfterBudgetEvictionAndPrimaryReplacement) {
   repl::SlaveReplicator replica(&target);
   Run(dispatcher, source, {"SET", "k", "old"});
   Poll(master, replica);
-  test::RequireEqual(replica.ExecuteRead({"GET", "k"}, 1'000'000, true).text, "old", "initial sync");
+  test::RequireEqual(replica.ExecuteRead({"GET", "k"}, 1'000'000, true).text, "old",
+                     "initial sync");
   Run(dispatcher, source, {"SET", "k", "updated"});
   master.SetGlobalBinlogBudget(0);
   master.Maintain();
   Poll(master, replica);
-  test::RequireEqual(replica.ExecuteRead({"GET", "k"}, 1'000'000, true).text, "updated", "missing logs resnapshot");
+  test::RequireEqual(replica.ExecuteRead({"GET", "k"}, 1'000'000, true).text, "updated",
+                     "missing logs resnapshot");
   Run(dispatcher, replacement, {"SET", "k", "replacement"});
   Poll(next_master, replica);
-  test::RequireEqual(replica.ExecuteRead({"GET", "k"}, 1'000'000, true).text, "replacement", "new source epoch resets old positions");
+  test::RequireEqual(replica.ExecuteRead({"GET", "k"}, 1'000'000, true).text, "replacement",
+                     "new source epoch resets old positions");
 }
 
 CACHE_TEST(DelayedReplayPreservesExpiryExtensionAndDoesNotRelog) {
@@ -160,7 +164,8 @@ CACHE_TEST(DelayedReplayPreservesExpiryExtensionAndDoesNotRelog) {
   auto reply = replica.ExecuteRead({"HLEN", "h"}, 3'000'000, true);
   test::Require(reply.type == protocol::ResponseType::kInteger && reply.integer == 2,
                 "replay uses primary write time even when old TTL has elapsed locally");
-  test::Require(target.SlotForKey("h").RetainedLogBytes() == 0, "replica never generates local logs");
+  test::Require(target.SlotForKey("h").RetainedLogBytes() == 0,
+                "replica never generates local logs");
 }
 
 CACHE_TEST(PrimaryExpiryDeletionDoesNotResurrectReplicaValue) {
@@ -192,8 +197,8 @@ CACHE_TEST(ReplicationBatchRotatesPastBusySlots) {
   Poll(master, replica, 1);
   Run(dispatcher, source, {"INCR", hot});
   Poll(master, replica, 1);
-  test::RequireEqual(replica.ExecuteRead({"GET", cold}, 1'000'000, true).text,
-                     "cold-value", "a hot lower slot cannot starve later slots");
+  test::RequireEqual(replica.ExecuteRead({"GET", cold}, 1'000'000, true).text, "cold-value",
+                     "a hot lower slot cannot starve later slots");
 }
 
 CACHE_TEST(InterruptedBatchResumesWithoutExposingPartialSlot) {
@@ -203,16 +208,17 @@ CACHE_TEST(InterruptedBatchResumesWithoutExposingPartialSlot) {
   repl::SlaveReplicator replica(&target);
   Run(dispatcher, source, {"SET", "k", "1"});
   Run(dispatcher, source, {"INCR", "k"});
-  auto frames = master.Poll(repl::Frame::Hello("replica", repl::kProtocolVersion,
-                                              "", replica.Positions()), 1);
+  auto frames = master.Poll(
+      repl::Frame::Hello("replica", repl::kProtocolVersion, "", replica.Positions()), 1);
   test::Require(frames.size() == 3, "one log between BEGIN and DONE");
-  test::Require(replica.EnqueueFrame(std::move(frames[0])) &&
-                    replica.EnqueueFrame(std::move(frames[1])), "partial batch applies");
-  test::Require(replica.ExecuteRead({"GET", "k"}, 1'000'000, true).type ==
-                    protocol::ResponseType::kError, "no readiness before completion");
+  test::Require(replica.EnqueueFrame(frames[0]) && replica.EnqueueFrame(frames[1]),
+                "partial batch applies");
+  test::Require(
+      replica.ExecuteRead({"GET", "k"}, 1'000'000, true).type == protocol::ResponseType::kError,
+      "no readiness before completion");
   Poll(master, replica);
-  test::RequireEqual(replica.ExecuteRead({"GET", "k"}, 1'000'000, true).text,
-                     "2", "resume uses applied progress, not last attempted send");
+  test::RequireEqual(replica.ExecuteRead({"GET", "k"}, 1'000'000, true).text, "2",
+                     "resume uses applied progress, not last attempted send");
 }
 
 CACHE_TEST(SnapshotPreservesObjectsNeededByAnInFlightExpiryExtension) {
@@ -228,8 +234,8 @@ CACHE_TEST(SnapshotPreservesObjectsNeededByAnInFlightExpiryExtension) {
   Run(dispatcher, source, {"EXPIRE", "ttl", "100"}, 1'500'000);
   Poll(master, replica);
   test::Require(source.Get("ttl", 3'000'000).has_value(), "primary extended the deadline");
-  test::RequireEqual(replica.ExecuteRead({"GET", "ttl"}, 3'000'000, true).text,
-                     "v", "snapshot must preserve prerequisites for later committed logs");
+  test::RequireEqual(replica.ExecuteRead({"GET", "ttl"}, 3'000'000, true).text, "v",
+                     "snapshot must preserve prerequisites for later committed logs");
 }
 
 CACHE_TEST(ReplicationSnapshotBatchHasByteBudgetAndResumes) {
@@ -260,8 +266,8 @@ CACHE_TEST(ReplicationSnapshotBatchHasByteBudgetAndResumes) {
       test::Require(replica.EnqueueFrame(frame), "replica accepts bounded batch");
     }
   };
-  auto hello = repl::Frame::Hello("replica", repl::kProtocolVersion,
-                                 replica.CurrentSessionId(), replica.Positions());
+  auto hello = repl::Frame::Hello("replica", repl::kProtocolVersion, replica.CurrentSessionId(),
+                                  replica.Positions());
   auto first = master.Poll(hello, 4096);
   std::size_t payload_bytes = 0, snapshots = 0;
   for (const auto& frame : first) {
@@ -275,13 +281,13 @@ CACHE_TEST(ReplicationSnapshotBatchHasByteBudgetAndResumes) {
   test::Require(payload_bytes <= 16 * 1024 * 1024,
                 "batch payload stays within the fixed byte budget");
   send(first);
-  hello = repl::Frame::Hello("replica", repl::kProtocolVersion,
-                             replica.CurrentSessionId(), replica.Positions());
+  hello = repl::Frame::Hello("replica", repl::kProtocolVersion, replica.CurrentSessionId(),
+                             replica.Positions());
   send(master.Poll(hello, 4096));
   for (const auto& key : keys) {
     auto read = replica.ExecuteRead({"GET", key}, 1'000'000, true);
-    test::Require(read.type == protocol::ResponseType::kBulkString &&
-                  read.text == value, "later poll completes every snapshot");
+    test::Require(read.type == protocol::ResponseType::kBulkString && read.text == value,
+                  "later poll completes every snapshot");
   }
 }
 
@@ -300,8 +306,8 @@ CACHE_TEST(ReplicationLogBatchHasByteBudgetAndResumes) {
         },
         [&]() { return std::move(record); }, 1'000'000);
   }
-  auto hello = repl::Frame::Hello("replica", repl::kProtocolVersion,
-                                 replica.CurrentSessionId(), replica.Positions());
+  auto hello = repl::Frame::Hello("replica", repl::kProtocolVersion, replica.CurrentSessionId(),
+                                  replica.Positions());
   auto first = master.Poll(hello, 4096);
   std::size_t logs = 0, bytes = 0;
   for (const auto& frame : first) {
@@ -313,8 +319,8 @@ CACHE_TEST(ReplicationLogBatchHasByteBudgetAndResumes) {
   }
   test::Require(logs > 0 && logs < 20 && bytes <= 16 * 1024 * 1024,
                 "one poll must bound large log records");
-  hello = repl::Frame::Hello("replica", repl::kProtocolVersion,
-                             replica.CurrentSessionId(), replica.Positions());
+  hello = repl::Frame::Hello("replica", repl::kProtocolVersion, replica.CurrentSessionId(),
+                             replica.Positions());
   for (const auto& frame : master.Poll(hello, 4096)) {
     test::Require(replica.EnqueueFrame(frame), "replica applies remaining logs");
   }
@@ -340,19 +346,18 @@ CACHE_TEST(CollectionSnapshotFollowedByPromotingIncrementalWrites) {
   Run(dispatcher, source, {"SADD", "s", "original", large, large});
   Run(dispatcher, source, {"ZADD", "z", "2", large});
   Poll(master, replica);
-  auto read = [&](std::vector<std::string> args) {
+  auto read = [&](const std::vector<std::string>& args) {
     return replica.ExecuteRead(args, 1'000'000, true);
   };
   auto hash = read({"HMGET", "h", "original", "new"});
   test::Require(hash.type == protocol::ResponseType::kArray && hash.elements.size() == 2 &&
-                hash.elements[0].text == "1" && hash.elements[1].text == large,
+                    hash.elements[0].text == "1" && hash.elements[1].text == large,
                 "snapshot fields and last incremental value survive promotion");
   auto set = read({"SMEMBERS", "s"});
   test::Require(set.type == protocol::ResponseType::kArray && set.elements.size() == 2,
                 "incremental SADD keeps both unique members");
-  const bool has_both =
-      (set.elements[0].text == "original" && set.elements[1].text == large) ||
-      (set.elements[0].text == large && set.elements[1].text == "original");
+  const bool has_both = (set.elements[0].text == "original" && set.elements[1].text == large) ||
+                        (set.elements[0].text == large && set.elements[1].text == "original");
   test::Require(has_both, "incremental SADD preserves both unique members");
   test::Require(read({"ZCARD", "z"}).integer == 2 && read({"ZSCORE", "z", large}).text == "2",
                 "incremental ZADD retains the snapshot member and the new score");
