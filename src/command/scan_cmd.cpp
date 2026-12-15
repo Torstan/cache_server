@@ -46,6 +46,7 @@ const char* ParseOptions(CommandArgsView args, cache::CacheEngine& engine, ScanO
       if (i + 1 >= args.size() || !ParseNonNegativeSize(args[i + 1], &options->count)) {
         return kIntegerError;
       }
+      if (options->count == 0) return kSyntaxError;
     } else if (option == "MATCH" && i + 1 < args.size()) {
       options->match = args[i + 1];
     } else if (option == "TYPE" && i + 1 < args.size()) {

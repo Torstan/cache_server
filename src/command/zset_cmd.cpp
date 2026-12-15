@@ -62,9 +62,9 @@ struct ZRangeOptions {
 
 double NormalizeZero(double value) { return value == 0.0 ? 0.0 : value; }
 
-bool ParseFiniteScore(std::string_view text, double* out) {
+bool ParseScore(std::string_view text, double* out) {
   double score = 0.0;
-  if (!common::ParseFiniteDouble(text, &score)) return false;
+  if (!common::ParseRedisDouble(text, &score)) return false;
   *out = NormalizeZero(score);
   return true;
 }
@@ -75,16 +75,8 @@ bool ParseScoreBound(std::string_view text, ScoreBound* bound) {
     inclusive = false;
     text.remove_prefix(1);
   }
-  if (text.empty()) return false;
-  const std::string upper = common::ToUpperAscii(text);
   double value = 0.0;
-  if (upper == "+INF" || upper == "INF" || upper == "+INFINITY" || upper == "INFINITY") {
-    value = std::numeric_limits<double>::infinity();
-  } else if (upper == "-INF" || upper == "-INFINITY") {
-    value = -std::numeric_limits<double>::infinity();
-  } else if (!ParseFiniteScore(text, &value)) {
-    return false;
-  }
+  if (!ParseScore(text, &value)) return false;
   *bound = ScoreBound{value, inclusive};
   return true;
 }
@@ -206,7 +198,7 @@ const char* ParseZAddArgs(CommandArgsView args, ZAddOptions* options,
   inputs->reserve(remaining / 2);
   for (; index < args.size(); index += 2) {
     double score = 0.0;
-    if (!ParseFiniteScore(args[index], &score)) return kInvalidFloatError;
+    if (!ParseScore(args[index], &score)) return kInvalidFloatError;
     inputs->push_back(ZAddInput{score, args[index + 1]});
   }
   return nullptr;
@@ -236,7 +228,7 @@ protocol::Response IncrementZSetMember(CommandArgsView args, cache::CacheEngine&
         }
         const double old_score = exists ? *found : 0.0;
         const double next_score = NormalizeZero(old_score + increment);
-        if (!std::isfinite(next_score)) {
+        if (std::isnan(next_score)) {
           error = kInvalidIncrementError;
           return {false, std::nullopt};
         }
@@ -450,7 +442,7 @@ protocol::Response ExecZCount(CommandArgsView args, cache::CacheEngine& engine,
 protocol::Response ExecZIncrBy(CommandArgsView args, cache::CacheEngine& engine,
                                std::uint64_t now_us) {
   double increment = 0.0;
-  if (!ParseFiniteScore(args[2], &increment)) {
+  if (!ParseScore(args[2], &increment)) {
     return protocol::Response::Error(kInvalidFloatError);
   }
   return IncrementZSetMember(args, engine, now_us, args[1], increment, args[3], ZAddOptions{});

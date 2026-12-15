@@ -204,10 +204,9 @@ CACHE_TEST(ScanDocumentsCursorAndCountEdgeCases) {
 
   (void)Exec(dispatcher, engine, now_us, {"SET", "edge", "v"});
   const std::size_t edge_slot = common::SlotForKey("edge");
-  auto count_zero =
-      Exec(dispatcher, engine, now_us, {"SCAN", std::to_string(edge_slot), "COUNT", "0"});
-  test::Require(Contains(ScanKeys(count_zero), "edge"),
-                "COUNT 0 still scans at least one complete slot");
+  RequireErrorText(
+      Exec(dispatcher, engine, now_us, {"SCAN", std::to_string(edge_slot), "COUNT", "0"}),
+      "ERR syntax error", "SCAN rejects COUNT 0 with syntax error");
 
   RequireErrorText(Exec(dispatcher, engine, now_us, {"SCAN", std::to_string(common::kSlotCount)}),
                    "ERR invalid cursor", "slot cursor equal to slot count is invalid");

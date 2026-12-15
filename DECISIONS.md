@@ -108,3 +108,20 @@
 **独立复核**：独立只读审查者（[Independent EBR Concurrency Reviewer](conversation://e96fe4ff-02ed-4684-9082-4c99082e3669)）针对 EBR 内存序、生命周期、锁序与零拷贝缓冲边界开展了两轮审查：首轮检出的 2 项 P1（非 `membarrier` 与 overflow 路径缺少成对 `seq_cst` StoreLoad 屏障、`pending[64]` 在 OOM 下的越界风险）及 3 项 P2（`RespCodec` 默认移动破坏不变量、`HashSlot` 分配失败先改 `slot_seq_`/`binlog_buffer_` 的异常安全缺口、空闲周期回收缺失）和 3 项 P3 均已落实并改为每线程 4-Epoch 环形细水长流回收；二轮复核结论 **Approve**（0 Critical / 0 P1 / 0 P2，仅余 2 条极端 OOM 非阻塞 P3 提示），Release / ASan / UBSan / TSan 全部 13/13 CTest 与 `make lint`（37/37）通过。
 
 2026-12-15 后续简化与空闲回收修订：在全仓审查中发现每线程 EBR 队列模式下，主节点后台线程调用 `engine.TryReclaim()` 无法回收存活但空闲的 `Worker` 线程本地退休槽根；据此在 `Worker::ReapFdsRoutine` 接入 1 s 周期 `engine_->TryReclaim()`，并让 `EbrDomain::TryReclaim()` 先按当前 epoch 收割、仅在仍有未安全桶或孤儿桶时推进 epoch 以避免空闲无谓屏障。同时移除 `RedisObject::type_` 冗余标签（`Type()` 直接由 `std::variant::index()` 推导，`RedisObject` 布局由 `40 B` 收敛至 `32 B`）、移除 `HashSlot::local_root_` 与测试专用全局单例 `DefaultEbrDomain()`，并清理 `HashSlot` / `CacheEngine` / `RespCodec` / `SlaveReplicator` 中的零生产调用与重复实现。
+
+## D006 精简 Lean 4 形式化证明至单文件复制协议规范，并以三类无耦合黑盒工具主攻生产缺陷
+
+2026-12-15 已采纳。适用范围为 [spec/lean/ReplSpec.lean](spec/lean/ReplSpec.lean)、[tests/formal/](tests/formal/)、[CMakeLists.txt](CMakeLists.txt)、[Makefile](Makefile) 与 [scripts/lint.sh](scripts/lint.sh)，对 `src/` 生产实现零侵入。
+
+初版方案引入了 3,626 行 Lean 4 工程（Lake 构建、RESP/Repl/KV 三套模型及三个 C++ 差分驱动），虽然证明和变异自检均通过，但发现真实生产缺陷的效率很低（0 个生产 bug）：大量代码消耗在重写已有 340+ 用例覆盖的 RESP/KV 参考模型与序列化胶水上，而高风险并发、弱内存序、解析器崩溃面和未覆盖的语义角落并未被有效冲击。
+
+据此收敛为**极简协议证明 + 高效黑盒寻错组合**，保持独立可选门禁（不改变默认 `make test`）：
+
+1. **极简 Lean 4 单文件协议规范（[spec/lean/ReplSpec.lean](spec/lean/ReplSpec.lean)，568 行，无 Lake 工程）**：仅保留单测难以穷尽的多步 `Master × Wire × Slave` 复制协议安全与活性证明（任意可达状态前缀安全、多槽 `TRYAGAIN` 读契约、会话重置清空、快照收敛活性，0 `sorry`，仅依赖标准核心公理），通过 `make spec-proof` 单命令校验。
+2. **四项零实现耦合黑盒寻错检验（[tests/formal/](tests/formal/)）**：
+   - **`make spec-fuzz`（[fuzz_public_contracts.cpp](tests/formal/fuzz_public_contracts.cpp)）**：覆盖引导 `libFuzzer + ASan/UBSan` 直接冲击 `RespCodec`（含 `accept` 回调、紧流限与快慢路径等价）、`repl::DecodeFrame`、`repl::DecodeSnapshotPayload`、`common::GlobMatch` 与 47 条公开命令。实测 39 万+ 次执行（覆盖 3,654 条边），0 崩溃、0 ASan/UBSan 错误。
+   - **`make spec-chaos`（[repl_expire_chaos_test.cpp](tests/formal/repl_expire_chaos_test.cpp)）**：多线程并发写入（含 >128 条晋升 Hash-Trie、真实 1 s `EXPIRE`/`SET EX`/`KEEPTTL`/`SPOP`/`ZINCRBY`）、`ExpireSweeper`、`MasterReplicator::Maintain` 与动态 `--binlog-budget`（`0 / 512 B / 1 MiB`）、双副本线协议轮询（含丢帧、强制会话重置）及并发无锁批读与副本 `TRYAGAIN` 校验，停写后校验主从三方全键精确收敛。实测 ASan+UBSan（5.24M 写 / 136M 读 / 17 轮询）、TSan（1.84M 写 / 12.2M 读 / 11 轮询）与 Release 5 次连跑均 0 错误且一致收敛。
+   - **`make spec-genmc`（[genmc_ebr_slot_test.c](tests/formal/genmc_ebr_slot_test.c)）**：通过 Docker `genmc/genmc`（v0.20.0）在 RC11（601 条完备执行）与 ARMv8（567 条完备执行）弱内存模型下穷尽检验 `EbrDomain` + `HashSlot` 无锁读原子协议（含 `high_water_` 注册、`seq_cst` StoreLoad 屏障、overflow 读路径与线程退出回收）；变异自检（弱化 `Enter()` 屏障或移除 `atomic_thread_fence(seq_cst)`）均在 0.5 s 内捕获 UAF。注：GenMC 内置 `pthread.h` 无法直接编译 libstdc++ `<memory>`/`<mutex>`/`thread_local`，故检验的是精确 C11 原子协议模型，真实 C++ 容器路径由 TSan/ASan 混沌测试覆盖。
+   - **`make spec-diff-redis`（[diff_redis.py](tests/formal/diff_redis.py)）**：以官方 Docker Redis（默认 `redis:7.0-alpine`）作为外部黑盒 Oracle，通过标准 RESP2 TCP 对边界探针、晋升集合与有状态随机命令流做全量响应差分。首轮即独立检出 3 处生产语义缺陷（`ParseInt64` 误接受 `"-0"`/前导零、`ZADD`/`ZINCRBY` 拒绝 `+/-inf` 及非规格化浮点 `1e-320`、`SCAN ... COUNT 0` 未报语法错误），现均已修复并纳入回归测试。
+
+**回退成本**：`spec/lean/` 与 `tests/formal/` 完全独立于生产代码，移除对应目录与 [Makefile](Makefile)/[CMakeLists.txt](CMakeLists.txt) 可选条目即可零影响回退。

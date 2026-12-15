@@ -115,6 +115,12 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
   target_link_libraries(cache_server PRIVATE cache_core cache_warnings)
 endif()
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/formal/repl_expire_chaos_test.cpp")
+  add_executable(repl_expire_chaos_test EXCLUDE_FROM_ALL
+    tests/formal/repl_expire_chaos_test.cpp)
+  target_link_libraries(repl_expire_chaos_test PRIVATE cache_core cache_warnings)
+endif()
+
 enable_testing()
 add_test(NAME cache_tests COMMAND cache_tests)
 find_program(BASH_EXECUTABLE bash)

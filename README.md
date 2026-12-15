@@ -131,6 +131,20 @@ bash tests/redis/run_unit_tests.sh 127.0.0.1 6399
 python3 -B tests/compare_cache_servers_test.py
 ```
 
+### 形式化协议证明与黑盒寻错检验（可选）
+
+形式化规范与黑盒寻错入口均独立于 `src/` 内部实现，且不影响默认 `make test`：
+
+```sh
+make spec-proof       # 单文件 Lean 4.33.1 校验 CACHE.REPL 协议不变量（0 sorry，无 Lake 工程）
+make spec-chaos       # 多线程主从复制 + 过期清理 + 动态 binlog 预算混沌收敛检验（建议配合 TSan/ASan 运行）
+make spec-fuzz        # LLVM libFuzzer + ASan/UBSan 黑盒模糊测试（RESP2 / 复制帧 / 快照 / Glob / 47 条命令）
+make spec-genmc       # Docker GenMC 在 RC11 与 ARMv8 弱内存模型下穷尽检验 EBR + 槽无锁读协议
+make spec-diff-redis  # 以真实 Docker Redis 为外部黑盒 Oracle，对边界用例与随机命令流做 RESP2 差分校验
+```
+
+`make spec-proof` 仅需 `lean`（详见 `spec/lean/lean-toolchain`）；`make spec-fuzz` 需支持 `-fsanitize=fuzzer` 的 LLVM `clang++`（可通过 `FUZZ_CXX=... FUZZ_TIME=30` 覆盖）；`make spec-genmc` 与 `make spec-diff-redis` 需本机 Docker（后者可通过 `REDIS_DIFF_IMAGE=... REDIS_DIFF_STEPS=3000` 覆盖）。
+
 ## 单线程压测
 
 安装 `redis-benchmark` 后，用一个工作线程启动独立实例，在另一终端运行压测。下面以流水线深度 64 分别执行 10000 次 `SET` 和 `GET`。

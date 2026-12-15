@@ -158,7 +158,7 @@ std::optional<cache::ObjectMap> DecodeSnapshotPayload(std::string_view payload) 
       if ((field_count % 2) != 0) return std::nullopt;
       std::vector<double> scores(static_cast<std::size_t>(field_count / 2));
       for (std::size_t i = 0; i < scores.size(); ++i) {
-        if (!common::ParseFiniteDouble(fields[2 * i + 1], &scores[i])) return std::nullopt;
+        if (!common::ParseRedisDouble(fields[2 * i + 1], &scores[i])) return std::nullopt;
       }
       object = cache::RedisObject::MakeZSet(cache::ZSetValue::FromEntryViews(
           scores.size(), [&](std::size_t i) { return std::pair{fields[2 * i], scores[i]}; }));

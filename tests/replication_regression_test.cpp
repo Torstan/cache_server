@@ -415,6 +415,7 @@ CACHE_TEST(MasterZeroBinlogBudgetDisablesWriteLoggingImmediately) {
                 "published_seq still advances when binlog is disabled");
 
   // Replicas still converge via slot snapshots under budget=0.
+  Run(dispatcher, source, {"ZADD", "zinf", "-inf", "lo", "+inf", "hi", "1e-320", "sub"});
   Poll(master, replica);
   test::RequireEqual(ReadReplica(replica, {"GET", "k0"}).text, "initial",
                      "pre-existing key syncs via snapshot");
@@ -422,6 +423,10 @@ CACHE_TEST(MasterZeroBinlogBudgetDisablesWriteLoggingImmediately) {
                      "post-zero-budget write syncs via snapshot");
   test::RequireEqual(ReadReplica(replica, {"HGET", "h1", "f1"}).text, "v1",
                      "hash write syncs via snapshot");
+  test::RequireEqual(ReadReplica(replica, {"ZSCORE", "zinf", "lo"}).text, "-inf",
+                     "zset -inf survives snapshot replication");
+  test::RequireEqual(ReadReplica(replica, {"ZSCORE", "zinf", "hi"}).text, "inf",
+                     "zset +inf survives snapshot replication");
 
   // Restoring a positive budget re-enables incremental log generation.
   master.SetGlobalBinlogBudget(64 * 1024 * 1024);

@@ -22,10 +22,16 @@ bool ParseInt(std::string_view text, T* out) noexcept {
 }
 }  // namespace
 
-bool ParseInt64(std::string_view text, std::int64_t* out) noexcept { return ParseInt(text, out); }
+bool ParseInt64(std::string_view text, std::int64_t* out) noexcept {
+  if (text.empty()) return false;
+  if (text[0] == '0' && text.size() > 1) return false;
+  if (text[0] == '-' && (text.size() < 2 || text[1] == '0')) return false;
+  return ParseInt(text, out);
+}
+
 bool ParseUint64(std::string_view text, std::uint64_t* out) noexcept { return ParseInt(text, out); }
 
-bool ParseFiniteDouble(std::string_view text, double* out) {
+bool ParseRedisDouble(std::string_view text, double* out) {
   if (text.empty() || std::isspace(static_cast<unsigned char>(text.front()))) {
     return false;
   }
@@ -33,7 +39,19 @@ bool ParseFiniteDouble(std::string_view text, double* out) {
   char* end = nullptr;
   errno = 0;
   const double value = std::strtod(str.c_str(), &end);
-  if (errno == ERANGE || end != str.c_str() + str.size() || !std::isfinite(value)) {
+  if (end != str.c_str() + str.size() || std::isnan(value)) {
+    return false;
+  }
+  if (errno == ERANGE && (std::isinf(value) || value == 0.0)) {
+    return false;
+  }
+  *out = value;
+  return true;
+}
+
+bool ParseFiniteDouble(std::string_view text, double* out) {
+  double value = 0.0;
+  if (!ParseRedisDouble(text, &value) || !std::isfinite(value)) {
     return false;
   }
   *out = value;
@@ -41,6 +59,7 @@ bool ParseFiniteDouble(std::string_view text, double* out) {
 }
 
 std::string FormatDouble(double value) {
+  if (std::isinf(value)) return value > 0 ? "inf" : "-inf";
   if (value == 0.0) value = 0.0;
   std::ostringstream out;
   out.imbue(std::locale::classic());

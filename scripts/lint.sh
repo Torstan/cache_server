@@ -69,6 +69,9 @@ collect_default_format_files() {
   {
     find "$REPO_ROOT/src" -type f \( -name '*.cpp' -o -name '*.h' \)
     find "$REPO_ROOT/tests" -maxdepth 1 -type f \( -name '*.cpp' -o -name '*.h' \)
+    if [ -d "$REPO_ROOT/tests/formal" ]; then
+      find "$REPO_ROOT/tests/formal" -maxdepth 1 -type f \( -name '*.cpp' -o -name '*.h' -o -name '*.c' \)
+    fi
   } | sort
 }
 
@@ -76,6 +79,9 @@ collect_default_tidy_files() {
   {
     find "$REPO_ROOT/src" -type f -name '*.cpp'
     find "$REPO_ROOT/tests" -maxdepth 1 -type f -name '*.cpp'
+    if [ -d "$REPO_ROOT/tests/formal" ]; then
+      find "$REPO_ROOT/tests/formal" -maxdepth 1 -type f -name '*_test.cpp'
+    fi
   } | sort
 }
 

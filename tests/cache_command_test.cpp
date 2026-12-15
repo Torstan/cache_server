@@ -306,6 +306,14 @@ CACHE_TEST(StringCommandsMatchRedis62CoreSemantics) {
                       "SET stores leading-space integer string");
   RequireErrorContaining(Exec(dispatcher, engine, now_us, {"INCR", "bad-leading"}),
                          "not an integer", "INCR rejects leading whitespace");
+  RequireSimpleString(Exec(dispatcher, engine, now_us, {"SET", "neg-zero", "-0"}), "OK",
+                      "SET stores -0");
+  RequireErrorContaining(Exec(dispatcher, engine, now_us, {"INCR", "neg-zero"}), "not an integer",
+                         "INCR rejects -0");
+  RequireSimpleString(Exec(dispatcher, engine, now_us, {"SET", "lead-zero", "007"}), "OK",
+                      "SET stores leading-zero integer");
+  RequireErrorContaining(Exec(dispatcher, engine, now_us, {"INCR", "lead-zero"}), "not an integer",
+                         "INCR rejects leading zeros");
   RequireErrorContaining(
       Exec(dispatcher, engine, now_us, {"SET", "too-far", "v", "EX", "10000000000000000"}),
       "invalid expire time in set",
@@ -341,6 +349,11 @@ CACHE_TEST(HashCommandsMatchRedis62CoreSemantics) {
   (void)Exec(dispatcher, engine, now_us, {"HSET", "hincr-space", "space", " 11"});
   RequireErrorContaining(Exec(dispatcher, engine, now_us, {"HINCRBY", "hincr-space", "space", "1"}),
                          "not an integer", "HINCRBY rejects leading whitespace");
+  (void)Exec(dispatcher, engine, now_us, {"HSET", "hincr-space", "neg0", "-0", "lead0", "005"});
+  RequireErrorContaining(Exec(dispatcher, engine, now_us, {"HINCRBY", "hincr-space", "neg0", "1"}),
+                         "not an integer", "HINCRBY rejects -0");
+  RequireErrorContaining(Exec(dispatcher, engine, now_us, {"HINCRBY", "hincr-space", "lead0", "1"}),
+                         "not an integer", "HINCRBY rejects leading zeros");
 
   auto keys = Exec(dispatcher, engine, now_us, {"HKEYS", "h"});
   test::Require(ArrayHasBulkText(keys, "a") && ArrayHasBulkText(keys, "e"),
@@ -460,6 +473,22 @@ CACHE_TEST(ZSetCommandsMatchRedis62CoreSemantics) {
                  "ZREM removes final member");
   RequireInteger(Exec(dispatcher, engine, now_us, {"SETNX", "single-z", "str"}), 1,
                  "removing final zset member deletes key");
+
+  RequireInteger(
+      Exec(dispatcher, engine, now_us,
+           {"ZADD", "z-inf", "-inf", "lo", "+inf", "hi", "1e-320", "sub", "1e308", "big"}),
+      4, "ZADD accepts +/-inf and subnormal scores");
+  RequireBulk(Exec(dispatcher, engine, now_us, {"ZSCORE", "z-inf", "lo"}), "-inf",
+              "ZSCORE formats -inf");
+  RequireBulk(Exec(dispatcher, engine, now_us, {"ZSCORE", "z-inf", "hi"}), "inf",
+              "ZSCORE formats +inf");
+  RequireBulk(Exec(dispatcher, engine, now_us, {"ZINCRBY", "z-inf", "1e308", "big"}), "inf",
+              "ZINCRBY overflow produces +inf");
+  RequireType(Exec(dispatcher, engine, now_us, {"ZINCRBY", "z-inf", "-inf", "hi"}),
+              protocol::ResponseType::kError, "ZINCRBY +inf + -inf rejects NaN");
+  RequireArrayTexts(
+      Exec(dispatcher, engine, now_us, {"ZRANGE", "z-inf", "(-inf", "(+inf", "BYSCORE"}), {"sub"},
+      "ZRANGE exclusive inf bounds exclude +/-inf members");
 }
 
 CACHE_TEST(CommandDispatcherParsesAndExecutesRespArgs) {
