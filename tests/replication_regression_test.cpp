@@ -230,9 +230,19 @@ CACHE_TEST(SnapshotPreservesObjectsNeededByAnInFlightExpiryExtension) {
   master.SetGlobalBinlogBudget(0);
   master.Maintain();
   Poll(master, replica);
+  // Restore positive budget so the post-snapshot expiry extension replicates via LOG.
+  master.SetGlobalBinlogBudget(64 * 1024 * 1024);
   // This request started before expiry but commits after the snapshot.
   Run(dispatcher, source, {"EXPIRE", "ttl", "100"}, 1'500'000);
-  Poll(master, replica);
+  auto post_snap = master.Poll(repl::Frame::Hello("replica", repl::kProtocolVersion,
+                                                  replica.CurrentSessionId(), replica.Positions()),
+                               4096);
+  bool saw_expire_log = false;
+  for (const auto& frame : post_snap) {
+    if (frame.subcmd == repl::Subcmd::kLog) saw_expire_log = true;
+    test::Require(replica.EnqueueFrame(frame), "replica applies post-snapshot expiry log");
+  }
+  test::Require(saw_expire_log, "expiry extension after snapshot replicates incrementally");
   test::Require(source.Get("ttl", 3'000'000).has_value(), "primary extended the deadline");
   test::RequireEqual(replica.ExecuteRead({"GET", "ttl"}, 3'000'000, true).text, "v",
                      "snapshot must preserve prerequisites for later committed logs");
@@ -340,12 +350,21 @@ CACHE_TEST(CollectionSnapshotFollowedByPromotingIncrementalWrites) {
   master.SetGlobalBinlogBudget(0);
   master.Maintain();
   Poll(master, replica);
+  master.SetGlobalBinlogBudget(64 * 1024 * 1024);
 
   const std::string large(5000, 'x');
   Run(dispatcher, source, {"HSET", "h", "new", "replaced", "new", large});
   Run(dispatcher, source, {"SADD", "s", "original", large, large});
   Run(dispatcher, source, {"ZADD", "z", "2", large});
-  Poll(master, replica);
+  auto inc_frames = master.Poll(repl::Frame::Hello("replica", repl::kProtocolVersion,
+                                                   replica.CurrentSessionId(), replica.Positions()),
+                                4096);
+  std::size_t inc_logs = 0;
+  for (const auto& frame : inc_frames) {
+    if (frame.subcmd == repl::Subcmd::kLog) ++inc_logs;
+    test::Require(replica.EnqueueFrame(frame), "replica applies incremental collection write");
+  }
+  test::Require(inc_logs == 3, "post-snapshot collection mutations replicate via LOG frames");
   auto read = [&](const std::vector<std::string>& args) {
     return replica.ExecuteRead(args, 1'000'000, true);
   };
@@ -361,4 +380,57 @@ CACHE_TEST(CollectionSnapshotFollowedByPromotingIncrementalWrites) {
   test::Require(has_both, "incremental SADD preserves both unique members");
   test::Require(read({"ZCARD", "z"}).integer == 2 && read({"ZSCORE", "z", large}).text == "2",
                 "incremental ZADD retains the snapshot member and the new score");
+}
+
+CACHE_TEST(MasterZeroBinlogBudgetDisablesWriteLoggingImmediately) {
+  cache::CacheEngine source, target;
+  command::CommandDispatcher dispatcher;
+  repl::MasterReplicator master(&source);
+  repl::SlaveReplicator replica(&target);
+
+  Run(dispatcher, source, {"SET", "k0", "initial"});
+  test::Require(source.SlotForKey("k0").RetainedLogBytes() > 0,
+                "default budget retains write logs before setting budget to zero");
+
+  master.SetGlobalBinlogBudget(0);
+  test::Require(source.SlotForKey("k0").RetainedLogBytes() == 0,
+                "setting zero budget immediately clears existing binlog");
+
+  // Writes under budget=0 must not allocate or retain binlog even without Maintain().
+  Run(dispatcher, source, {"SET", "k1", "value-one"});
+  Run(dispatcher, source, {"HSET", "h1", "f1", "v1"});
+  Run(dispatcher, source, {"SADD", "s1", "m1"});
+  Run(dispatcher, source, {"EXPIRE", "k1", "60"});
+  test::Require(source.SlotForKey("k1").RetainedLogBytes() == 0 &&
+                    source.SlotForKey("h1").RetainedLogBytes() == 0 &&
+                    source.SlotForKey("s1").RetainedLogBytes() == 0,
+                "zero budget skips binlog construction on writes without Maintain()");
+  test::Require(source.SlotForKey("k1").Snapshot().published_seq > 0,
+                "published_seq still advances when binlog is disabled");
+
+  // Replicas still converge via slot snapshots under budget=0.
+  Poll(master, replica);
+  test::RequireEqual(replica.ExecuteRead({"GET", "k0"}, 1'000'000, true).text, "initial",
+                     "pre-existing key syncs via snapshot");
+  test::RequireEqual(replica.ExecuteRead({"GET", "k1"}, 1'000'000, true).text, "value-one",
+                     "post-zero-budget write syncs via snapshot");
+  test::RequireEqual(replica.ExecuteRead({"HGET", "h1", "f1"}, 1'000'000, true).text, "v1",
+                     "hash write syncs via snapshot");
+
+  // Restoring a positive budget re-enables incremental log generation.
+  master.SetGlobalBinlogBudget(64 * 1024 * 1024);
+  Run(dispatcher, source, {"SET", "k1", "value-two"});
+  test::Require(source.SlotForKey("k1").RetainedLogBytes() > 0,
+                "restoring positive budget resumes binlog retention");
+  auto frames = master.Poll(repl::Frame::Hello("replica", repl::kProtocolVersion,
+                                               replica.CurrentSessionId(), replica.Positions()),
+                            4096);
+  bool saw_log = false;
+  for (const auto& frame : frames) {
+    if (frame.subcmd == repl::Subcmd::kLog) saw_log = true;
+    test::Require(replica.EnqueueFrame(frame), "replica applies restored incremental log");
+  }
+  test::Require(saw_log, "restored positive budget replicates via incremental LOG frame");
+  test::RequireEqual(replica.ExecuteRead({"GET", "k1"}, 1'000'000, true).text, "value-two",
+                     "replica sees restored incremental update");
 }

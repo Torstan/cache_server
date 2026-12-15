@@ -244,9 +244,9 @@
           <ol class="flow">
             <li><strong>接收连接</strong><small><code>AcceptRoutine</code> 接收连接，设置非阻塞与 <code>TCP_NODELAY</code>，经 <code>FdNotifier</code> 轮询唤醒工作线程。</small></li>
             <li><strong>分配协程</strong><small>工作线程优先复用空闲 <code>ConnectionRoutine</code>，未达上限时按需创建，打满时由结束连接直接接手排队 fd。</small></li>
-            <li><strong>拆出命令</strong><small><code>RespCodec</code> 单遍解析完整 bulk string 视图数组，短读后经持久 <code>FdWatcher</code> 挂起等待下批数据。</small></li>
-            <li class="active"><strong>执行并生成响应</strong><small>按主副本角色分派，校验命令和参数，访问本地槽。</small></li>
-            <li><strong>回写字节</strong><small><code>PackResponse</code> 编码到复用输出缓冲，<code>WriteAll</code> 经原始非阻塞写沿同一连接回写。</small></li>
+            <li><strong>拆出命令</strong><small><code>RespCodec</code> 对固定形态 <code>GET</code>/纯 <code>SET</code> 走内联快路径，其余命令单遍解析 bulk string 视图数组，短读后经持久 <code>FdWatcher</code> 挂起等待下批数据。</small></li>
+            <li class="active"><strong>执行并生成响应</strong><small>主节点 <code>GET</code>/纯 <code>SET</code> 直访 <code>VisitString</code>/<code>SetPlainString</code>，其余按主副本角色经分派器校验并访问本地槽。</small></li>
+            <li><strong>回写字节</strong><small>快速编码与 <code>PackResponse</code> 几何预留写入复用输出缓冲（连续 <code>SET</code> 合并批量 <code>+OK\r\n</code>），<code>WriteAll</code> 沿同一连接回写。</small></li>
           </ol>
         </div>
         <figcaption>队列满时服务端关闭新连接。协议解析错误会回写错误并关闭连接，普通命令错误随响应返回。</figcaption>
@@ -478,7 +478,7 @@
         </div>
         <div>
           <h3>保留窗口与链路中断</h3>
-          <p>主节点按各槽的最小副本确认位置回收日志，全局预算压力可提前裁剪。缺少所需日志的槽从快照追赶。轮询失败后稍等再试，已上线且状态未变的槽可能继续返回旧值。</p>
+          <p>主节点按各槽的最小副本确认位置回收日志，全局预算压力可提前裁剪；当 <code>--binlog-budget=0</code> 时直接关闭各槽写日志并清空缓冲，跳过后台扫描。缺少所需日志的槽从快照追赶。轮询失败后稍等再试，已上线且状态未变的槽可能继续返回旧值。</p>
         </div>
       </div>
       <p class="refs">

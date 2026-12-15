@@ -60,3 +60,22 @@
 **回退与复核条件**：回退只需将 [redis_object.h](src/cache/redis_object.h) 的集合别名切回 `AdaptiveImmutableTree`，不涉及持久化格式或线协议变更。若后续需要高频大集合字典序范围遍历（而非仅 `ZRANGE BYLEX`）或单核写进一步下探至 `<0.6 µs/op`，再按实测决定是否引入有序多路树或 Phase 3 独占就地写。[容器实现](thirdparty/cpp_util/immutable_container/include/immutable_container/immutable_hash_trie.h) · [容器单测](thirdparty/cpp_util/immutable_container/tests/immutable_hash_trie_test.cpp) · [并发快照测试](tests/hash_slot_test.cpp)
 
 **独立复核**：独立只读审查者（[Independent Code Reviewer](conversation://1709d645-170d-4f77-a219-e2229d0d96b8)）核对了 `immutable_hash_trie.h` C++17 生命周期/对齐/溢出安全/折叠不变量、`HashSlot::MutateKey` 并发与 binlog 原子性、全部 Redis 命令与快照编解码兼容及文档同步，结论 **Approve with minor notes**（0 Critical / 0 P1）。检出的 1 项 P2（极端全 64 位哈希碰撞叶子写入时高度 `1 ↔ 22` 抖动，已以 `CanCollapseLeaf` 门控修复并补测）与 3 项 P3（晋升后 `ZRANGE BYLEX` / `BYLEX REV LIMIT` 回归用例、单条超 2 GiB 快速失败、`ImmutableTree::SetAs`/`EraseAs` 独立单测）均已落实并通过全量验证。
+
+## D004 零 Binlog 预算关闭槽写日志并引入固定形态 RESP2 `GET`/`SET` 快路径
+
+2026-12-15 已采纳。适用范围为 [MasterReplicator](src/repl/master_replicator.cpp)、[CacheEngine](src/cache/cache_engine.h) / [HashSlot](src/cache/hash_slot.h)、[RespCodec](src/protocol/resp_codec.cpp) 与 [Server::ProcessInput](src/net/server.cpp)。
+
+在 Linux ARM64 与 macOS ARM64 `proxy-benchmark` 对照剖析中发现两项高收益瓶颈：(1) `--binlog-budget=0` 仅依赖后台每秒 `MasterReplicator::Maintain()` 事后裁剪，`HashSlot::log_writes_` 仍保持开启，导致高吞吐写入期间每条命令构造并缓存 `BinlogRecord`（`B4 SET d64` 峰值 1.8–2.6 GiB、`4KB SET` 峰值 5.0 GiB、`p99 167 ms`），拖累写吞吐并在停止突发后引发尾延迟抖动；(2) 主节点高频 `GET` 与三参数纯 `SET` 仍走通用 `ParseFlatBulkArray`（多次 `memchr` + `std::vector<string_view>`）→ `CommandDispatcher` 二分查找 → `RedisObject` 深拷贝 → `Response` 临时 `std::string` → 多次 `push_back`/`append`。
+
+决定在不改变任何 RESP2 线协议、错误处理、TTL 或主从复制语义的前提下实施两项改动：
+
+1. **零预算关闭槽写日志**：`CacheEngine` 新增 `SetBinlogEnabled(bool)`；`MasterReplicator::SetGlobalBinlogBudget(0)` 立即关闭全部 100,003 槽的 `log_writes_` 并清空既有 `BinlogBuffer`，同时将滞后副本槽标记 `need_snapshot = true`，`CollectGarbage()` 与 `EnforceBudget()` 在 `!binlog_enabled_` / `budget == 0` 时直接返回；恢复正预算时重新开启。`published_seq` 正常推进，副本仍经槽快照完整收敛。`budget > 0`（含默认 64 MiB）行为不变。
+2. **固定形态 RESP2 快路径与快速响应编码**：`RespCodec::TryNextFastCommand()` 对 `*2\r\n$3\r\nGET\r\n...` 与 `*3\r\n$3\r\nSET\r\n...` 走内联解析（严格校验 `max_bulk_bytes` / `max_array_elements` 与无符号溢出边界，任何不完整或异常均无副作用回退 `NextCommandViews`）；`HashSlot::VisitString` 对 `<= 4096 B` 字符串在 `value_mutex_` 内直接回调写入响应缓冲、对 `> 4096 B` 仅 O(1) pin 住不可变 `ObjectMap` 根并在释放锁后读取（全程零字符串深拷贝与零 `Response` 分配）；`HashSlot::SetPlainString` 复用 `MutateKey`；`AppendBulkStringFast`（`< 100 B` 栈上单次拼装、`>= 100 B` 几何预留防二次扩容退化）、`AppendOkRun`（连续纯 `SET` 批量 `memcpy` `32 × "+OK\r\n"`）并统一用于 `PackResponse`。主节点单批复用 `batch_now_us`；副本路径保持 `SlaveReplicator::ExecuteReadViews` 不变。
+
+**实测对照**（`proxy-benchmark`，全部 `failed = 0`）：
+- **原生 macOS ARM64**（Apple M5 Max，`benchmark/run_compare.py --groups A,B`）：`A1 String 200K` 峰值物理内存 `406.55 → 49.25 MiB`（**-87.9%**，稳态 `167.2 → 49.25 MiB`、`129.3 B/key`）；`A1 String 1M` 峰值 `552.0 → 147.69 MiB`（**-73.2%**）；`B2 GET d64` 单核 `cache_1w` `2.92M → 4.95M QPS`（**+69.5%**，`0.347 → 0.204 µs/op`，单核反超 Redis 3.83M +29%）；`B4 SET d64` `cache_1w` `1.42M → 2.04M`（+44%）、`cache_2w` `2.28M → 2.98M`（+31%，反超 Redis 2.68M）、`cache_4w` `4.45M → 4.95M` 且内存 `1,805 → 496 MiB`；固定 `40k SET` CPU 降至 `27.1%–28.6%`（低于 Redis `29.3%`）。
+- **Linux ARM64 容器**（GCC 12.2 Release，`glibc malloc`，无 5M 封顶）：`B2 GET d64` `cache_1w` `2.09M → 2.95M`（+41%）、`cache_4w` `8.86M → 14.87M`（**+67.8%**，`3.66×` Redis `4io`）；`B4 SET d64` `cache_1w` `695k → 1.60M`（**+130%**）、`cache_4w` `3.10M → 7.10M`（**+129%**，`2.56×` `cbtree_4w`、`2.13×` Redis `4io`），RSS `2,610 → 117 MiB`（**-95.5%**）；`S2 4KB SET d16` `cache_4w` `154k → 1.79M`（**11.56×**，`p99 167 → 0.643 ms`，RSS `5,022 → 158 MiB`）；`S2 4KB GET d16` `cache_4w` `3.33M → 4.36M`（+31%）。
+
+**回退条件**：两项改动均无持久化格式或线协议变更，回退只需还原相关源文件。[复制预算](src/repl/master_replicator.cpp) · [槽直读/写](src/cache/hash_slot.h) · [RESP 快路径](src/protocol/resp_codec.cpp) · [网络入口](src/net/server.cpp)
+
+**独立复核**：独立只读审查者（[Independent Optimization Reviewer](conversation://243cd106-5e20-4ddd-9150-d99ee689b226)）逐行核查了全量 diff、锁序与并发安全、RESP2 边界与错误一致性、复制语义及复杂度收敛；首轮检出的 1 项 P1（`AppendBulkStringFast`/`AppendOkRun` 精确 `reserve` 破坏几何扩容，已改为 `ReserveGeometric`）、1 项 P2（`FastParseBulk` 在 `3 <= max_bulk_bytes <= 8` 且含前导零长度时 `limit - digit` 下溢，已加 `digit > limit` 保护并补测）及 4 项 P3 建议（`VisitString` 大值 O(1) pin `ObjectMap` 根、`CollectGarbage` `!binlog_enabled_` 早退、复用 `command::kWrongTypeError`、文档同步）均已落实并经复核与全量门禁复验。

@@ -20,9 +20,40 @@ struct SlotSnapshot {
   std::uint64_t published_seq = 0;
 };
 
+enum class StringLookupStatus : std::uint8_t { kFound, kNotFound, kWrongType };
+
 class HashSlot {
  public:
   std::optional<RedisObject> Get(std::string_view key, std::uint64_t now_us) const;
+  // Invokes `fn(std::string_view)` directly when the key resolves to a live string.
+  // For values <= 4096 B, `fn` runs while holding `value_mutex_` (no deep copy or
+  // root refcount churn); callers must not re-enter HashSlot/CacheEngine inside `fn`.
+  // For larger values, pins the immutable ObjectMap root in O(1) and invokes `fn`
+  // after releasing `value_mutex_`, avoiding both a deep string copy and lock-held copies.
+  template <typename Fn>
+  StringLookupStatus VisitString(std::string_view key, std::uint64_t now_us, Fn&& fn) const {
+    constexpr std::size_t kInlineCopyLimit = 4096;
+    ObjectMap pinned_map;
+    const PackedString* large_str = nullptr;
+    {
+      std::lock_guard<std::mutex> value_lock(value_mutex_);
+      const RedisObject* found = redis_obj_map_.FindAs(key);
+      if (found == nullptr || found->IsExpired(now_us)) return StringLookupStatus::kNotFound;
+      const PackedString* str = found->StringValue();
+      if (found->Type() != RedisObjectType::kString || str == nullptr) {
+        return StringLookupStatus::kWrongType;
+      }
+      if (str->Size() <= kInlineCopyLimit) {
+        fn(str->View());
+        return StringLookupStatus::kFound;
+      }
+      pinned_map = redis_obj_map_;
+      large_str = str;
+    }
+    fn(large_str->View());
+    return StringLookupStatus::kFound;
+  }
+  WriteResult SetPlainString(std::string_view key, std::string_view value, std::uint64_t now_us);
   // Visitor references are valid only for the duration of each callback.
   void ForEachLiveObject(
       std::uint64_t now_us,

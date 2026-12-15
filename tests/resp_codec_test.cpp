@@ -207,3 +207,117 @@ CACHE_TEST(RespCodecRejectsInvalidBulkElementsAndTrailers) {
                   "empty array parses cleanly");
   }
 }
+
+CACHE_TEST(RespCodecFastCommandParsesGetAndSetAndFallsBackCleanly) {
+  RespCodec codec;
+  test::Require(
+      codec.AppendBytes("*2\r\n$3\r\nget\r\n$0\r\n\r\n"
+                        "*2\r\n$3\r\nGeT\r\n$3\r\nfoo\r\n"
+                        "*3\r\n$3\r\nsEt\r\n$1\r\nk\r\n$0\r\n\r\n"
+                        "*3\r\n$3\r\nSET\r\n$4\r\nkey1\r\n$5\r\nval01\r\n"
+                        "*5\r\n$3\r\nSET\r\n$1\r\nx\r\n$1\r\n1\r\n$2\r\nEX\r\n$2\r\n10\r\n"
+                        "*2\r\n$3\r\nGET\r\n$4\r\nab"),
+      "fast-path mixed pipeline appends");
+
+  auto c1 = codec.TryNextFastCommand();
+  test::Require(c1.kind == protocol::FastCommandKind::kGet && c1.key.empty(),
+                "lowercase GET with empty key uses fast path");
+  auto c2 = codec.TryNextFastCommand();
+  test::Require(c2.kind == protocol::FastCommandKind::kGet && c2.key == "foo",
+                "mixed-case GET uses fast path");
+  auto c3 = codec.TryNextFastCommand();
+  test::Require(c3.kind == protocol::FastCommandKind::kSet && c3.key == "k" && c3.value.empty(),
+                "mixed-case SET with empty value uses fast path");
+  auto c4 = codec.TryNextFastCommand();
+  test::Require(
+      c4.kind == protocol::FastCommandKind::kSet && c4.key == "key1" && c4.value == "val01",
+      "plain 3-arg SET uses fast path");
+
+  // 5-arg SET with EX option falls back to generic parser without advancing.
+  auto c5 = codec.TryNextFastCommand();
+  test::Require(c5.kind == protocol::FastCommandKind::kNone,
+                "SET with options falls back to NextCommandViews");
+  std::vector<std::string_view> views;
+  test::Require(codec.NextCommandViews(&views) && views.size() == 5 && views[3] == "EX",
+                "generic parser handles SET with options");
+
+  // Incomplete GET falls back and waits for more bytes.
+  test::Require(codec.TryNextFastCommand().kind == protocol::FastCommandKind::kNone,
+                "truncated GET returns kNone");
+  test::Require(!codec.NextCommandViews(&views) && !codec.HasProtocolError(),
+                "truncated GET waits for more bytes");
+  test::Require(codec.AppendBytes("cd\r\n"), "remaining bytes arrive");
+  auto c6 = codec.TryNextFastCommand();
+  test::Require(c6.kind == protocol::FastCommandKind::kGet && c6.key == "abcd",
+                "completed GET parses on fast path");
+
+  // Malformed trailer, bulk limit, and array limit fall back to exact protocol errors.
+  {
+    RespCodec bad;
+    bad.AppendBytes("*2\r\n$3\r\nGET\r\n$2\r\nabXX");
+    test::Require(bad.TryNextFastCommand().kind == protocol::FastCommandKind::kNone &&
+                      !bad.HasProtocolError(),
+                  "bad trailer does not swallow error in fast path");
+    test::Require(!bad.NextCommandViews(&views) && bad.HasProtocolError() &&
+                      bad.ProtocolError() == "invalid bulk trailer",
+                  "generic fallback reports exact bulk trailer error");
+  }
+  {
+    RespCodec small_bulk(1024, 4, 16);
+    small_bulk.AppendBytes("*2\r\n$3\r\nGET\r\n$5\r\nabcde\r\n");
+    test::Require(small_bulk.TryNextFastCommand().kind == protocol::FastCommandKind::kNone,
+                  "oversized bulk falls back");
+    test::Require(!small_bulk.NextCommandViews(&views) && small_bulk.HasProtocolError() &&
+                      small_bulk.ProtocolError() == "bulk length limit",
+                  "generic fallback enforces max_bulk_bytes");
+  }
+  {
+    RespCodec small_bulk_leading_zero(1024, 4, 16);
+    small_bulk_leading_zero.AppendBytes("*2\r\n$3\r\nGET\r\n$05\r\nabcde\r\n");
+    test::Require(
+        small_bulk_leading_zero.TryNextFastCommand().kind == protocol::FastCommandKind::kNone,
+        "leading-zero oversized bulk falls back without unsigned underflow");
+    test::Require(!small_bulk_leading_zero.NextCommandViews(&views) &&
+                      small_bulk_leading_zero.HasProtocolError() &&
+                      small_bulk_leading_zero.ProtocolError() == "bulk length limit",
+                  "generic fallback rejects leading-zero oversized bulk");
+  }
+  {
+    RespCodec tiny_array(1024, 1024, 2);
+    tiny_array.AppendBytes("*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\nb\r\n");
+    test::Require(tiny_array.TryNextFastCommand().kind == protocol::FastCommandKind::kNone,
+                  "array exceeding max_array_elements falls back");
+    test::Require(!tiny_array.NextCommandViews(&views) && tiny_array.HasProtocolError(),
+                  "generic fallback enforces max_array_elements");
+  }
+}
+
+CACHE_TEST(RespCodecFastPackersMatchStandardWireFormat) {
+  std::string out;
+  for (std::size_t len : {std::size_t{0}, std::size_t{3}, std::size_t{9}, std::size_t{10},
+                          std::size_t{16}, std::size_t{99}, std::size_t{100}, std::size_t{4096}}) {
+    const std::string payload(len, 'z');
+    out.clear();
+    protocol::AppendBulkStringFast(payload, &out);
+    std::string expected;
+    redis::PackBulkString(payload, &expected);
+    test::RequireEqual(out, expected, "AppendBulkStringFast matches redis::PackBulkString");
+  }
+
+  for (std::size_t count : {std::size_t{0}, std::size_t{1}, std::size_t{31}, std::size_t{32},
+                            std::size_t{33}, std::size_t{100}}) {
+    out.clear();
+    protocol::AppendOkRun(count, &out);
+    std::string expected;
+    for (std::size_t i = 0; i < count; ++i) expected += "+OK\r\n";
+    test::RequireEqual(out, expected, "AppendOkRun matches repeated +OK\\r\\n");
+  }
+
+  out.clear();
+  protocol::AppendIntegerFast(0, &out);
+  protocol::AppendIntegerFast(-1, &out);
+  protocol::AppendIntegerFast(std::numeric_limits<std::int64_t>::min(), &out);
+  protocol::AppendIntegerFast(std::numeric_limits<std::int64_t>::max(), &out);
+  test::RequireEqual(out, ":0\r\n:-1\r\n:-9223372036854775808\r\n:9223372036854775807\r\n",
+                     "AppendIntegerFast handles edge integers");
+}

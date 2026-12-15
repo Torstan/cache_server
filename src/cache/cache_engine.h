@@ -20,6 +20,13 @@ class CacheEngine {
   std::optional<RedisObject> Get(std::string_view key, std::uint64_t now_us) const {
     return SlotForKey(key).Get(key, now_us);
   }
+  template <typename Fn>
+  StringLookupStatus VisitString(std::string_view key, std::uint64_t now_us, Fn&& fn) const {
+    return SlotForKey(key).VisitString(key, now_us, std::forward<Fn>(fn));
+  }
+  WriteResult SetPlainString(std::string_view key, std::string_view value, std::uint64_t now_us) {
+    return SlotForKey(key).SetPlainString(key, value, now_us);
+  }
   void ForEachLiveObjectInSlot(
       std::size_t slot_id, std::uint64_t now_us,
       const std::function<void(const PackedString&, const RedisObject&)>& visitor) const {
@@ -49,9 +56,10 @@ class CacheEngine {
   void MarkSlotReplicaAppliedSeq(std::size_t slot_id, std::uint64_t seq) {
     SlotById(slot_id).MarkReplicaAppliedSeq(seq);
   }
-  void DisableBinlog() {
-    for (std::size_t i = 0; i < common::kSlotCount; ++i) slots_[i].SetLogWrites(false);
+  void SetBinlogEnabled(bool enabled) {
+    for (std::size_t i = 0; i < common::kSlotCount; ++i) slots_[i].SetLogWrites(enabled);
   }
+  void DisableBinlog() { SetBinlogEnabled(false); }
 
   HashSlot& SlotForKey(std::string_view key) { return slots_[common::SlotForKey(key)]; }
   const HashSlot& SlotForKey(std::string_view key) const { return slots_[common::SlotForKey(key)]; }

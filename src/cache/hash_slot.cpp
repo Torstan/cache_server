@@ -49,6 +49,19 @@ std::optional<RedisObject> HashSlot::Get(std::string_view key, std::uint64_t now
   return *found;
 }
 
+WriteResult HashSlot::SetPlainString(std::string_view key, std::string_view value,
+                                     std::uint64_t now_us) {
+  return MutateKey(
+      key,
+      [value](const RedisObject*) -> MutationResult {
+        return {true, RedisObject::MakeString(value)};
+      },
+      [key, value]() {
+        return BinlogRecord{0, {"SET", std::string(key), std::string(value)}, 0, 0};
+      },
+      now_us);
+}
+
 void HashSlot::ForEachLiveObject(
     std::uint64_t now_us,
     const std::function<void(const PackedString&, const RedisObject&)>& visitor) const {

@@ -175,10 +175,29 @@ void MasterReplicator::Maintain() {
 void MasterReplicator::SetGlobalBinlogBudget(std::size_t bytes) {
   std::lock_guard<std::mutex> lock(mutex_);
   global_binlog_budget_bytes_ = bytes;
+  if (engine_ == nullptr) return;
+  if (bytes == 0 && binlog_enabled_) {
+    engine_->SetBinlogEnabled(false);
+    binlog_enabled_ = false;
+    if (!replicas_.empty()) {
+      for (std::size_t slot_id = 0; slot_id < engine_->SlotCount(); ++slot_id) {
+        const auto published = engine_->SlotById(slot_id).Snapshot().published_seq;
+        for (auto& replica : replicas_) {
+          if (replica.slots[slot_id].acked_seq < published) {
+            replica.slots[slot_id].need_snapshot = true;
+            replica.slots[slot_id].sent_seq = replica.slots[slot_id].acked_seq;
+          }
+        }
+      }
+    }
+  } else if (bytes > 0 && !binlog_enabled_) {
+    engine_->SetBinlogEnabled(true);
+    binlog_enabled_ = true;
+  }
 }
 
 void MasterReplicator::CollectGarbage() {
-  if (engine_ == nullptr || replicas_.empty()) {
+  if (engine_ == nullptr || replicas_.empty() || !binlog_enabled_) {
     return;
   }
   for (std::size_t slot_id = 0; slot_id < engine_->SlotCount(); ++slot_id) {
@@ -191,7 +210,7 @@ void MasterReplicator::CollectGarbage() {
 }
 
 void MasterReplicator::EnforceBudget() {
-  if (engine_ == nullptr) {
+  if (engine_ == nullptr || global_binlog_budget_bytes_ == 0) {
     return;
   }
   std::size_t total = 0;

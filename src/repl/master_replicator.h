@@ -52,6 +52,7 @@ class MasterReplicator {
   std::vector<ReplicaSession> replicas_;
   std::uint64_t next_session_seq_ = 1;
   std::size_t global_binlog_budget_bytes_ = std::numeric_limits<std::size_t>::max();
+  bool binlog_enabled_ = true;
 };
 
 }  // namespace repl

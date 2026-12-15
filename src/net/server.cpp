@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "co_routine.h"
+#include "command/command_util.h"
 #include "common/parse_utils.h"
 #include "common/time.h"
 #include "conn_util/endpoint.h"
@@ -244,6 +245,7 @@ class Worker {
 
   bool ProcessInput(Task* task, protocol::RespCodec* codec, std::vector<std::string_view>* args,
                     std::string* out, FdWatcher* watcher) {
+    const bool is_replica = config_ != nullptr && config_->role == ServerRole::kReplica;
     const bool repl_master = master_replicator_ && config_ && config_->role == ServerRole::kMaster;
     std::function<bool(std::string_view, std::size_t)> accept;
     if (repl_master) {
@@ -253,35 +255,78 @@ class Worker {
       };
     }
 
-    while (codec->NextCommandViews(args, accept)) {
-      if (args->empty()) continue;
+    if (!is_replica) {
+      const std::uint64_t batch_now_us = common::NowMicros();
+      std::size_t pending_ok_runs = 0;
+      auto flush_ok_runs = [&]() {
+        if (pending_ok_runs > 0) {
+          protocol::AppendOkRun(pending_ok_runs, out);
+          pending_ok_runs = 0;
+        }
+      };
+
+      for (;;) {
+        const protocol::FastCommand fast = codec->TryNextFastCommand();
+        if (fast.kind == protocol::FastCommandKind::kGet) {
+          flush_ok_runs();
 #if defined(__APPLE__)
-      ++tick_commands_;
+          ++tick_commands_;
 #endif
-      if (repl_master && IsCacheReplCommand(*args)) {
-        auto frame = repl::DecodeFrame(*args);
-        if (!frame || frame->subcmd != repl::Subcmd::kHello) {
-          protocol::PackResponse(protocol::Response::Error("ERR invalid repl frame or version"),
-                                 out);
+          const auto st = engine_->VisitString(fast.key, batch_now_us, [out](std::string_view val) {
+            protocol::AppendBulkStringFast(val, out);
+          });
+          if (st == cache::StringLookupStatus::kNotFound) {
+            protocol::AppendNullBulkFast(out);
+          } else if (st == cache::StringLookupStatus::kWrongType) {
+            protocol::AppendErrorFast(command::kWrongTypeError, out);
+          }
           continue;
         }
-        auto frames = master_replicator_->Poll(*frame, 4096);
-        if (!out->empty() && !WriteAll(task->fd, watcher, *out)) return false;
-        out->clear();
-        for (const repl::Frame& outbound : frames) {
-          if (!WriteAll(task->fd, watcher, repl::EncodeFrame(outbound))) return false;
+        if (fast.kind == protocol::FastCommandKind::kSet) {
+#if defined(__APPLE__)
+          ++tick_commands_;
+#endif
+          engine_->SetPlainString(fast.key, fast.value, batch_now_us);
+          ++pending_ok_runs;
+          continue;
         }
-        return false;
+
+        flush_ok_runs();
+        if (!codec->NextCommandViews(args, accept)) break;
+        if (args->empty()) continue;
+#if defined(__APPLE__)
+        ++tick_commands_;
+#endif
+        if (repl_master && IsCacheReplCommand(*args)) {
+          auto frame = repl::DecodeFrame(*args);
+          if (!frame || frame->subcmd != repl::Subcmd::kHello) {
+            protocol::PackResponse(protocol::Response::Error("ERR invalid repl frame or version"),
+                                   out);
+            continue;
+          }
+          auto frames = master_replicator_->Poll(*frame, 4096);
+          if (!out->empty() && !WriteAll(task->fd, watcher, *out)) return false;
+          out->clear();
+          for (const repl::Frame& outbound : frames) {
+            if (!WriteAll(task->fd, watcher, repl::EncodeFrame(outbound))) return false;
+          }
+          return false;
+        }
+        protocol::PackResponse(dispatcher_->Execute(*args, *engine_, batch_now_us), out);
       }
-      if (config_ && config_->role == ServerRole::kReplica) {
+      flush_ok_runs();
+    } else {
+      while (codec->NextCommandViews(args, accept)) {
+        if (args->empty()) continue;
+#if defined(__APPLE__)
+        ++tick_commands_;
+#endif
         auto response = slave_replicator_
                             ? slave_replicator_->ExecuteReadViews(*args, common::NowMicros(),
                                                                   config_->replica_reads)
                             : protocol::Response::Error("TRYAGAIN replica is unavailable");
         protocol::PackResponse(response, out);
-        continue;
       }
-      protocol::PackResponse(dispatcher_->Execute(*args, *engine_, common::NowMicros()), out);
     }
     if (!codec->HasProtocolError()) {
       codec->Compact();

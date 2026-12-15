@@ -332,3 +332,50 @@ CACHE_TEST(LargeHashTrieHandlesConcurrentReadsWritesAndSnapshots) {
   test::Require(!failed.load(),
                 "concurrent reads, writes, and V1 snapshots stay consistent on Hash-Trie");
 }
+
+CACHE_TEST(HashSlotVisitStringAndSetPlainStringPreserveSemantics) {
+  cache::CacheEngine engine;
+  command::CommandDispatcher dispatcher;
+  constexpr std::uint64_t t0 = 1'000'000;
+
+  // Missing key -> kNotFound
+  bool called = false;
+  auto st = engine.VisitString("missing", t0, [&](std::string_view) { called = true; });
+  test::Require(st == cache::StringLookupStatus::kNotFound && !called,
+                "VisitString reports kNotFound on missing key");
+
+  // Small (<= 4096 B) and large (> 4096 B) strings
+  const std::string small_val = "hello-world-16bb";
+  const std::string large_val(8192, 'L');
+  engine.SetPlainString("k_small", small_val, t0);
+  engine.SetPlainString("k_large", large_val, t0);
+
+  std::string got;
+  st = engine.VisitString("k_small", t0, [&](std::string_view v) { got.assign(v); });
+  test::Require(st == cache::StringLookupStatus::kFound && got == small_val,
+                "VisitString reads inline small string");
+
+  got.clear();
+  st = engine.VisitString("k_large", t0, [&](std::string_view v) { got.assign(v); });
+  test::Require(st == cache::StringLookupStatus::kFound && got == large_val,
+                "VisitString reads large string outside value_mutex_");
+
+  // Expired key -> kNotFound; SetPlainString clears TTL
+  test::Require(engine.Expire("k_small", 1, t0), "expire sets TTL");
+  st = engine.VisitString("k_small", t0 + 2'000'000, [&](std::string_view) { called = true; });
+  test::Require(st == cache::StringLookupStatus::kNotFound && !called,
+                "VisitString treats expired string as kNotFound");
+  engine.SetPlainString("k_small", "fresh", t0);
+  test::Require(engine.Ttl("k_small", t0) == -1, "SetPlainString clears existing TTL");
+
+  // Non-string key -> kWrongType; SetPlainString overwrites non-string
+  dispatcher.Execute(std::vector<std::string>{"HSET", "hkey", "f", "v"}, engine, t0);
+  st = engine.VisitString("hkey", t0, [&](std::string_view) { called = true; });
+  test::Require(st == cache::StringLookupStatus::kWrongType && !called,
+                "VisitString reports kWrongType on hash");
+  engine.SetPlainString("hkey", "now-string", t0);
+  got.clear();
+  st = engine.VisitString("hkey", t0, [&](std::string_view v) { got.assign(v); });
+  test::Require(st == cache::StringLookupStatus::kFound && got == "now-string",
+                "SetPlainString overwrites non-string object");
+}

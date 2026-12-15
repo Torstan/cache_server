@@ -21,6 +21,14 @@ struct BulkArrayResult {
   const char* error = "";
 };
 
+enum class FastCommandKind : std::uint8_t { kNone, kGet, kSet };
+
+struct FastCommand {
+  FastCommandKind kind = FastCommandKind::kNone;
+  std::string_view key;
+  std::string_view value;
+};
+
 // Unpacks one top-level RESP array of bulk strings into zero-copy views backed
 // by `input`. Optional `accept` runs once the first element arrives, before
 // sizing `out` to the full array.
@@ -37,6 +45,11 @@ class RespCodec {
   bool AppendBytes(std::string_view bytes);
   std::optional<CommandArgs> NextCommand(
       const std::function<bool(std::string_view, std::size_t)>& accept = {});
+  // Fast inline parser for fixed-shape GET (`*2\r\n$3\r\nGET\r\n...`) and
+  // plain 3-arg SET (`*3\r\n$3\r\nSET\r\n...`). Returns kNone without advancing
+  // on any non-matching, partial, or malformed input so callers can fall back to
+  // NextCommandViews() with identical error semantics.
+  FastCommand TryNextFastCommand();
   // Parses one command into zero-copy views backed by the codec's internal stream.
   // Views remain valid until the next AppendBytes(), Compact(), or NextCommand() call.
   bool NextCommandViews(std::vector<std::string_view>* args_out,
@@ -55,6 +68,12 @@ class RespCodec {
   std::string protocol_error_text_;
 };
 
+void AppendBulkStringFast(std::string_view value, std::string* out);
+void AppendNullBulkFast(std::string* out);
+void AppendSimpleStringFast(std::string_view value, std::string* out);
+void AppendErrorFast(std::string_view value, std::string* out);
+void AppendIntegerFast(std::int64_t value, std::string* out);
+void AppendOkRun(std::size_t count, std::string* out);
 void PackResponse(const Response& response, std::string* out);
 
 }  // namespace protocol
