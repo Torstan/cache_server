@@ -64,6 +64,27 @@ void AppendPrefixedLineFast(char prefix, std::string_view value, std::string* ou
   out->append("\r\n", 2);
 }
 
+void AppendSimpleStringFast(std::string_view value, std::string* out) {
+  AppendPrefixedLineFast('+', value, out);
+}
+
+void AppendIntegerFast(std::int64_t value, std::string* out) {
+  char buf[32];
+  char* end = buf + sizeof(buf);
+  char* cur = end;
+  *--cur = '\n';
+  *--cur = '\r';
+  std::uint64_t mag = static_cast<std::uint64_t>(value);
+  if (value < 0) mag = std::uint64_t{0} - mag;
+  do {
+    *--cur = static_cast<char>('0' + (mag % 10));
+    mag /= 10;
+  } while (mag != 0);
+  if (value < 0) *--cur = '-';
+  *--cur = ':';
+  out->append(cur, static_cast<std::size_t>(end - cur));
+}
+
 redis::RespStatus ReadCrlfLine(std::string_view input, std::size_t start,
                                std::string_view* line_out, std::size_t* next_pos_out,
                                const char** error_out) noexcept {
@@ -210,15 +231,18 @@ void RespCodec::GrowBuffer(std::size_t min_capacity) {
   stream_cap_ = new_cap;
 }
 
-bool RespCodec::AppendBytes(std::string_view bytes) {
-  if (protocol_error_) return false;
+void RespCodec::ResetOrCompactForWrite(std::size_t needed_tail) {
   if (read_offset_ == stream_size_) {
     stream_size_ = 0;
     read_offset_ = 0;
   } else if (read_offset_ > 0 && (read_offset_ >= kMaxRetainedStreamBytes ||
-                                  bytes.size() > stream_cap_ - stream_size_)) {
+                                  needed_tail > stream_cap_ - stream_size_)) {
     Compact();
   }
+}
+
+bool RespCodec::AppendBytes(std::string_view bytes) {
+  if (protocol_error_) return false;
   const std::size_t unread = stream_size_ - read_offset_;
   if (bytes.size() > max_stream_bytes_ || unread > max_stream_bytes_ - bytes.size()) {
     protocol_error_ = true;
@@ -226,6 +250,7 @@ bool RespCodec::AppendBytes(std::string_view bytes) {
     return false;
   }
   if (bytes.empty()) return true;
+  ResetOrCompactForWrite(bytes.size());
   if (bytes.size() > stream_cap_ - stream_size_) {
     GrowBuffer(stream_size_ + bytes.size());
   }
@@ -236,13 +261,6 @@ bool RespCodec::AppendBytes(std::string_view bytes) {
 
 bool RespCodec::PrepareReadBuffer(std::size_t desired_bytes, char** out_ptr, std::size_t* out_cap) {
   if (protocol_error_) return false;
-  if (read_offset_ == stream_size_) {
-    stream_size_ = 0;
-    read_offset_ = 0;
-  } else if (read_offset_ > 0 && (read_offset_ >= kMaxRetainedStreamBytes ||
-                                  desired_bytes > max_stream_bytes_ - stream_size_)) {
-    Compact();
-  }
   const std::size_t unread = stream_size_ - read_offset_;
   if (unread >= max_stream_bytes_) {
     protocol_error_ = true;
@@ -251,11 +269,9 @@ bool RespCodec::PrepareReadBuffer(std::size_t desired_bytes, char** out_ptr, std
   }
   const std::size_t remaining = max_stream_bytes_ - unread;
   const std::size_t want = std::min(std::max<std::size_t>(desired_bytes, 1), remaining);
+  ResetOrCompactForWrite(want);
   if (want > stream_cap_ - stream_size_) {
-    if (read_offset_ > 0) Compact();
-    if (want > stream_cap_ - stream_size_) {
-      GrowBuffer(stream_size_ + want);
-    }
+    GrowBuffer(stream_size_ + want);
   }
   *out_ptr = stream_.get() + stream_size_;
   *out_cap = std::min(stream_cap_ - stream_size_, remaining);
@@ -335,21 +351,6 @@ void RespCodec::Compact() {
   }
 }
 
-std::optional<CommandArgs> RespCodec::NextCommand(
-    const std::function<bool(std::string_view, std::size_t)>& accept) {
-  std::vector<std::string_view> views;
-  if (!NextCommandViews(&views, accept)) return std::nullopt;
-  CommandArgs command;
-  command.args.reserve(views.size());
-  for (std::string_view view : views) {
-    command.args.emplace_back(view);
-  }
-  if (read_offset_ == stream_size_ || read_offset_ >= kMaxRetainedStreamBytes) {
-    Compact();
-  }
-  return command;
-}
-
 void AppendBulkStringFast(std::string_view value, std::string* out) {
   const std::size_t len = value.size();
   if (len < 100) {
@@ -390,29 +391,8 @@ void AppendBulkStringFast(std::string_view value, std::string* out) {
 
 void AppendNullBulkFast(std::string* out) { out->append("$-1\r\n", 5); }
 
-void AppendSimpleStringFast(std::string_view value, std::string* out) {
-  AppendPrefixedLineFast('+', value, out);
-}
-
 void AppendErrorFast(std::string_view value, std::string* out) {
   AppendPrefixedLineFast('-', value, out);
-}
-
-void AppendIntegerFast(std::int64_t value, std::string* out) {
-  char buf[32];
-  char* end = buf + sizeof(buf);
-  char* cur = end;
-  *--cur = '\n';
-  *--cur = '\r';
-  std::uint64_t mag = static_cast<std::uint64_t>(value);
-  if (value < 0) mag = std::uint64_t{0} - mag;
-  do {
-    *--cur = static_cast<char>('0' + (mag % 10));
-    mag /= 10;
-  } while (mag != 0);
-  if (value < 0) *--cur = '-';
-  *--cur = ':';
-  out->append(cur, static_cast<std::size_t>(end - cur));
 }
 
 void AppendOkRun(std::size_t count, std::string* out) {

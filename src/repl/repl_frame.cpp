@@ -203,10 +203,12 @@ std::optional<Frame> DecodeFrame(const std::vector<std::string_view>& args) {
 }
 
 std::optional<Frame> DecodeFrame(std::string_view wire) {
-  protocol::RespCodec codec(wire.size(), wire.size(), kMaxFrameElements);
-  if (!codec.AppendBytes(wire)) return std::nullopt;
   std::vector<std::string_view> args;
-  if (!codec.NextCommandViews(&args) || codec.BufferedBytes() != 0) return std::nullopt;
+  const auto parsed =
+      protocol::UnpackBulkArray(wire, &args, redis::RespLimits{wire.size(), kMaxFrameElements, 1});
+  if (parsed.status != redis::RespStatus::kOk || parsed.consumed != wire.size()) {
+    return std::nullopt;
+  }
   return DecodeFrame(args);
 }
 

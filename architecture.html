@@ -322,7 +322,7 @@
       <div class="notes">
         <div>
           <h3>对象和值</h3>
-          <p>槽的 <code>ObjectMap</code> 用透明比较器 <code>PackedStringLess</code> 驱动的不可变 AVL 保存键（零临时键分配）。每个 <code>RedisObject</code> 占 40 字节，持有值和绝对截止时刻。小集合在单块内按键序排列，大集合晋升为 8 路持久化 Hash-Trie 后按哈希序遍历（<code>ZRANGE BYLEX</code> 与快照编码在冷路径排序）。持有当前版本期间，调用方可以借用 HASH 字段值的视图和 ZSET 分数指针。</p>
+          <p>槽的 <code>ObjectMap</code> 用透明比较器 <code>PackedStringLess</code> 驱动的不可变 AVL 保存键（零临时键分配）。每个 <code>RedisObject</code> 占 32 字节（类型由 <code>std::variant</code> 索引直接推导），持有值和绝对截止时刻。小集合在单块内按键序排列，大集合晋升为 8 路持久化 Hash-Trie 后按哈希序遍历（<code>ZRANGE BYLEX</code> 与快照编码在冷路径排序）。持有当前版本期间，调用方可以借用 HASH 字段值的视图和 ZSET 分数指针。</p>
         </div>
         <div>
           <h3>日志记录实际变更</h3>

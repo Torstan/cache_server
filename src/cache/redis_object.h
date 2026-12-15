@@ -4,6 +4,7 @@
 #include <functional>
 #include <optional>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -48,20 +49,12 @@ class RedisObject {
  public:
   RedisObject() = default;
 
-  static RedisObject MakeString(std::string_view value) {
-    return RedisObject(RedisObjectType::kString, PackedString(value));
-  }
-  static RedisObject MakeHash(HashValue value) {
-    return RedisObject(RedisObjectType::kHash, std::move(value));
-  }
-  static RedisObject MakeSet(SetValue value) {
-    return RedisObject(RedisObjectType::kSet, std::move(value));
-  }
-  static RedisObject MakeZSet(ZSetValue value) {
-    return RedisObject(RedisObjectType::kZSet, std::move(value));
-  }
+  static RedisObject MakeString(std::string_view value) { return RedisObject(PackedString(value)); }
+  static RedisObject MakeHash(HashValue value) { return RedisObject(std::move(value)); }
+  static RedisObject MakeSet(SetValue value) { return RedisObject(std::move(value)); }
+  static RedisObject MakeZSet(ZSetValue value) { return RedisObject(std::move(value)); }
 
-  RedisObjectType Type() const { return type_; }
+  RedisObjectType Type() const noexcept { return static_cast<RedisObjectType>(value_.index()); }
   bool IsExpired(std::uint64_t now_us) const { return deadline_us_ != 0 && now_us >= deadline_us_; }
   std::uint64_t DeadlineUs() const { return deadline_us_; }
   RedisObject WithDeadline(std::uint64_t deadline_us) const& {
@@ -81,14 +74,34 @@ class RedisObject {
 
  private:
   using ValueVariant = std::variant<PackedString, HashValue, SetValue, ZSetValue>;
-  RedisObject(RedisObjectType type, ValueVariant value) : type_(type), value_(std::move(value)) {}
+  static_assert(
+      std::is_same_v<std::variant_alternative_t<static_cast<std::size_t>(RedisObjectType::kString),
+                                                ValueVariant>,
+                     PackedString>);
+  static_assert(std::is_same_v<std::variant_alternative_t<
+                                   static_cast<std::size_t>(RedisObjectType::kHash), ValueVariant>,
+                               HashValue>);
+  static_assert(
+      std::is_same_v<
+          std::variant_alternative_t<static_cast<std::size_t>(RedisObjectType::kSet), ValueVariant>,
+          SetValue>);
+  static_assert(std::is_same_v<std::variant_alternative_t<
+                                   static_cast<std::size_t>(RedisObjectType::kZSet), ValueVariant>,
+                               ZSetValue>);
+  static_assert(std::is_nothrow_move_constructible_v<PackedString> &&
+                    std::is_nothrow_move_constructible_v<HashValue> &&
+                    std::is_nothrow_move_constructible_v<SetValue> &&
+                    std::is_nothrow_move_constructible_v<ZSetValue>,
+                "All alternatives must be nothrow-movable so ValueVariant is never valueless");
 
-  RedisObjectType type_ = RedisObjectType::kString;
+  explicit RedisObject(ValueVariant value) noexcept : value_(std::move(value)) {}
+
   std::uint64_t deadline_us_ = 0;
   ValueVariant value_;
 };
 
-static_assert(sizeof(RedisObject) == 40, "Collection handles must fit the existing RedisObject");
+static_assert(sizeof(RedisObject) == 32,
+              "RedisObject derives Type() from ValueVariant without an extra tag field");
 
 struct MutationResult {
   bool changed = false;

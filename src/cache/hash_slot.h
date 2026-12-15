@@ -36,7 +36,7 @@ class HashSlot {
   HashSlot& operator=(HashSlot&&) = delete;
 
   // Binds this cold slot to an external hot root pointer and shared EBR domain
-  // owned by CacheEngine. Must be called before concurrent access.
+  // owned by CacheEngine. Must be called before use.
   void Bind(std::atomic<const SlotRoot*>* external_root, EbrDomain* ebr) noexcept;
 
   template <typename Fn>
@@ -46,23 +46,11 @@ class HashSlot {
     const RedisObject* found = root->map.FindAs(key);
     if (found == nullptr || found->IsExpired(now_us)) return StringLookupStatus::kNotFound;
     const PackedString* str = found->StringValue();
-    if (found->Type() != RedisObjectType::kString || str == nullptr) {
+    if (str == nullptr) {
       return StringLookupStatus::kWrongType;
     }
     fn(str->View());
     return StringLookupStatus::kFound;
-  }
-
-  std::optional<RedisObject> Get(std::string_view key, std::uint64_t now_us) const;
-
-  // Lock-free string lookup protected by EBR. Invokes `fn(std::string_view)`
-  // directly when `key` resolves to a live string; the view remains valid for
-  // the duration of `fn`.
-  template <typename Fn>
-  StringLookupStatus VisitString(std::string_view key, std::uint64_t now_us, Fn&& fn) const {
-    EbrGuard guard(Domain());
-    const SlotRoot* root = root_ptr_->load(std::memory_order_acquire);
-    return VisitStringInRoot(root, key, now_us, std::forward<Fn>(fn));
   }
 
   WriteResult SetPlainString(std::string_view key, std::string_view value, std::uint64_t now_us);
@@ -108,7 +96,6 @@ class HashSlot {
   WriteResult Del(std::string_view key, std::uint64_t now_us);
   std::size_t DeleteExpired(std::size_t max_keys, std::uint64_t now_us);
   bool Expire(std::string_view key, std::int64_t seconds, std::uint64_t now_us);
-  std::int64_t Ttl(std::string_view key, std::uint64_t now_us) const;
   SlotSnapshot Snapshot() const;
   std::uint64_t PublishedSeq() const;
   void InstallReplicaSnapshot(ObjectMap map, std::uint64_t seq);
@@ -124,7 +111,7 @@ class HashSlot {
   void AckLogsThrough(std::uint64_t seq) { (void)AckLogsThroughAndCountBytes(seq); }
 
  private:
-  EbrDomain& Domain() const noexcept { return ebr_ != nullptr ? *ebr_ : DefaultEbrDomain(); }
+  EbrDomain& Domain() const noexcept { return *ebr_; }
   ObjectMap SnapshotMap() const;
   void PublishRootUnlocked(const SlotRoot* next_root);
   std::uint64_t CommitUnlocked(ObjectMap next_map, BinlogRecord record, std::uint64_t now_us,
@@ -134,8 +121,7 @@ class HashSlot {
   BinlogBuffer binlog_buffer_;
   std::uint64_t slot_seq_ = 0;
   bool log_writes_ = true;
-  std::atomic<const SlotRoot*> local_root_{nullptr};
-  std::atomic<const SlotRoot*>* root_ptr_ = &local_root_;
+  std::atomic<const SlotRoot*>* root_ptr_ = nullptr;
   EbrDomain* ebr_ = nullptr;
 };
 

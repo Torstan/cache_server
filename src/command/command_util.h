@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -45,47 +46,47 @@ inline bool CheckedAddInt64(std::int64_t left, std::int64_t right, std::int64_t*
   return true;
 }
 
-template <cache::RedisObjectType Expected, typename Getter, typename Fn>
+template <typename Getter, typename Fn>
 protocol::Response ReadTyped(cache::CacheEngine& engine, std::string_view key, std::uint64_t now_us,
                              Getter getter, Fn&& fn) {
   const auto obj = engine.Get(key, now_us);
   if (!obj) return fn(static_cast<decltype(((*obj).*getter)())>(nullptr));
   const auto* value = ((*obj).*getter)();
-  if (obj->Type() != Expected || value == nullptr) {
+  if (value == nullptr) {
     return protocol::Response::Error(kWrongTypeError);
   }
   return fn(value);
 }
 
-template <cache::RedisObjectType Expected, typename Getter>
+template <typename Getter>
 protocol::Response CollectionSize(const std::vector<std::string_view>& args,
                                   cache::CacheEngine& engine, std::uint64_t now_us, Getter getter) {
-  return ReadTyped<Expected>(engine, args[1], now_us, getter, [](const auto* col) {
+  return ReadTyped(engine, args[1], now_us, getter, [](const auto* col) {
     return protocol::Response::Integer(col ? static_cast<std::int64_t>(col->Size()) : 0);
   });
 }
 
-template <cache::RedisObjectType Expected, typename Getter>
+template <typename Getter>
 protocol::Response CollectionContains(const std::vector<std::string_view>& args,
                                       cache::CacheEngine& engine, std::uint64_t now_us,
                                       Getter getter) {
-  return ReadTyped<Expected>(engine, args[1], now_us, getter, [&](const auto* col) {
+  return ReadTyped(engine, args[1], now_us, getter, [&](const auto* col) {
     return protocol::Response::Integer(col && col->ContainsAs(args[2]) ? 1 : 0);
   });
 }
 
-template <typename Value, cache::RedisObjectType Expected, typename Getter>
-const Value* CurrentOrEmpty(const cache::RedisObject* existing, Getter getter,
-                            std::uint64_t* deadline_us) {
+template <typename Getter>
+auto CurrentOrEmpty(const cache::RedisObject* existing, Getter getter, std::uint64_t* deadline_us) {
+  using Value = std::remove_const_t<std::remove_pointer_t<decltype(((*existing).*getter)())>>;
   static const Value kEmpty;
-  if (existing == nullptr) return &kEmpty;
+  if (existing == nullptr) return static_cast<const Value*>(&kEmpty);
   const Value* current = ((*existing).*getter)();
-  if (existing->Type() != Expected || current == nullptr) return nullptr;
+  if (current == nullptr) return static_cast<const Value*>(nullptr);
   *deadline_us = existing->DeadlineUs();
   return current;
 }
 
-template <cache::RedisObjectType Expected, typename Getter, typename Maker>
+template <typename Getter, typename Maker>
 protocol::Response EraseCollectionMembers(const std::vector<std::string_view>& args,
                                           cache::CacheEngine& engine, std::uint64_t now_us,
                                           Getter getter, Maker maker) {
@@ -96,7 +97,7 @@ protocol::Response EraseCollectionMembers(const std::vector<std::string_view>& a
       [&](const cache::RedisObject* existing) -> cache::MutationResult {
         if (existing == nullptr) return {false, std::nullopt};
         const auto* current = ((*existing).*getter)();
-        if (existing->Type() != Expected || current == nullptr) {
+        if (current == nullptr) {
           wrong_type = true;
           return {false, std::nullopt};
         }

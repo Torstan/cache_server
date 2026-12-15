@@ -223,8 +223,7 @@ protocol::Response IncrementZSetMember(CommandArgsView args, cache::CacheEngine&
       key,
       [&](const cache::RedisObject* existing) -> cache::MutationResult {
         std::uint64_t deadline_us = 0;
-        const auto* current = CurrentOrEmpty<cache::ZSetValue, cache::RedisObjectType::kZSet>(
-            existing, &cache::RedisObject::ZSet, &deadline_us);
+        const auto* current = CurrentOrEmpty(existing, &cache::RedisObject::ZSet, &deadline_us);
         if (current == nullptr) {
           error = kWrongTypeError;
           return {false, std::nullopt};
@@ -289,21 +288,20 @@ bool ParseZRangeOptions(CommandArgsView args, ZRangeOptions* options) {
 
 protocol::Response RankResponse(cache::CacheEngine& engine, std::uint64_t now_us,
                                 std::string_view key, std::string_view member, bool reverse) {
-  return ReadTyped<cache::RedisObjectType::kZSet>(
-      engine, key, now_us, &cache::RedisObject::ZSet,
-      [&](const cache::ZSetValue* zset) -> protocol::Response {
-        if (!zset) return protocol::Response::NullBulk();
-        const double* target = zset->FindAs(member);
-        if (!target) return protocol::Response::NullBulk();
-        const double score = *target;
-        std::int64_t rank = 0;
-        zset->ForEachView([&](std::string_view m, double s) {
-          const bool before = reverse ? (s > score || (s == score && m > member))
-                                      : (s < score || (s == score && m < member));
-          if (before) ++rank;
-        });
-        return protocol::Response::Integer(rank);
-      });
+  return ReadTyped(engine, key, now_us, &cache::RedisObject::ZSet,
+                   [&](const cache::ZSetValue* zset) -> protocol::Response {
+                     if (!zset) return protocol::Response::NullBulk();
+                     const double* target = zset->FindAs(member);
+                     if (!target) return protocol::Response::NullBulk();
+                     const double score = *target;
+                     std::int64_t rank = 0;
+                     zset->ForEachView([&](std::string_view m, double s) {
+                       const bool before = reverse ? (s > score || (s == score && m > member))
+                                                   : (s < score || (s == score && m < member));
+                       if (before) ++rank;
+                     });
+                     return protocol::Response::Integer(rank);
+                   });
 }
 
 }  // namespace
@@ -336,8 +334,7 @@ protocol::Response ExecZAdd(CommandArgsView args, cache::CacheEngine& engine,
       args[1],
       [&](const cache::RedisObject* existing) -> cache::MutationResult {
         std::uint64_t deadline_us = 0;
-        const auto* current = CurrentOrEmpty<cache::ZSetValue, cache::RedisObjectType::kZSet>(
-            existing, &cache::RedisObject::ZSet, &deadline_us);
+        const auto* current = CurrentOrEmpty(existing, &cache::RedisObject::ZSet, &deadline_us);
         if (current == nullptr) {
           wrong_type = true;
           return {false, std::nullopt};
@@ -403,24 +400,23 @@ protocol::Response ExecZAdd(CommandArgsView args, cache::CacheEngine& engine,
 
 protocol::Response ExecZScore(CommandArgsView args, cache::CacheEngine& engine,
                               std::uint64_t now_us) {
-  return ReadTyped<cache::RedisObjectType::kZSet>(
-      engine, args[1], now_us, &cache::RedisObject::ZSet, [&](const cache::ZSetValue* zset) {
-        const double* found = zset ? zset->FindAs(args[2]) : nullptr;
-        return found ? protocol::Response::BulkString(common::FormatDouble(*found))
-                     : protocol::Response::NullBulk();
-      });
+  return ReadTyped(engine, args[1], now_us, &cache::RedisObject::ZSet,
+                   [&](const cache::ZSetValue* zset) {
+                     const double* found = zset ? zset->FindAs(args[2]) : nullptr;
+                     return found ? protocol::Response::BulkString(common::FormatDouble(*found))
+                                  : protocol::Response::NullBulk();
+                   });
 }
 
 protocol::Response ExecZRem(CommandArgsView args, cache::CacheEngine& engine,
                             std::uint64_t now_us) {
-  return EraseCollectionMembers<cache::RedisObjectType::kZSet>(
-      args, engine, now_us, &cache::RedisObject::ZSet, &cache::RedisObject::MakeZSet);
+  return EraseCollectionMembers(args, engine, now_us, &cache::RedisObject::ZSet,
+                                &cache::RedisObject::MakeZSet);
 }
 
 protocol::Response ExecZCard(CommandArgsView args, cache::CacheEngine& engine,
                              std::uint64_t now_us) {
-  return CollectionSize<cache::RedisObjectType::kZSet>(args, engine, now_us,
-                                                       &cache::RedisObject::ZSet);
+  return CollectionSize(args, engine, now_us, &cache::RedisObject::ZSet);
 }
 
 protocol::Response ExecZRank(CommandArgsView args, cache::CacheEngine& engine,
@@ -439,16 +435,16 @@ protocol::Response ExecZCount(CommandArgsView args, cache::CacheEngine& engine,
   if (!ParseScoreBound(args[2], &lower) || !ParseScoreBound(args[3], &upper)) {
     return protocol::Response::Error(kInvalidFloatError);
   }
-  return ReadTyped<cache::RedisObjectType::kZSet>(
-      engine, args[1], now_us, &cache::RedisObject::ZSet, [&](const cache::ZSetValue* zset) {
-        std::int64_t count = 0;
-        if (zset) {
-          zset->ForEachView([&](std::string_view, double score) {
-            if (ScoreInRange(score, lower, upper)) ++count;
-          });
-        }
-        return protocol::Response::Integer(count);
-      });
+  return ReadTyped(engine, args[1], now_us, &cache::RedisObject::ZSet,
+                   [&](const cache::ZSetValue* zset) {
+                     std::int64_t count = 0;
+                     if (zset) {
+                       zset->ForEachView([&](std::string_view, double score) {
+                         if (ScoreInRange(score, lower, upper)) ++count;
+                       });
+                     }
+                     return protocol::Response::Integer(count);
+                   });
 }
 
 protocol::Response ExecZIncrBy(CommandArgsView args, cache::CacheEngine& engine,
@@ -484,7 +480,7 @@ protocol::Response ExecZRange(CommandArgsView args, cache::CacheEngine& engine,
     return protocol::Response::Error(kSyntaxError);
   }
 
-  return ReadTyped<cache::RedisObjectType::kZSet>(
+  return ReadTyped(
       engine, args[1], now_us, &cache::RedisObject::ZSet,
       [&](const cache::ZSetValue* zset) -> protocol::Response {
         if (!zset) return protocol::Response::Array({});

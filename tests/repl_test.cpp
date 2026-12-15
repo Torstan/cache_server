@@ -470,8 +470,9 @@ CACHE_TEST(SlaveApplyAllCommandTypesViaDispatcher) {
 
   // EXPIRE
   apply({"EXPIRE", "hash_key", "300"}, 300000000);
-  auto ttl = engine.Ttl("hash_key", now_us);
-  test::Require(ttl > 0, "EXPIRE sets TTL");
+  auto expired_hash = engine.Get("hash_key", now_us);
+  test::Require(expired_hash.has_value() && expired_hash->DeadlineUs() == now_us + 300000000,
+                "EXPIRE sets TTL");
 }
 
 CACHE_TEST(SlaveApplySaturatedExpireDoesNotDeleteKey) {

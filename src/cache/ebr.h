@@ -98,8 +98,6 @@ class EbrDomain {
   // by the calling thread as well as orphaned items from exited threads.
   void TryReclaim();
 
-  bool UsesMembarrier() const noexcept { return use_membarrier_; }
-
  private:
   struct OrphanBucket {
     std::uint64_t epoch = 0;
@@ -144,9 +142,5 @@ class EbrGuard {
   EbrDomain::ThreadSlot* slot_ = nullptr;
   bool used_overflow_ = false;
 };
-
-// Shared process-level domain used only by standalone HashSlot instances
-// created outside CacheEngine (e.g. unit tests).
-EbrDomain& DefaultEbrDomain();
 
 }  // namespace cache

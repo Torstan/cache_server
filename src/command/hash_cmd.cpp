@@ -19,8 +19,7 @@ protocol::Response ExecHashSet(CommandArgsView args, cache::CacheEngine& engine,
       args[1],
       [&](const cache::RedisObject* existing) -> cache::MutationResult {
         std::uint64_t deadline_us = 0;
-        const auto* current = CurrentOrEmpty<cache::HashValue, cache::RedisObjectType::kHash>(
-            existing, &cache::RedisObject::Hash, &deadline_us);
+        const auto* current = CurrentOrEmpty(existing, &cache::RedisObject::Hash, &deadline_us);
         if (current == nullptr) {
           wrong_type = true;
           return {false, std::nullopt};
@@ -44,7 +43,7 @@ protocol::Response ExecHashSet(CommandArgsView args, cache::CacheEngine& engine,
 template <typename Emit>
 protocol::Response CollectHash(CommandArgsView args, cache::CacheEngine& engine,
                                std::uint64_t now_us, std::size_t per_entry, Emit&& emit) {
-  return ReadTyped<cache::RedisObjectType::kHash>(
+  return ReadTyped(
       engine, args[1], now_us, &cache::RedisObject::Hash, [&](const cache::HashValue* hash) {
         std::vector<protocol::Response> values;
         if (hash) {
@@ -70,7 +69,7 @@ protocol::Response ExecHMSet(CommandArgsView args, cache::CacheEngine& engine,
 
 protocol::Response ExecHGet(CommandArgsView args, cache::CacheEngine& engine,
                             std::uint64_t now_us) {
-  return ReadTyped<cache::RedisObjectType::kHash>(
+  return ReadTyped(
       engine, args[1], now_us, &cache::RedisObject::Hash, [&](const cache::HashValue* hash) {
         const auto found = hash ? hash->FindView(args[2]) : std::nullopt;
         return found ? protocol::Response::BulkString(*found) : protocol::Response::NullBulk();
@@ -79,25 +78,23 @@ protocol::Response ExecHGet(CommandArgsView args, cache::CacheEngine& engine,
 
 protocol::Response ExecHDel(CommandArgsView args, cache::CacheEngine& engine,
                             std::uint64_t now_us) {
-  return EraseCollectionMembers<cache::RedisObjectType::kHash>(
-      args, engine, now_us, &cache::RedisObject::Hash, &cache::RedisObject::MakeHash);
+  return EraseCollectionMembers(args, engine, now_us, &cache::RedisObject::Hash,
+                                &cache::RedisObject::MakeHash);
 }
 
 protocol::Response ExecHExists(CommandArgsView args, cache::CacheEngine& engine,
                                std::uint64_t now_us) {
-  return CollectionContains<cache::RedisObjectType::kHash>(args, engine, now_us,
-                                                           &cache::RedisObject::Hash);
+  return CollectionContains(args, engine, now_us, &cache::RedisObject::Hash);
 }
 
 protocol::Response ExecHLen(CommandArgsView args, cache::CacheEngine& engine,
                             std::uint64_t now_us) {
-  return CollectionSize<cache::RedisObjectType::kHash>(args, engine, now_us,
-                                                       &cache::RedisObject::Hash);
+  return CollectionSize(args, engine, now_us, &cache::RedisObject::Hash);
 }
 
 protocol::Response ExecHStrLen(CommandArgsView args, cache::CacheEngine& engine,
                                std::uint64_t now_us) {
-  return ReadTyped<cache::RedisObjectType::kHash>(
+  return ReadTyped(
       engine, args[1], now_us, &cache::RedisObject::Hash, [&](const cache::HashValue* hash) {
         const auto found = hash ? hash->FindView(args[2]) : std::nullopt;
         return protocol::Response::Integer(found ? static_cast<std::int64_t>(found->size()) : 0);
@@ -106,17 +103,17 @@ protocol::Response ExecHStrLen(CommandArgsView args, cache::CacheEngine& engine,
 
 protocol::Response ExecHMGet(CommandArgsView args, cache::CacheEngine& engine,
                              std::uint64_t now_us) {
-  return ReadTyped<cache::RedisObjectType::kHash>(
-      engine, args[1], now_us, &cache::RedisObject::Hash, [&](const cache::HashValue* hash) {
-        std::vector<protocol::Response> values;
-        values.reserve(args.size() - 2);
-        for (std::size_t i = 2; i < args.size(); ++i) {
-          const auto found = hash ? hash->FindView(args[i]) : std::nullopt;
-          values.push_back(found ? protocol::Response::BulkString(*found)
-                                 : protocol::Response::NullBulk());
-        }
-        return protocol::Response::Array(std::move(values));
-      });
+  return ReadTyped(engine, args[1], now_us, &cache::RedisObject::Hash,
+                   [&](const cache::HashValue* hash) {
+                     std::vector<protocol::Response> values;
+                     values.reserve(args.size() - 2);
+                     for (std::size_t i = 2; i < args.size(); ++i) {
+                       const auto found = hash ? hash->FindView(args[i]) : std::nullopt;
+                       values.push_back(found ? protocol::Response::BulkString(*found)
+                                              : protocol::Response::NullBulk());
+                     }
+                     return protocol::Response::Array(std::move(values));
+                   });
 }
 
 protocol::Response ExecHGetAll(CommandArgsView args, cache::CacheEngine& engine,
@@ -158,8 +155,7 @@ protocol::Response ExecHIncrBy(CommandArgsView args, cache::CacheEngine& engine,
       args[1],
       [&](const cache::RedisObject* existing) -> cache::MutationResult {
         std::uint64_t deadline_us = 0;
-        const auto* current = CurrentOrEmpty<cache::HashValue, cache::RedisObjectType::kHash>(
-            existing, &cache::RedisObject::Hash, &deadline_us);
+        const auto* current = CurrentOrEmpty(existing, &cache::RedisObject::Hash, &deadline_us);
         if (current == nullptr) {
           error = kWrongTypeError;
           return {false, std::nullopt};

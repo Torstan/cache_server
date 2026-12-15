@@ -12,17 +12,19 @@ using protocol::Response;
 CACHE_TEST(RespCodecDoesNotAllocateTheConfiguredCeiling) {
   RespCodec codec(1024, 1024, std::numeric_limits<std::size_t>::max() - 2);
   codec.AppendBytes("*2\r\n$3\r\nGET\r\n$1\r\na\r\n");
-  test::Require(codec.NextCommand().has_value(),
+  std::vector<std::string_view> views;
+  test::Require(codec.NextCommandViews(&views),
                 "small requests use memory proportional to the request");
 }
 
 CACHE_TEST(RespCodecRejectsOversizedClientArrayBeforeReadingItsBody) {
   RespCodec codec(1024 * 1024, 1024, 1'000'000);
   codec.AppendBytes("*5000\r\n$3\r\nGET\r\n");
-  auto command = codec.NextCommand([](std::string_view name, std::size_t count) {
+  std::vector<std::string_view> views;
+  const bool ok = codec.NextCommandViews(&views, [](std::string_view name, std::size_t count) {
     return name == "CACHE.REPL" || count <= 1024;
   });
-  test::Require(!command && codec.HasProtocolError(),
+  test::Require(!ok && codec.HasProtocolError(),
                 "ordinary requests cannot consume the replication array allowance");
 }
 
@@ -30,15 +32,15 @@ CACHE_TEST(RespCodecParsesPipelineCommands) {
   RespCodec codec;
   codec.AppendBytes("*2\r\n$3\r\nGET\r\n$1\r\na\r\n*3\r\n$3\r\nSET\r\n$1\r\nb\r\n$1\r\nc\r\n");
 
-  auto first = codec.NextCommand();
-  test::Require(first.has_value(), "first command is available");
-  test::RequireEqual(first->args[0], "GET", "first command name");
-  test::RequireEqual(first->args[1], "a", "first key");
+  std::vector<std::string_view> first;
+  test::Require(codec.NextCommandViews(&first), "first command is available");
+  test::RequireEqual(first[0], "GET", "first command name");
+  test::RequireEqual(first[1], "a", "first key");
 
-  auto second = codec.NextCommand();
-  test::Require(second.has_value(), "second command is available");
-  test::RequireEqual(second->args[0], "SET", "second command name");
-  test::RequireEqual(second->args[2], "c", "second value");
+  std::vector<std::string_view> second;
+  test::Require(codec.NextCommandViews(&second), "second command is available");
+  test::RequireEqual(second[0], "SET", "second command name");
+  test::RequireEqual(second[2], "c", "second value");
 }
 
 CACHE_TEST(RespCodecPacksResponses) {
@@ -58,9 +60,9 @@ CACHE_TEST(RespCodecHonorsConfiguredArrayLimit) {
   }
 
   test::Require(codec.AppendBytes(command), "large command appends");
-  auto parsed = codec.NextCommand();
-  test::Require(parsed.has_value(), "large command parses");
-  test::Require(parsed->args.size() == 300, "configured array limit is honored");
+  std::vector<std::string_view> parsed;
+  test::Require(codec.NextCommandViews(&parsed), "large command parses");
+  test::Require(parsed.size() == 300, "configured array limit is honored");
 }
 
 CACHE_TEST(RespCodecDefaultLimitsAcceptRedisUnitBigPayload) {
@@ -73,11 +75,11 @@ CACHE_TEST(RespCodecDefaultLimitsAcceptRedisUnitBigPayload) {
   command += "\r\n";
 
   test::Require(codec.AppendBytes(command), "big payload appends");
-  auto parsed = codec.NextCommand();
-  test::Require(parsed.has_value(), "big payload command parses");
-  test::RequireEqual(parsed->args[0], "SET", "big payload command name");
-  test::RequireEqual(parsed->args[1], "big", "big payload key");
-  test::Require(parsed->args[2].size() == payload.size(), "big payload value length is preserved");
+  std::vector<std::string_view> parsed;
+  test::Require(codec.NextCommandViews(&parsed), "big payload command parses");
+  test::RequireEqual(parsed[0], "SET", "big payload command name");
+  test::RequireEqual(parsed[1], "big", "big payload key");
+  test::Require(parsed[2].size() == payload.size(), "big payload value length is preserved");
 }
 
 CACHE_TEST(RespCodecDefaultLimitsAcceptRedisUnitWideHashCommand) {
@@ -91,10 +93,10 @@ CACHE_TEST(RespCodecDefaultLimitsAcceptRedisUnitWideHashCommand) {
   }
 
   test::Require(codec.AppendBytes(command), "wide hash command appends");
-  auto parsed = codec.NextCommand();
-  test::Require(parsed.has_value(), "wide hash command parses");
-  test::RequireEqual(parsed->args[0], "HSET", "wide hash command name");
-  test::Require(parsed->args.size() == 258, "wide hash command preserves every argument");
+  std::vector<std::string_view> parsed;
+  test::Require(codec.NextCommandViews(&parsed), "wide hash command parses");
+  test::RequireEqual(parsed[0], "HSET", "wide hash command name");
+  test::Require(parsed.size() == 258, "wide hash command preserves every argument");
 }
 
 CACHE_TEST(RespCodecParsesCommandAtArrayLimit) {
@@ -105,9 +107,9 @@ CACHE_TEST(RespCodecParsesCommandAtArrayLimit) {
   }
 
   test::Require(codec.AppendBytes(command), "limit-sized command appends");
-  auto parsed = codec.NextCommand();
-  test::Require(parsed.has_value(), "limit-sized command parses");
-  test::Require(parsed->args.size() == 1024, "array at configured limit preserves every argument");
+  std::vector<std::string_view> parsed;
+  test::Require(codec.NextCommandViews(&parsed), "limit-sized command parses");
+  test::Require(parsed.size() == 1024, "array at configured limit preserves every argument");
 }
 
 CACHE_TEST(RespCodecNextCommandViewsParsesPipelineAndTrailingPartial) {
@@ -316,12 +318,12 @@ CACHE_TEST(RespCodecFastPackersMatchStandardWireFormat) {
   }
 
   out.clear();
-  protocol::AppendIntegerFast(0, &out);
-  protocol::AppendIntegerFast(-1, &out);
-  protocol::AppendIntegerFast(std::numeric_limits<std::int64_t>::min(), &out);
-  protocol::AppendIntegerFast(std::numeric_limits<std::int64_t>::max(), &out);
+  protocol::PackResponse(Response::Integer(0), &out);
+  protocol::PackResponse(Response::Integer(-1), &out);
+  protocol::PackResponse(Response::Integer(std::numeric_limits<std::int64_t>::min()), &out);
+  protocol::PackResponse(Response::Integer(std::numeric_limits<std::int64_t>::max()), &out);
   test::RequireEqual(out, ":0\r\n:-1\r\n:-9223372036854775808\r\n:9223372036854775807\r\n",
-                     "AppendIntegerFast handles edge integers");
+                     "PackResponse integer handles edge integers");
 }
 
 CACHE_TEST(RespCodecPrepareAndCommitZeroCopyReadMatchesAppendBytes) {

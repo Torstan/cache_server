@@ -51,8 +51,7 @@ protocol::Response ExecSAdd(CommandArgsView args, cache::CacheEngine& engine,
       args[1],
       [&](const cache::RedisObject* existing) -> cache::MutationResult {
         std::uint64_t deadline_us = 0;
-        const auto* current = CurrentOrEmpty<cache::SetValue, cache::RedisObjectType::kSet>(
-            existing, &cache::RedisObject::Set, &deadline_us);
+        const auto* current = CurrentOrEmpty(existing, &cache::RedisObject::Set, &deadline_us);
         if (current == nullptr) {
           wrong_type = true;
           return {false, std::nullopt};
@@ -80,25 +79,23 @@ protocol::Response ExecSAdd(CommandArgsView args, cache::CacheEngine& engine,
 
 protocol::Response ExecSIsMember(CommandArgsView args, cache::CacheEngine& engine,
                                  std::uint64_t now_us) {
-  return CollectionContains<cache::RedisObjectType::kSet>(args, engine, now_us,
-                                                          &cache::RedisObject::Set);
+  return CollectionContains(args, engine, now_us, &cache::RedisObject::Set);
 }
 
 protocol::Response ExecSRem(CommandArgsView args, cache::CacheEngine& engine,
                             std::uint64_t now_us) {
-  return EraseCollectionMembers<cache::RedisObjectType::kSet>(
-      args, engine, now_us, &cache::RedisObject::Set, &cache::RedisObject::MakeSet);
+  return EraseCollectionMembers(args, engine, now_us, &cache::RedisObject::Set,
+                                &cache::RedisObject::MakeSet);
 }
 
 protocol::Response ExecSCard(CommandArgsView args, cache::CacheEngine& engine,
                              std::uint64_t now_us) {
-  return CollectionSize<cache::RedisObjectType::kSet>(args, engine, now_us,
-                                                      &cache::RedisObject::Set);
+  return CollectionSize(args, engine, now_us, &cache::RedisObject::Set);
 }
 
 protocol::Response ExecSMembers(CommandArgsView args, cache::CacheEngine& engine,
                                 std::uint64_t now_us) {
-  return ReadTyped<cache::RedisObjectType::kSet>(
+  return ReadTyped(
       engine, args[1], now_us, &cache::RedisObject::Set, [](const cache::SetValue* set) {
         std::vector<protocol::Response> values;
         if (set) {
@@ -112,7 +109,7 @@ protocol::Response ExecSMembers(CommandArgsView args, cache::CacheEngine& engine
 
 protocol::Response ExecSMIsMember(CommandArgsView args, cache::CacheEngine& engine,
                                   std::uint64_t now_us) {
-  return ReadTyped<cache::RedisObjectType::kSet>(
+  return ReadTyped(
       engine, args[1], now_us, &cache::RedisObject::Set, [&](const cache::SetValue* set) {
         std::vector<protocol::Response> flags;
         flags.reserve(args.size() - 2);
@@ -132,9 +129,8 @@ protocol::Response ExecSPop(CommandArgsView args, cache::CacheEngine& engine,
       return protocol::Response::Error(kIntegerError);
     }
     if (parsed_count == 0) {
-      return ReadTyped<cache::RedisObjectType::kSet>(
-          engine, args[1], now_us, &cache::RedisObject::Set,
-          [](const cache::SetValue*) { return protocol::Response::Array({}); });
+      return ReadTyped(engine, args[1], now_us, &cache::RedisObject::Set,
+                       [](const cache::SetValue*) { return protocol::Response::Array({}); });
     }
   }
 
@@ -146,7 +142,7 @@ protocol::Response ExecSPop(CommandArgsView args, cache::CacheEngine& engine,
       [&](const cache::RedisObject* existing) -> cache::MutationResult {
         if (existing == nullptr) return {false, std::nullopt};
         const cache::SetValue* current = existing->Set();
-        if (existing->Type() != cache::RedisObjectType::kSet || current == nullptr) {
+        if (current == nullptr) {
           wrong_type = true;
           return {false, std::nullopt};
         }
@@ -195,36 +191,36 @@ protocol::Response ExecSRandMember(CommandArgsView args, cache::CacheEngine& eng
     return protocol::Response::Error(kOutOfRangeError);
   }
 
-  return ReadTyped<cache::RedisObjectType::kSet>(
-      engine, args[1], now_us, &cache::RedisObject::Set,
-      [&](const cache::SetValue* set) -> protocol::Response {
-        if (!set || set->Empty()) {
-          return has_count ? protocol::Response::Array({}) : protocol::Response::NullBulk();
-        }
-        auto views = CollectViews(*set);
-        if (!has_count) {
-          std::uniform_int_distribution<std::size_t> dist(0, views.size() - 1);
-          return protocol::Response::BulkString(views[dist(RandomEngine())]);
-        }
-        if (parsed_count == 0) return protocol::Response::Array({});
-        std::vector<protocol::Response> values;
-        if (parsed_count > 0) {
-          PickUniqueViews(views, static_cast<std::size_t>(parsed_count));
-          values.reserve(views.size());
-          for (std::string_view m : views) {
-            values.push_back(protocol::Response::BulkString(m));
-          }
-        } else {
-          const std::size_t count = static_cast<std::size_t>(-parsed_count);
-          values.reserve(count);
-          std::uniform_int_distribution<std::size_t> dist(0, views.size() - 1);
-          auto& rng = RandomEngine();
-          for (std::size_t i = 0; i < count; ++i) {
-            values.push_back(protocol::Response::BulkString(views[dist(rng)]));
-          }
-        }
-        return protocol::Response::Array(std::move(values));
-      });
+  return ReadTyped(engine, args[1], now_us, &cache::RedisObject::Set,
+                   [&](const cache::SetValue* set) -> protocol::Response {
+                     if (!set || set->Empty()) {
+                       return has_count ? protocol::Response::Array({})
+                                        : protocol::Response::NullBulk();
+                     }
+                     auto views = CollectViews(*set);
+                     if (!has_count) {
+                       std::uniform_int_distribution<std::size_t> dist(0, views.size() - 1);
+                       return protocol::Response::BulkString(views[dist(RandomEngine())]);
+                     }
+                     if (parsed_count == 0) return protocol::Response::Array({});
+                     std::vector<protocol::Response> values;
+                     if (parsed_count > 0) {
+                       PickUniqueViews(views, static_cast<std::size_t>(parsed_count));
+                       values.reserve(views.size());
+                       for (std::string_view m : views) {
+                         values.push_back(protocol::Response::BulkString(m));
+                       }
+                     } else {
+                       const std::size_t count = static_cast<std::size_t>(-parsed_count);
+                       values.reserve(count);
+                       std::uniform_int_distribution<std::size_t> dist(0, views.size() - 1);
+                       auto& rng = RandomEngine();
+                       for (std::size_t i = 0; i < count; ++i) {
+                         values.push_back(protocol::Response::BulkString(views[dist(rng)]));
+                       }
+                     }
+                     return protocol::Response::Array(std::move(values));
+                   });
 }
 
 }  // namespace command

@@ -2,7 +2,6 @@
 
 #include <functional>
 #include <memory>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -11,10 +10,6 @@
 #include "redis/resp.h"
 
 namespace protocol {
-
-struct CommandArgs {
-  std::vector<std::string> args;
-};
 
 struct BulkArrayResult {
   redis::RespStatus status = redis::RespStatus::kError;
@@ -56,8 +51,6 @@ class RespCodec {
   // Commits `bytes_read` bytes written into the buffer returned by
   // PrepareReadBuffer().
   void CommitReadBytes(std::size_t bytes_read) noexcept;
-  std::optional<CommandArgs> NextCommand(
-      const std::function<bool(std::string_view, std::size_t)>& accept = {});
   // Fast inline parser for fixed-shape GET (`*2\r\n$3\r\nGET\r\n...`) and
   // plain 3-arg SET (`*3\r\n$3\r\nSET\r\n...`). Returns kNone without advancing
   // on any non-matching, partial, or malformed input so callers can fall back to
@@ -65,7 +58,7 @@ class RespCodec {
   FastCommand TryNextFastCommand();
   // Parses one command into zero-copy views backed by the codec's internal stream.
   // Views remain valid until the next AppendBytes(), PrepareReadBuffer(),
-  // Compact(), or NextCommand() call.
+  // or Compact() call.
   bool NextCommandViews(std::vector<std::string_view>* args_out,
                         const std::function<bool(std::string_view, std::size_t)>& accept = {});
   void Compact();
@@ -74,6 +67,7 @@ class RespCodec {
   std::size_t BufferedBytes() const { return stream_size_ - read_offset_; }
 
  private:
+  void ResetOrCompactForWrite(std::size_t needed_tail);
   void GrowBuffer(std::size_t min_capacity);
 
   std::unique_ptr<char[]> stream_;
@@ -88,9 +82,7 @@ class RespCodec {
 
 void AppendBulkStringFast(std::string_view value, std::string* out);
 void AppendNullBulkFast(std::string* out);
-void AppendSimpleStringFast(std::string_view value, std::string* out);
 void AppendErrorFast(std::string_view value, std::string* out);
-void AppendIntegerFast(std::int64_t value, std::string* out);
 void AppendOkRun(std::size_t count, std::string* out);
 void PackResponse(const Response& response, std::string* out);
 

@@ -11,10 +11,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #if defined(__APPLE__)
 #include <time.h>
-
-#include <chrono>
 #endif
 #include <list>
 #include <memory>
@@ -470,9 +469,16 @@ class Worker {
   void ReapFdsRoutine() {
     FdWatcher notifier_watcher;
     const int notifier_fd = fd_notifier_.readFd();
+    auto last_reclaim = std::chrono::steady_clock::now();
     for (;;) {
       ReapFds();
-      if (notifier_watcher.waitRead(notifier_fd, -1) > 0) (void)fd_notifier_.drain();
+      const int rc = notifier_watcher.waitRead(notifier_fd, 1000);
+      if (rc > 0) (void)fd_notifier_.drain();
+      const auto now = std::chrono::steady_clock::now();
+      if (rc == 0 || now - last_reclaim >= std::chrono::seconds(1)) {
+        if (engine_ != nullptr) engine_->TryReclaim();
+        last_reclaim = now;
+      }
     }
   }
 

@@ -282,16 +282,30 @@ void EbrDomain::Retire(void* ptr, DeleterFn deleter) {
 }
 
 void EbrDomain::TryReclaim() {
-  for (int attempt = 0; attempt < 3; ++attempt) {
-    TryAdvanceEpoch(true);
-  }
-  const std::uint64_t g = global_epoch_.load(std::memory_order_acquire);
   ThreadSlot* slot = GetOrRegisterSlot();
+  const std::uint64_t initial_epoch = global_epoch_.load(std::memory_order_acquire);
+  if (slot != nullptr) HarvestLocalBuckets(slot, initial_epoch);
+  DrainOrphanedSafe(initial_epoch);
+
+  auto has_pending = [&]() {
+    if (slot != nullptr) {
+      for (const auto& bucket : slot->local_retired) {
+        if (!bucket.empty()) return true;
+      }
+    }
+    std::lock_guard<std::mutex> orphan_lock(orphaned_mutex_);
+    return !orphaned_.empty();
+  };
+
+  for (int attempt = 0; attempt < 3 && has_pending(); ++attempt) {
+    TryAdvanceEpoch(true);
+    const std::uint64_t g = global_epoch_.load(std::memory_order_acquire);
+    if (slot != nullptr) HarvestLocalBuckets(slot, g);
+    DrainOrphanedSafe(g);
+  }
   if (slot != nullptr) {
-    HarvestLocalBuckets(slot, g);
     DrainItems(slot->ready_to_free);
   }
-  DrainOrphanedSafe(g);
 }
 
 void EbrDomain::TryAdvanceEpoch(bool blocking) {
@@ -352,11 +366,6 @@ void EbrDomain::DrainItems(std::vector<RetiredItem>& items) noexcept {
     }
   }
   items.clear();
-}
-
-EbrDomain& DefaultEbrDomain() {
-  static EbrDomain domain;
-  return domain;
 }
 
 }  // namespace cache

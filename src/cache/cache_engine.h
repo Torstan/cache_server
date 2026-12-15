@@ -37,13 +37,6 @@ class CacheEngine {
     return *found;
   }
 
-  template <typename Fn>
-  StringLookupStatus VisitString(std::string_view key, std::uint64_t now_us, Fn&& fn) const {
-    EbrGuard guard(ebr_);
-    const SlotRoot* root = hot_roots_[common::SlotForKey(key)].load(std::memory_order_acquire);
-    return HashSlot::VisitStringInRoot(root, key, now_us, std::forward<Fn>(fn));
-  }
-
   // Pipelined lock-free batch string lookup. Enters EBR once per batch and
   // prefetches the L2-resident hot_roots_ array and SlotRoot headers across a
   // 32-key window to overlap memory latency before probing ObjectMap in order.
@@ -132,12 +125,6 @@ class CacheEngine {
   }
   bool Expire(std::string_view key, std::int64_t seconds, std::uint64_t now_us) {
     return SlotForKey(key).Expire(key, seconds, now_us);
-  }
-  std::int64_t Ttl(std::string_view key, std::uint64_t now_us) const {
-    const auto object = Get(key, now_us);
-    if (!object) return -2;
-    if (object->DeadlineUs() == 0) return -1;
-    return static_cast<std::int64_t>((object->DeadlineUs() - now_us) / 1'000'000ULL);
   }
   void InstallSlotReplicaSnapshot(std::size_t slot_id, ObjectMap map, std::uint64_t seq) {
     SlotById(slot_id).InstallReplicaSnapshot(std::move(map), seq);

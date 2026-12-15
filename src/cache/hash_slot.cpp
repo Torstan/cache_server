@@ -23,6 +23,7 @@ std::uint64_t SaturatingDeadlineUs(std::uint64_t now_us, std::int64_t seconds) {
 HashSlot::HashSlot() = default;
 
 HashSlot::~HashSlot() {
+  if (root_ptr_ == nullptr) return;
   const SlotRoot* live = root_ptr_->exchange(nullptr, std::memory_order_relaxed);
   delete live;
 }
@@ -59,15 +60,6 @@ std::uint64_t HashSlot::CommitUnlocked(ObjectMap next_map, BinlogRecord record,
   slot_seq_ = next_seq;
   PublishRootUnlocked(next_root.release());
   return next_seq;
-}
-
-std::optional<RedisObject> HashSlot::Get(std::string_view key, std::uint64_t now_us) const {
-  EbrGuard guard(Domain());
-  const SlotRoot* root = root_ptr_->load(std::memory_order_acquire);
-  if (root == nullptr) return std::nullopt;
-  const RedisObject* found = root->map.FindAs(key);
-  if (found == nullptr || found->IsExpired(now_us)) return std::nullopt;
-  return *found;
 }
 
 WriteResult HashSlot::SetPlainString(std::string_view key, std::string_view value,
@@ -142,13 +134,6 @@ bool HashSlot::Expire(std::string_view key, std::int64_t seconds, std::uint64_t 
              },
              now_us)
       .changed;
-}
-
-std::int64_t HashSlot::Ttl(std::string_view key, std::uint64_t now_us) const {
-  const auto object = Get(key, now_us);
-  if (!object) return -2;
-  if (object->DeadlineUs() == 0) return -1;
-  return static_cast<std::int64_t>((object->DeadlineUs() - now_us) / kMicrosPerSecond);
 }
 
 SlotSnapshot HashSlot::Snapshot() const {

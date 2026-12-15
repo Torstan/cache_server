@@ -26,12 +26,33 @@
 #include "common/hash.h"
 #include "repl/snapshot_codec.h"
 
+namespace {
+
+struct BoundSlotFixture {
+  // Destruction order (reverse): slot frees live root before root/ebr are destroyed.
+  cache::EbrDomain ebr;
+  std::atomic<const cache::SlotRoot*> root{nullptr};
+  cache::HashSlot slot;
+
+  BoundSlotFixture() { slot.Bind(&root, &ebr); }
+
+  std::optional<cache::RedisObject> Get(std::string_view key, std::uint64_t now_us) const {
+    const auto snap = slot.Snapshot();
+    const cache::RedisObject* found = snap.map.FindAs(key);
+    if (found == nullptr || found->IsExpired(now_us)) return std::nullopt;
+    return *found;
+  }
+};
+
+}  // namespace
+
 CACHE_TEST(Fnva64MatchesKnownVector) {
   test::Require(common::Fnva64("hello") == 0xa430d84680aabd0bULL, "FNV-1a hash vector for hello");
 }
 
 CACHE_TEST(HashSlotPublishesWriteAndBinlogAtomically) {
-  cache::HashSlot slot;
+  BoundSlotFixture fixture;
+  cache::HashSlot& slot = fixture.slot;
   const std::uint64_t now_us = 1000;
 
   cache::BinlogRecord record;
@@ -46,7 +67,7 @@ CACHE_TEST(HashSlotPublishesWriteAndBinlogAtomically) {
   test::Require(result.changed, "SET changes slot");
   test::Require(result.seq == 1, "first write seq is 1");
 
-  auto read = slot.Get("key", now_us);
+  auto read = fixture.Get("key", now_us);
   test::Require(read.has_value(), "string key exists");
   const cache::PackedString* value = read.value().StringValue();
   test::Require(value != nullptr, "string value exists");
@@ -62,7 +83,8 @@ CACHE_TEST(HashSlotPublishesWriteAndBinlogAtomically) {
 }
 
 CACHE_TEST(HashSlotInstallsReplicaSnapshotAndAdvancesSeq) {
-  cache::HashSlot slot;
+  BoundSlotFixture fixture;
+  cache::HashSlot& slot = fixture.slot;
   const std::uint64_t now_us = 1000;
 
   cache::BinlogRecord initial;
@@ -80,8 +102,8 @@ CACHE_TEST(HashSlotInstallsReplicaSnapshotAndAdvancesSeq) {
 
   slot.InstallReplicaSnapshot(std::move(snapshot_map), 42);
 
-  test::Require(!slot.Get("old", now_us).has_value(), "old value is replaced by snapshot");
-  auto fresh = slot.Get("fresh", now_us);
+  test::Require(!fixture.Get("old", now_us).has_value(), "old value is replaced by snapshot");
+  auto fresh = fixture.Get("fresh", now_us);
   test::Require(fresh.has_value(), "snapshot value exists");
   const cache::PackedString* value = fresh.value().StringValue();
   test::Require(value != nullptr, "snapshot string exists");
@@ -144,7 +166,8 @@ CACHE_TEST(BinlogBufferTracksBytesAndTrimBoundaries) {
 }
 
 CACHE_TEST(HashSlotExposesRetainedLogStats) {
-  cache::HashSlot slot;
+  BoundSlotFixture fixture;
+  cache::HashSlot& slot = fixture.slot;
   cache::BinlogRecord record;
   record.args = {"SET", "k", "v"};
 
@@ -166,7 +189,8 @@ CACHE_TEST(HashSlotExposesRetainedLogStats) {
 }
 
 CACHE_TEST(HashSlotSetOverwritingExpiredKeyReportsCreated) {
-  cache::HashSlot slot;
+  BoundSlotFixture fixture;
+  cache::HashSlot& slot = fixture.slot;
   cache::BinlogRecord r1;
   r1.args = {"SET", "k", "v1"};
   auto first = slot.MutateKey(
@@ -333,51 +357,62 @@ CACHE_TEST(LargeHashTrieHandlesConcurrentReadsWritesAndSnapshots) {
                 "concurrent reads, writes, and V1 snapshots stay consistent on Hash-Trie");
 }
 
-CACHE_TEST(HashSlotVisitStringAndSetPlainStringPreserveSemantics) {
+CACHE_TEST(SetPlainStringAndSingleKeyBatchVisitPreserveSemantics) {
   cache::CacheEngine engine;
   command::CommandDispatcher dispatcher;
   constexpr std::uint64_t t0 = 1'000'000;
 
-  // Missing key -> kNotFound
-  bool called = false;
-  auto st = engine.VisitString("missing", t0, [&](std::string_view) { called = true; });
-  test::Require(st == cache::StringLookupStatus::kNotFound && !called,
-                "VisitString reports kNotFound on missing key");
+  auto visit_one = [&](std::string_view key, std::uint64_t now_us, std::string* out) {
+    cache::StringLookupStatus status = cache::StringLookupStatus::kNotFound;
+    engine.GetBatchVisit(&key, 1, now_us,
+                         [&](std::size_t, cache::StringLookupStatus st, std::string_view v) {
+                           status = st;
+                           if (st == cache::StringLookupStatus::kFound) out->assign(v);
+                         });
+    return status;
+  };
 
-  // Small (<= 4096 B) and large (> 4096 B) strings
+  // Missing key -> kNotFound
+  std::string got;
+  test::Require(
+      visit_one("missing", t0, &got) == cache::StringLookupStatus::kNotFound && got.empty(),
+      "GetBatchVisit reports kNotFound on missing key");
+
+  // Small and large strings
   const std::string small_val = "hello-world-16bb";
   const std::string large_val(8192, 'L');
   engine.SetPlainString("k_small", small_val, t0);
   engine.SetPlainString("k_large", large_val, t0);
 
-  std::string got;
-  st = engine.VisitString("k_small", t0, [&](std::string_view v) { got.assign(v); });
-  test::Require(st == cache::StringLookupStatus::kFound && got == small_val,
-                "VisitString reads inline small string");
-
+  test::Require(
+      visit_one("k_small", t0, &got) == cache::StringLookupStatus::kFound && got == small_val,
+      "GetBatchVisit reads small string");
   got.clear();
-  st = engine.VisitString("k_large", t0, [&](std::string_view v) { got.assign(v); });
-  test::Require(st == cache::StringLookupStatus::kFound && got == large_val,
-                "VisitString reads large string outside value_mutex_");
+  test::Require(
+      visit_one("k_large", t0, &got) == cache::StringLookupStatus::kFound && got == large_val,
+      "GetBatchVisit reads large string");
 
   // Expired key -> kNotFound; SetPlainString clears TTL
   test::Require(engine.Expire("k_small", 1, t0), "expire sets TTL");
-  st = engine.VisitString("k_small", t0 + 2'000'000, [&](std::string_view) { called = true; });
-  test::Require(st == cache::StringLookupStatus::kNotFound && !called,
-                "VisitString treats expired string as kNotFound");
+  got.clear();
+  test::Require(
+      visit_one("k_small", t0 + 2'000'000, &got) == cache::StringLookupStatus::kNotFound &&
+          got.empty(),
+      "GetBatchVisit treats expired string as kNotFound");
   engine.SetPlainString("k_small", "fresh", t0);
-  test::Require(engine.Ttl("k_small", t0) == -1, "SetPlainString clears existing TTL");
+  const auto refreshed = engine.Get("k_small", t0);
+  test::Require(refreshed.has_value() && refreshed->DeadlineUs() == 0,
+                "SetPlainString clears existing TTL");
 
   // Non-string key -> kWrongType; SetPlainString overwrites non-string
   dispatcher.Execute(std::vector<std::string>{"HSET", "hkey", "f", "v"}, engine, t0);
-  st = engine.VisitString("hkey", t0, [&](std::string_view) { called = true; });
-  test::Require(st == cache::StringLookupStatus::kWrongType && !called,
-                "VisitString reports kWrongType on hash");
-  engine.SetPlainString("hkey", "now-string", t0);
   got.clear();
-  st = engine.VisitString("hkey", t0, [&](std::string_view v) { got.assign(v); });
-  test::Require(st == cache::StringLookupStatus::kFound && got == "now-string",
-                "SetPlainString overwrites non-string object");
+  test::Require(visit_one("hkey", t0, &got) == cache::StringLookupStatus::kWrongType && got.empty(),
+                "GetBatchVisit reports kWrongType on hash");
+  engine.SetPlainString("hkey", "now-string", t0);
+  test::Require(
+      visit_one("hkey", t0, &got) == cache::StringLookupStatus::kFound && got == "now-string",
+      "SetPlainString overwrites non-string object");
 }
 
 CACHE_TEST(EbrDomainReclaimsRetiredItemsAcrossThreadsAndLifecycle) {
@@ -427,9 +462,46 @@ CACHE_TEST(EbrDomainReclaimsRetiredItemsAcrossThreadsAndLifecycle) {
       });
       worker.join();
     }
+
+    // Long-lived writer thread drains its own retired items when idle via TryReclaim().
+    std::atomic<bool> writer_retired{false};
+    std::atomic<bool> trigger_reclaim{false};
+    std::atomic<bool> writer_reclaimed{false};
+    std::atomic<bool> stop_writer{false};
+    std::thread idle_writer([&]() {
+      for (int i = 0; i < 8; ++i) {
+        domain.Retire(&destroyed, deleter);
+      }
+      writer_retired.store(true, std::memory_order_release);
+      while (!trigger_reclaim.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      domain.TryReclaim();
+      writer_reclaimed.store(true, std::memory_order_release);
+      while (!stop_writer.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+    });
+    while (!writer_retired.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    domain.TryReclaim();
+    test::Require(destroyed.load(std::memory_order_relaxed) == 26,
+                  "background TryReclaim drains orphans while live writer keeps its own buckets");
+    trigger_reclaim.store(true, std::memory_order_release);
+    while (!writer_reclaimed.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    test::Require(destroyed.load(std::memory_order_relaxed) == 34,
+                  "owning thread TryReclaim drains all locally retired items while idle");
+    stop_writer.store(true, std::memory_order_release);
+    idle_writer.join();
+
+    // Leave one pending item to verify ~EbrDomain() drains non-empty queues.
+    domain.Retire(&destroyed, deleter);
   }
   // Destructor must drain every remaining retired item cleanly.
-  test::Require(destroyed.load(std::memory_order_relaxed) == 26,
+  test::Require(destroyed.load(std::memory_order_relaxed) == 35,
                 "EbrDomain destructor drains all pending and retired items");
 }
 

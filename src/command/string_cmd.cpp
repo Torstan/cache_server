@@ -90,7 +90,7 @@ protocol::Response ExecIntegerMutation(CommandArgsView args, cache::CacheEngine&
         std::uint64_t deadline_us = 0;
         if (existing != nullptr) {
           const cache::PackedString* str = existing->StringValue();
-          if (existing->Type() != cache::RedisObjectType::kString || str == nullptr) {
+          if (str == nullptr) {
             error = kWrongTypeError;
             return {false, std::nullopt};
           }
@@ -126,7 +126,7 @@ protocol::Response ApplySet(CommandArgsView args, cache::CacheEngine& engine, st
         const bool exists = existing != nullptr;
         if (options.get && exists) {
           const cache::PackedString* str = existing->StringValue();
-          if (existing->Type() != cache::RedisObjectType::kString || str == nullptr) {
+          if (str == nullptr) {
             wrong_type = true;
             return {false, std::nullopt};
           }
@@ -163,12 +163,11 @@ protocol::Response ExecSet(CommandArgsView args, cache::CacheEngine& engine, std
 }
 
 protocol::Response ExecGet(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us) {
-  return ReadTyped<cache::RedisObjectType::kString>(
-      engine, args[1], now_us, &cache::RedisObject::StringValue,
-      [](const cache::PackedString* value) {
-        return value ? protocol::Response::BulkString(value->View())
-                     : protocol::Response::NullBulk();
-      });
+  return ReadTyped(engine, args[1], now_us, &cache::RedisObject::StringValue,
+                   [](const cache::PackedString* value) {
+                     return value ? protocol::Response::BulkString(value->View())
+                                  : protocol::Response::NullBulk();
+                   });
 }
 
 protocol::Response ExecMGet(CommandArgsView args, cache::CacheEngine& engine,
@@ -177,8 +176,7 @@ protocol::Response ExecMGet(CommandArgsView args, cache::CacheEngine& engine,
   elements.reserve(args.size() - 1);
   for (std::size_t i = 1; i < args.size(); ++i) {
     const auto obj = engine.Get(args[i], now_us);
-    const cache::PackedString* str =
-        obj && obj->Type() == cache::RedisObjectType::kString ? obj->StringValue() : nullptr;
+    const cache::PackedString* str = obj ? obj->StringValue() : nullptr;
     elements.push_back(str ? protocol::Response::BulkString(str->View())
                            : protocol::Response::NullBulk());
   }
@@ -201,7 +199,7 @@ protocol::Response ExecGetSet(CommandArgsView args, cache::CacheEngine& engine,
 
 protocol::Response ExecStrLen(CommandArgsView args, cache::CacheEngine& engine,
                               std::uint64_t now_us) {
-  return ReadTyped<cache::RedisObjectType::kString>(
+  return ReadTyped(
       engine, args[1], now_us, &cache::RedisObject::StringValue,
       [](const cache::PackedString* value) {
         return protocol::Response::Integer(value ? static_cast<std::int64_t>(value->Size()) : 0);
@@ -219,7 +217,7 @@ protocol::Response ExecAppend(CommandArgsView args, cache::CacheEngine& engine,
         std::uint64_t deadline_us = 0;
         if (existing != nullptr) {
           const cache::PackedString* str = existing->StringValue();
-          if (existing->Type() != cache::RedisObjectType::kString || str == nullptr) {
+          if (str == nullptr) {
             wrong_type = true;
             return {false, std::nullopt};
           }

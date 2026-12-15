@@ -107,11 +107,6 @@ bool SlaveReplicator::ApplySnapshot(const Frame& frame) {
   return true;
 }
 
-protocol::Response SlaveReplicator::ExecuteRead(const std::vector<std::string>& args,
-                                                std::uint64_t now, bool enabled) {
-  return ExecuteReadViews(std::vector<std::string_view>(args.begin(), args.end()), now, enabled);
-}
-
 protocol::Response SlaveReplicator::ExecuteReadViews(const std::vector<std::string_view>& args,
                                                      std::uint64_t now, bool enabled) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -127,10 +122,6 @@ protocol::Response SlaveReplicator::ExecuteReadViews(const std::vector<std::stri
   });
 }
 
-bool SlaveReplicator::CanReadSlot(std::size_t slot) const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  return slot < slots_.size() && slots_[slot].state == SlotState::kOnline;
-}
 std::string SlaveReplicator::CurrentSessionId() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return session_id_;

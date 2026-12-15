@@ -10,9 +10,11 @@ CACHE_TEST(RespPipelineExecutesThroughDispatcher) {
   codec.AppendBytes("*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n*2\r\n$3\r\nGET\r\n$1\r\na\r\n");
 
   std::string out;
-  while (auto command = codec.NextCommand()) {
-    protocol::PackResponse(dispatcher.Execute(command->args, engine, 1000), &out);
+  std::vector<std::string_view> args;
+  while (codec.NextCommandViews(&args)) {
+    protocol::PackResponse(dispatcher.Execute(args, engine, 1000), &out);
   }
+  codec.Compact();
 
   test::RequireEqual(out, "+OK\r\n$1\r\n1\r\n", "pipeline response");
 }

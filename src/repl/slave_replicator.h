@@ -19,11 +19,8 @@ class SlaveReplicator {
   enum class SlotState : std::uint8_t { kOffline, kCatchingUp, kOnline };
   explicit SlaveReplicator(cache::CacheEngine* engine);
   bool EnqueueFrame(const Frame& frame);
-  protocol::Response ExecuteRead(const std::vector<std::string>& args, std::uint64_t now_us,
-                                 bool reads_enabled);
   protocol::Response ExecuteReadViews(const std::vector<std::string_view>& args,
                                       std::uint64_t now_us, bool reads_enabled);
-  bool CanReadSlot(std::size_t slot_id) const;
   std::string CurrentSessionId() const;
   std::vector<std::pair<std::size_t, std::uint64_t>> Positions() const;
 
