@@ -244,8 +244,8 @@
           <ol class="flow">
             <li><strong>接收连接</strong><small><code>AcceptRoutine</code> 接收连接，设置非阻塞与 <code>TCP_NODELAY</code>，经 <code>FdNotifier</code> 轮询唤醒工作线程。</small></li>
             <li><strong>分配协程</strong><small>工作线程优先复用空闲 <code>ConnectionRoutine</code>，未达上限时按需创建，打满时由结束连接直接接手排队 fd。</small></li>
-            <li><strong>拆出命令</strong><small><code>RespCodec</code> 对固定形态 <code>GET</code>/纯 <code>SET</code> 走内联快路径，其余命令单遍解析 bulk string 视图数组，短读后经持久 <code>FdWatcher</code> 挂起等待下批数据。</small></li>
-            <li class="active"><strong>执行并生成响应</strong><small>主节点 <code>GET</code>/纯 <code>SET</code> 直访 <code>VisitString</code>/<code>SetPlainString</code>，其余按主副本角色经分派器校验并访问本地槽。</small></li>
+            <li><strong>拆出命令</strong><small><code>RawRead</code> 通过 <code>PrepareReadBuffer</code>/<code>CommitReadBytes</code> 零拷贝直读入 <code>RespCodec</code>，对固定形态 <code>GET</code>/纯 <code>SET</code> 走内联快路径，其余命令单遍解析视图数组。</small></li>
+            <li class="active"><strong>执行并生成响应</strong><small>主节点连续 <code>GET</code> 聚批走无锁 EBR 预取 <code>GetBatchVisit</code>，纯 <code>SET</code> 直达 <code>SetPlainString</code>，其余按主副本角色经分派器校验并访问本地槽。</small></li>
             <li><strong>回写字节</strong><small>快速编码与 <code>PackResponse</code> 几何预留写入复用输出缓冲（连续 <code>SET</code> 合并批量 <code>+OK\r\n</code>），<code>WriteAll</code> 沿同一连接回写。</small></li>
           </ol>
         </div>
@@ -280,19 +280,19 @@
         <div class="diagram" tabindex="0" aria-label="槽写入和读取图，可横向滚动">
           <svg viewBox="0 0 1060 285" role="img" aria-labelledby="storage-svg-title storage-svg-desc">
             <title id="storage-svg-title">一次主节点槽写入</title>
-            <desc id="storage-svg-desc">拿到槽写锁后，生成不可变对象根和日志，先写入内存日志，再在值锁下发布对象根和序号。客户端按写入结果响应，复制按已发布的序号读取。</desc>
+            <desc id="storage-svg-desc">拿到槽写锁后，生成不可变 SlotRoot(ObjectMap + published_seq) 与日志，先写入内存日志，再原子发布到 781 KiB 热根数组并由 EBR 回收旧根。无锁读与快照直接原子捕获同一 SlotRoot。</desc>
 
             <rect class="node background" x="24" y="23" width="1012" height="135"/>
             <text class="tier" x="44" y="49">同槽写锁串行化</text>
             <rect class="node" x="44" y="65" width="269" height="69"/>
-            <text class="title" x="60" y="93">计算对象变更</text>
-            <text class="copy" x="60" y="117">用当前对象生成新根与日志参数</text>
+            <text class="title" x="60" y="93">构造不可变 SlotRoot</text>
+            <text class="copy" x="60" y="117">生成新 ObjectMap 与序号、延迟造日志</text>
             <rect class="node" x="395" y="65" width="269" height="69"/>
             <text class="title" x="411" y="93">追加内存日志</text>
             <text class="copy" x="411" y="117">记录槽序号、参数、写入与截止时刻</text>
             <rect class="node primary" x="746" y="65" width="269" height="69"/>
-            <text class="title" x="762" y="93">在值锁下发布</text>
-            <text class="copy technical" x="762" y="117">ObjectMap + published_seq</text>
+            <text class="title" x="762" y="93">原子发布热根 + EBR 退休</text>
+            <text class="copy technical" x="762" y="117">hot_roots_[slot] = SlotRoot*</text>
             <path class="arrow" d="M313 102h82"/>
             <path class="arrow" d="M664 102h82"/>
             <text class="edge" x="327" y="93">分配序号</text>
@@ -354,9 +354,11 @@
       </figure>
       <p class="refs">
         <a href="src/common/hash.h">槽映射</a>
-        <a href="src/cache/cache_engine.h">缓存引擎</a>
+        <a href="src/cache/cache_engine.h">缓存引擎与热根批读</a>
+        <a href="src/cache/ebr.h">非对称 EBR</a>
         <a href="src/cache/hash_slot.cpp">槽写入与快照</a>
         <a href="src/cache/redis_object.h">值模型</a>
+        <a href="DECISIONS.md#d005-热冷槽分离非对称-ebr-无锁批读与零拷贝接收">D005 热冷分离与 EBR 决策</a>
         <a href="thirdparty/cpp_util/immutable_container/include/immutable_container/immutable_hash_trie.h">集合 Hash-Trie 实现</a>
         <a href="thirdparty/cpp_util/immutable_container/include/immutable_container/compact_block.h">字节块布局</a>
         <a href="thirdparty/cpp_util/DECISIONS.md#d002-persistent-chunked-hash-trie-for-large-string-collections">容器 Hash-Trie 契约</a>

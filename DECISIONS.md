@@ -79,3 +79,30 @@
 **回退条件**：两项改动均无持久化格式或线协议变更，回退只需还原相关源文件。[复制预算](src/repl/master_replicator.cpp) · [槽直读/写](src/cache/hash_slot.h) · [RESP 快路径](src/protocol/resp_codec.cpp) · [网络入口](src/net/server.cpp)
 
 **独立复核**：独立只读审查者（[Independent Optimization Reviewer](conversation://243cd106-5e20-4ddd-9150-d99ee689b226)）逐行核查了全量 diff、锁序与并发安全、RESP2 边界与错误一致性、复制语义及复杂度收敛；首轮检出的 1 项 P1（`AppendBulkStringFast`/`AppendOkRun` 精确 `reserve` 破坏几何扩容，已改为 `ReserveGeometric`）、1 项 P2（`FastParseBulk` 在 `3 <= max_bulk_bytes <= 8` 且含前导零长度时 `limit - digit` 下溢，已加 `digit > limit` 保护并补测）及 4 项 P3 建议（`VisitString` 大值 O(1) pin `ObjectMap` 根、`CollectGarbage` `!binlog_enabled_` 早退、复用 `command::kWrongTypeError`、文档同步）均已落实并经复核与全量门禁复验。
+
+## D005 热/冷槽分离、非对称 EBR 无锁批读与零拷贝接收
+
+2026-12-15 已采纳。适用范围为 [EbrDomain](src/cache/ebr.h)、[SlotRoot](src/cache/slot_root.h)、[CacheEngine](src/cache/cache_engine.h) / [HashSlot](src/cache/hash_slot.cpp)、[RespCodec](src/protocol/resp_codec.cpp)、[Server](src/net/server.cpp)、[MasterReplicator](src/repl/master_replicator.cpp) 与 [main.cpp](src/main.cpp)。
+
+在 D004 之后，Linux ARM64 同容器对照 `cbtree` 显示小值高流水线读（`B2 GET d64` `2.95M` vs `12.66M`，`S1 GET 3B d32` `3.99M` vs `10.21M`）存在 2.6–4.3× 差距，其中 75%–86% 耗在用户态：(1) 100,003 个 `HashSlot` 将热指针与冷互斥锁、`BinlogBuffer` 混排超 L2 容量；(2) 每次 `GET` 与 `Snapshot()` 获取 `value_mutex_` 导致原子 RMW 与 MESI 抖动；(3) 流水线 `GET` 逐键串行访存且 `ConnectionRoutine` 经 16 KiB 栈缓冲二次拷贝入 `RespCodec`。
+
+决定在本期**保持 `ObjectMap` 与第三方容器不变**，先实施低复杂度、全平台受益的无锁读基础设施：
+
+1. **热/冷槽分离与不可变 `SlotRoot`**：`CacheEngine` 独立持有 781 KiB 原子指针表 `hot_roots_[100003]`（L2 常驻）指向不可变 `SlotRoot{ObjectMap, published_seq}`，与冷数组 `HashSlot`（`write_mutex_`、`slot_seq_`、`BinlogBuffer`）分离；彻底移除 `HashSlot::value_mutex_`。写入仍由 `write_mutex_` 串行，先分配 `std::make_unique<SlotRoot>` 再追加 binlog、推进 `slot_seq_` 并以 `seq_cst` 原子发布新根，旧根交由 EBR 回收；`Snapshot()` 与 `PublishedSeq()` 无锁原子捕获同一 `SlotRoot`。
+2. **非对称 4-Epoch 每线程 EBR + 细水长流回收（`EbrDomain`）**：64B 对齐的 256 线程槽（超限走 `overflow_readers_` 回退，线程退出经 `ThreadRegistry` 转移至 `orphaned_`，`main.cpp` 周期调用 `engine.TryReclaim()`）；Linux 非 TSan 自动启用 `SYS_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED)` 使读端 `Enter()` 零硬件屏障，macOS/TSan/受限内核使用成对 `seq_cst` StoreLoad 屏障。每线程维护独立 4-Epoch 环形退休队列与 `ready_to_free`，每次 `Retire()` 仅细水长流释放 1–2 个就绪项（消除全局锁争用及批量释放击穿 glibc 7 槽 `tcache` 的写回归），按 `bucket_epoch + 3 <= cur_epoch` 保证跨线程无锁安全。
+3. **32 键分块预取 `GetBatchVisit` 与 `RespCodec` 零拷贝直读**：`Server::ProcessInput` 将主节点连续 `kGet` 聚批（最多 64 键）送入 `CacheEngine::GetBatchVisit`，整批共用 1 次 `EbrGuard`，按 32 键分块 4 路展开 `Fnva64 % 100003` 并依次预取 `hot_roots_` 与 `SlotRoot` 后按序回写；`RespCodec` 改用原始字节缓冲并提供 `PrepareReadBuffer` / `CommitReadBytes`（32 KiB 读窗口、扩容免零填充），`RawRead` 直接写入内部缓冲消除二次拷贝。
+
+**实测对照**（`proxy-benchmark`，全部 `failed = 0`）：
+- **Linux ARM64 容器**（GCC 12.2 Release，`glibc malloc`，同环境对比 D004 与 `cbtree-redis --no-sync`）：
+  - `S1 GET 3B d32`（100K, 16B/3B）：`1w` `3.99M → 9.43M`（**2.37×**，达 `cbtree_1w` `10.21M` 的 **92.4%**，用户态 `48.8 ns` vs `45.8 ns`）；`2w` `9.76M → 17.36M`（**1.78×**，**96.0%** `cbtree_2w`）；`4w` `15.96M → 29.90M`（**1.87×**，**96.8%** `cbtree_4w` `30.87M`，用户态 `50.0 ns` vs `48.2 ns`）。
+  - `B2 GET d64`（200K, 16B/16B）：`1w` `2.95M → 6.83M`（**2.31×**，`345 → 149 ns`）；`2w` `6.56M → 15.68M`（**2.39×**）；`4w` `14.87M → 32.62M`（**2.19×**，达 `cbtree_4w` `41.51M` 的 **78.6%**，内核态 `45.4 ns` 已追平 `cbtree_4w` `44.9 ns`）。
+  - `S2 4KB GET d16`：`1w` `0.93M → 1.50M`（**1.61×**，**3.76×** `cbtree`）；`4w` `4.36M → 4.96M`（**2.86×** `cbtree_4w`）。
+  - `S2 4KB SET d16`：`4w` `1.79M → 2.05M`（**1.15×** D004，**23.2×** `cbtree_4w`）。
+  - `B4 SET d64`（16B/16B）：每写新增 16B `SlotRoot` 及 3-Epoch 延迟释放冷回收，细水长流改造后 `4w` 为 `4.68M`（较 D004 `7.10M` 回落 `-34%`，仍为 `cbtree_4w` `2.77M` 的 **1.69×**）；`B3 SET d1 4w` 提升至 `949k`（**1.34×** `cbtree_4w`）。内存 `G4` 200K 稳态 `110.66 MiB`（`174.2 B/key`，与 D004 持平）。
+- **原生 macOS ARM64**（Apple M5 Max，`benchmark/run_compare.py --groups B`）：`B2 GET d64` 单核 `cache_1w` 顶满 **5.00M QPS**（`avg 0.246 ms`、`phys 49.8 MiB`）；`B4 SET d64 4w` `4.92M QPS` 且物理内存 `496 → 171.9 MiB`；固定 `40k` CPU `25.1%–27.2%`。
+
+**后续演进判断**：`S1`（3B 内联值）与 `B2`（16B 堆分配 `PackedString`）的对照定量证明，当前 4w 内核态（`45.4 ns`）已追平 `cbtree`（`44.9 ns`），剩余差距（`B2 4w` 用户态 `77.8 vs 51.1 ns` 与 `B4 SET` 写分配）集中于外层 `ObjectMap` 的 AVL 节点与 `PackedString`（14B 内联上限）堆指针跳转，后续如需继续追平并反超 `cbtree` 的 `B2` 与 `B4`，下一期可引入单块紧凑槽存储（`CompactSlotBlock`）替代纯字符串小槽的外层 `ObjectMap`。
+
+**回退条件**：无持久化格式或复制线协议变更，回退只需恢复 `HashSlot::value_mutex_` 并移除 `ebr.{h,cpp}` 与 `slot_root.h`。[非对称 EBR](src/cache/ebr.h) · [不可变槽根](src/cache/slot_root.h) · [缓存引擎](src/cache/cache_engine.h) · [零拷贝解码](src/protocol/resp_codec.cpp)
+
+**独立复核**：独立只读审查者（[Independent EBR Concurrency Reviewer](conversation://e96fe4ff-02ed-4684-9082-4c99082e3669)）针对 EBR 内存序、生命周期、锁序与零拷贝缓冲边界开展了两轮审查：首轮检出的 2 项 P1（非 `membarrier` 与 overflow 路径缺少成对 `seq_cst` StoreLoad 屏障、`pending[64]` 在 OOM 下的越界风险）及 3 项 P2（`RespCodec` 默认移动破坏不变量、`HashSlot` 分配失败先改 `slot_seq_`/`binlog_buffer_` 的异常安全缺口、空闲周期回收缺失）和 3 项 P3 均已落实并改为每线程 4-Epoch 环形细水长流回收；二轮复核结论 **Approve**（0 Critical / 0 P1 / 0 P2，仅余 2 条极端 OOM 非阻塞 P3 提示），Release / ASan / UBSan / TSan 全部 13/13 CTest 与 `make lint`（37/37）通过。

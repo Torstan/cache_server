@@ -86,6 +86,7 @@ int main(int argc, char** argv) {
         sweeper.SweepOnce(common::NowMicros());
         if (++ticks == 100) {
           master_ptr->Maintain();
+          engine.TryReclaim();
           ticks = 0;
         }
         usleep(10'000);
@@ -94,9 +95,10 @@ int main(int argc, char** argv) {
   }
 
   if (config.role == net::ServerRole::kReplica && slave != nullptr) {
-    background = std::thread([&config, &stopping, slave_ptr = slave.get()]() {
+    background = std::thread([&config, &engine, &stopping, slave_ptr = slave.get()]() {
       while (!stopping.load()) {
         repl::PollReplicaOnce(config.master_host, config.master_port, config.replica_id, slave_ptr);
+        engine.TryReclaim();
         sleep(1);
       }
     });

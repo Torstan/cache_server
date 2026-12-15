@@ -55,7 +55,7 @@ std::string MasterReplicator::OnHelloUnlocked(const Frame& hello) {
     ReplicaSlotState& slot = replica->slots[item.first];
     slot.acked_seq = replica->reset ? 0 : item.second;
     slot.sent_seq = slot.acked_seq;
-    const auto published = engine_->SlotById(item.first).Snapshot().published_seq;
+    const auto published = engine_->SlotById(item.first).PublishedSeq();
     if (slot.sent_seq == published) {
       slot.need_snapshot = false;
     } else {
@@ -77,7 +77,7 @@ bool MasterReplicator::HasBacklog(std::size_t slot_id, std::uint64_t seq) const 
   }
   if (min_seq == 0 && max_seq == 0) {
     // Buffer is empty: only "caught up" replicas need no backlog or snapshot.
-    return seq > slot.Snapshot().published_seq;
+    return seq > slot.PublishedSeq();
   }
   return seq >= min_seq && seq <= max_seq + 1;
 }
@@ -105,7 +105,7 @@ std::vector<Frame> MasterReplicator::BuildFrames(
     const auto slot_id = (start + i) % count;
     auto& state = replica.slots[slot_id];
     auto& slot = engine_->SlotById(slot_id);
-    auto target = slot.Snapshot().published_seq;
+    auto target = slot.PublishedSeq();
     if (!full && frames.size() < max_frames) {
       if (state.need_snapshot ||
           (state.sent_seq != target && !HasBacklog(slot_id, state.sent_seq + 1))) {
@@ -181,7 +181,7 @@ void MasterReplicator::SetGlobalBinlogBudget(std::size_t bytes) {
     binlog_enabled_ = false;
     if (!replicas_.empty()) {
       for (std::size_t slot_id = 0; slot_id < engine_->SlotCount(); ++slot_id) {
-        const auto published = engine_->SlotById(slot_id).Snapshot().published_seq;
+        const auto published = engine_->SlotById(slot_id).PublishedSeq();
         for (auto& replica : replicas_) {
           if (replica.slots[slot_id].acked_seq < published) {
             replica.slots[slot_id].need_snapshot = true;

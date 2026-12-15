@@ -58,6 +58,8 @@ constexpr std::size_t kClientMaxArrayElements = 1024;
 constexpr std::size_t kReplicationMaxArrayElements = 1'000'000;
 constexpr std::size_t kMaxRetainedOutBufferBytes = 64 * 1024;
 constexpr std::size_t kMaxRetainedArgsCapacity = 256;
+constexpr std::size_t kReadChunkBytes = 32 * 1024;
+constexpr std::size_t kMaxFastGetBatch = 64;
 constexpr int kWritePollMaxTimeouts = 30;
 
 template <typename Fn>
@@ -258,11 +260,28 @@ class Worker {
     if (!is_replica) {
       const std::uint64_t batch_now_us = common::NowMicros();
       std::size_t pending_ok_runs = 0;
+      std::string_view get_keys[kMaxFastGetBatch];
+      std::size_t get_count = 0;
       auto flush_ok_runs = [&]() {
         if (pending_ok_runs > 0) {
           protocol::AppendOkRun(pending_ok_runs, out);
           pending_ok_runs = 0;
         }
+      };
+      auto flush_gets = [&]() {
+        if (get_count == 0) return;
+        engine_->GetBatchVisit(
+            get_keys, get_count, batch_now_us,
+            [out](std::size_t, cache::StringLookupStatus st, std::string_view val) {
+              if (st == cache::StringLookupStatus::kFound) {
+                protocol::AppendBulkStringFast(val, out);
+              } else if (st == cache::StringLookupStatus::kNotFound) {
+                protocol::AppendNullBulkFast(out);
+              } else {
+                protocol::AppendErrorFast(command::kWrongTypeError, out);
+              }
+            });
+        get_count = 0;
       };
 
       for (;;) {
@@ -272,17 +291,12 @@ class Worker {
 #if defined(__APPLE__)
           ++tick_commands_;
 #endif
-          const auto st = engine_->VisitString(fast.key, batch_now_us, [out](std::string_view val) {
-            protocol::AppendBulkStringFast(val, out);
-          });
-          if (st == cache::StringLookupStatus::kNotFound) {
-            protocol::AppendNullBulkFast(out);
-          } else if (st == cache::StringLookupStatus::kWrongType) {
-            protocol::AppendErrorFast(command::kWrongTypeError, out);
-          }
+          get_keys[get_count++] = fast.key;
+          if (get_count == kMaxFastGetBatch) flush_gets();
           continue;
         }
         if (fast.kind == protocol::FastCommandKind::kSet) {
+          flush_gets();
 #if defined(__APPLE__)
           ++tick_commands_;
 #endif
@@ -291,6 +305,7 @@ class Worker {
           continue;
         }
 
+        flush_gets();
         flush_ok_runs();
         if (!codec->NextCommandViews(args, accept)) break;
         if (args->empty()) continue;
@@ -314,6 +329,7 @@ class Worker {
         }
         protocol::PackResponse(dispatcher_->Execute(*args, *engine_, batch_now_us), out);
       }
+      flush_gets();
       flush_ok_runs();
     } else {
       while (codec->NextCommandViews(args, accept)) {
@@ -338,7 +354,6 @@ class Worker {
   }
 
   void ConnectionRoutine(Task* task) {
-    char buffer[16 * 1024];
     std::string out;
     std::vector<std::string_view> args;
     args.reserve(16);
@@ -370,19 +385,22 @@ class Worker {
           wait_before_read = false;
         }
 
-        const ssize_t ret = RawRead(task->fd, buffer, sizeof(buffer));
+        char* read_ptr = nullptr;
+        std::size_t read_cap = 0;
+        if (!codec.PrepareReadBuffer(kReadChunkBytes, &read_ptr, &read_cap)) {
+          out.clear();
+          protocol::PackResponse(protocol::Response::Error("ERR " + codec.ProtocolError()), &out);
+          WriteAll(task->fd, &watcher, out);
+          CloseTask(task, &watcher);
+          break;
+        }
+        const ssize_t ret = RawRead(task->fd, read_ptr, read_cap);
         if (ret > 0) {
 #if defined(__APPLE__)
           ++tick_io_events_;
 #endif
-          const bool filled = static_cast<std::size_t>(ret) == sizeof(buffer);
-          if (!codec.AppendBytes(std::string_view(buffer, static_cast<std::size_t>(ret)))) {
-            out.clear();
-            protocol::PackResponse(protocol::Response::Error("ERR " + codec.ProtocolError()), &out);
-            WriteAll(task->fd, &watcher, out);
-            CloseTask(task, &watcher);
-            break;
-          }
+          const bool filled = static_cast<std::size_t>(ret) == read_cap;
+          codec.CommitReadBytes(static_cast<std::size_t>(ret));
 
           out.clear();
           const bool ok = ProcessInput(task, &codec, &args, &out, &watcher);

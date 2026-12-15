@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -11,7 +12,9 @@
 #include <vector>
 
 #include "cache/binlog.h"
+#include "cache/ebr.h"
 #include "cache/redis_object.h"
+#include "cache/slot_root.h"
 
 namespace cache {
 
@@ -24,46 +27,56 @@ enum class StringLookupStatus : std::uint8_t { kFound, kNotFound, kWrongType };
 
 class HashSlot {
  public:
-  std::optional<RedisObject> Get(std::string_view key, std::uint64_t now_us) const;
-  // Invokes `fn(std::string_view)` directly when the key resolves to a live string.
-  // For values <= 4096 B, `fn` runs while holding `value_mutex_` (no deep copy or
-  // root refcount churn); callers must not re-enter HashSlot/CacheEngine inside `fn`.
-  // For larger values, pins the immutable ObjectMap root in O(1) and invokes `fn`
-  // after releasing `value_mutex_`, avoiding both a deep string copy and lock-held copies.
+  HashSlot();
+  ~HashSlot();
+
+  HashSlot(const HashSlot&) = delete;
+  HashSlot& operator=(const HashSlot&) = delete;
+  HashSlot(HashSlot&&) = delete;
+  HashSlot& operator=(HashSlot&&) = delete;
+
+  // Binds this cold slot to an external hot root pointer and shared EBR domain
+  // owned by CacheEngine. Must be called before concurrent access.
+  void Bind(std::atomic<const SlotRoot*>* external_root, EbrDomain* ebr) noexcept;
+
   template <typename Fn>
-  StringLookupStatus VisitString(std::string_view key, std::uint64_t now_us, Fn&& fn) const {
-    constexpr std::size_t kInlineCopyLimit = 4096;
-    ObjectMap pinned_map;
-    const PackedString* large_str = nullptr;
-    {
-      std::lock_guard<std::mutex> value_lock(value_mutex_);
-      const RedisObject* found = redis_obj_map_.FindAs(key);
-      if (found == nullptr || found->IsExpired(now_us)) return StringLookupStatus::kNotFound;
-      const PackedString* str = found->StringValue();
-      if (found->Type() != RedisObjectType::kString || str == nullptr) {
-        return StringLookupStatus::kWrongType;
-      }
-      if (str->Size() <= kInlineCopyLimit) {
-        fn(str->View());
-        return StringLookupStatus::kFound;
-      }
-      pinned_map = redis_obj_map_;
-      large_str = str;
+  static StringLookupStatus VisitStringInRoot(const SlotRoot* root, std::string_view key,
+                                              std::uint64_t now_us, Fn&& fn) {
+    if (root == nullptr) return StringLookupStatus::kNotFound;
+    const RedisObject* found = root->map.FindAs(key);
+    if (found == nullptr || found->IsExpired(now_us)) return StringLookupStatus::kNotFound;
+    const PackedString* str = found->StringValue();
+    if (found->Type() != RedisObjectType::kString || str == nullptr) {
+      return StringLookupStatus::kWrongType;
     }
-    fn(large_str->View());
+    fn(str->View());
     return StringLookupStatus::kFound;
   }
+
+  std::optional<RedisObject> Get(std::string_view key, std::uint64_t now_us) const;
+
+  // Lock-free string lookup protected by EBR. Invokes `fn(std::string_view)`
+  // directly when `key` resolves to a live string; the view remains valid for
+  // the duration of `fn`.
+  template <typename Fn>
+  StringLookupStatus VisitString(std::string_view key, std::uint64_t now_us, Fn&& fn) const {
+    EbrGuard guard(Domain());
+    const SlotRoot* root = root_ptr_->load(std::memory_order_acquire);
+    return VisitStringInRoot(root, key, now_us, std::forward<Fn>(fn));
+  }
+
   WriteResult SetPlainString(std::string_view key, std::string_view value, std::uint64_t now_us);
   // Visitor references are valid only for the duration of each callback.
   void ForEachLiveObject(
       std::uint64_t now_us,
       const std::function<void(const PackedString&, const RedisObject&)>& visitor) const;
+
   template <typename Mutator, typename RecordBuilder>
   WriteResult MutateKey(std::string_view key, Mutator&& mutator, RecordBuilder&& build_record,
                         std::uint64_t now_us) {
     std::lock_guard<std::mutex> write_lock(write_mutex_);
-    ObjectMap current_map = SnapshotMap();
-    const RedisObject* found = current_map.FindAs(key);
+    const SlotRoot* current = root_ptr_->load(std::memory_order_relaxed);
+    const RedisObject* found = current != nullptr ? current->map.FindAs(key) : nullptr;
     const RedisObject* live = (found != nullptr && !found->IsExpired(now_us)) ? found : nullptr;
     const bool had_existing = live != nullptr;
 
@@ -75,9 +88,10 @@ class HashSlot {
     const auto deadline_us = mutation.object ? mutation.object->DeadlineUs() : 0;
     ObjectMap next_map;
     if (mutation.object.has_value()) {
-      next_map = current_map.SetAs(key, std::move(*mutation.object));
+      next_map = current != nullptr ? current->map.SetAs(key, std::move(*mutation.object))
+                                    : ObjectMap{}.SetAs(key, std::move(*mutation.object));
     } else {
-      auto erased = had_existing ? current_map.EraseAs(key) : std::nullopt;
+      auto erased = (had_existing && current != nullptr) ? current->map.EraseAs(key) : std::nullopt;
       if (!erased) return WriteResult{false, false, slot_seq_};
       next_map = std::move(*erased);
     }
@@ -96,6 +110,7 @@ class HashSlot {
   bool Expire(std::string_view key, std::int64_t seconds, std::uint64_t now_us);
   std::int64_t Ttl(std::string_view key, std::uint64_t now_us) const;
   SlotSnapshot Snapshot() const;
+  std::uint64_t PublishedSeq() const;
   void InstallReplicaSnapshot(ObjectMap map, std::uint64_t seq);
   void MarkReplicaAppliedSeq(std::uint64_t seq);
   void SetLogWrites(bool enabled);
@@ -109,17 +124,19 @@ class HashSlot {
   void AckLogsThrough(std::uint64_t seq) { (void)AckLogsThroughAndCountBytes(seq); }
 
  private:
+  EbrDomain& Domain() const noexcept { return ebr_ != nullptr ? *ebr_ : DefaultEbrDomain(); }
   ObjectMap SnapshotMap() const;
+  void PublishRootUnlocked(const SlotRoot* next_root);
   std::uint64_t CommitUnlocked(ObjectMap next_map, BinlogRecord record, std::uint64_t now_us,
                                std::uint64_t deadline_us);
 
   mutable std::mutex write_mutex_;
-  mutable std::mutex value_mutex_;
-  ObjectMap redis_obj_map_;
   BinlogBuffer binlog_buffer_;
   std::uint64_t slot_seq_ = 0;
-  std::uint64_t published_seq_ = 0;
   bool log_writes_ = true;
+  std::atomic<const SlotRoot*> local_root_{nullptr};
+  std::atomic<const SlotRoot*>* root_ptr_ = &local_root_;
+  EbrDomain* ebr_ = nullptr;
 };
 
 }  // namespace cache

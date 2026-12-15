@@ -1,5 +1,7 @@
 #include "protocol/resp_codec.h"
 
+#include <algorithm>
+#include <cstring>
 #include <limits>
 
 #include "test_harness.h"
@@ -320,4 +322,64 @@ CACHE_TEST(RespCodecFastPackersMatchStandardWireFormat) {
   protocol::AppendIntegerFast(std::numeric_limits<std::int64_t>::max(), &out);
   test::RequireEqual(out, ":0\r\n:-1\r\n:-9223372036854775808\r\n:9223372036854775807\r\n",
                      "AppendIntegerFast handles edge integers");
+}
+
+CACHE_TEST(RespCodecPrepareAndCommitZeroCopyReadMatchesAppendBytes) {
+  auto feed_zero_copy = [](RespCodec* codec, std::string_view chunk) -> bool {
+    std::size_t off = 0;
+    while (off < chunk.size()) {
+      char* ptr = nullptr;
+      std::size_t cap = 0;
+      if (!codec->PrepareReadBuffer(chunk.size() - off, &ptr, &cap)) return false;
+      const std::size_t take = std::min(cap, chunk.size() - off);
+      std::memcpy(ptr, chunk.data() + off, take);
+      codec->CommitReadBytes(take);
+      off += take;
+    }
+    return true;
+  };
+
+  // Pipelined GET/SET split across arbitrary read boundaries.
+  RespCodec codec;
+  const std::string wire =
+      "*3\r\n$3\r\nSET\r\n$2\r\nk1\r\n$2\r\nv1\r\n*2\r\n$3\r\nGET\r\n$2\r\nk1\r\n";
+  test::Require(feed_zero_copy(&codec, wire.substr(0, 11)), "partial head zero-copy feed succeeds");
+  test::Require(codec.TryNextFastCommand().kind == protocol::FastCommandKind::kNone,
+                "incomplete SET waits for more bytes");
+  test::Require(feed_zero_copy(&codec, wire.substr(11)), "tail zero-copy feed succeeds");
+  const auto c1 = codec.TryNextFastCommand();
+  const auto c2 = codec.TryNextFastCommand();
+  test::Require(c1.kind == protocol::FastCommandKind::kSet && c1.key == "k1" && c1.value == "v1",
+                "zero-copy read parses SET");
+  test::Require(c2.kind == protocol::FastCommandKind::kGet && c2.key == "k1",
+                "zero-copy read parses GET");
+  codec.Compact();
+  test::Require(codec.BufferedBytes() == 0, "compact clears consumed bytes");
+
+  // Large payload (> 64 KiB) grows and shrinks cleanly on Compact().
+  const std::string big_val(80 * 1024, 'b');
+  const std::string big_cmd = "*3\r\n$3\r\nSET\r\n$3\r\nbig\r\n$" + std::to_string(big_val.size()) +
+                              "\r\n" + big_val + "\r\n";
+  test::Require(feed_zero_copy(&codec, big_cmd), "large zero-copy feed succeeds");
+  const auto c3 = codec.TryNextFastCommand();
+  test::Require(c3.kind == protocol::FastCommandKind::kSet && c3.value == big_val,
+                "large zero-copy SET preserves full payload");
+  codec.Compact();
+  test::Require(codec.BufferedBytes() == 0, "large buffer compacts cleanly");
+
+  // Exact max_stream_bytes_ boundary enforcement.
+  RespCodec bounded(24, 24, 8);
+  const std::string exact_24 = "*2\r\n$3\r\nGET\r\n$4\r\nabcd\r\n";  // 23 bytes
+  test::Require(feed_zero_copy(&bounded, exact_24), "command within stream limit fits");
+  const auto c4 = bounded.TryNextFastCommand();
+  test::Require(c4.kind == protocol::FastCommandKind::kGet && c4.key == "abcd",
+                "bounded zero-copy read parses command");
+  bounded.Compact();
+
+  const std::string oversized_partial(24, 'a');
+  test::Require(feed_zero_copy(&bounded, oversized_partial), "fills stream up to limit");
+  char* ptr = nullptr;
+  std::size_t cap = 0;
+  test::Require(!bounded.PrepareReadBuffer(8, &ptr, &cap) && bounded.HasProtocolError(),
+                "PrepareReadBuffer rejects stream once max_stream_bytes_ is full");
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -42,7 +43,19 @@ class RespCodec {
                      std::size_t max_bulk_bytes = 64 * 1024 * 1024,
                      std::size_t max_array_elements = 1024);
 
+  RespCodec(const RespCodec&) = delete;
+  RespCodec& operator=(const RespCodec&) = delete;
+  RespCodec(RespCodec&&) = delete;
+  RespCodec& operator=(RespCodec&&) = delete;
+
   bool AppendBytes(std::string_view bytes);
+  // Prepares writable tail space in the internal stream for zero-copy socket
+  // reads (up to `max_stream_bytes_` minus unread bytes). Returns false and
+  // sets a protocol error when the stream limit is already full.
+  bool PrepareReadBuffer(std::size_t desired_bytes, char** out_ptr, std::size_t* out_cap);
+  // Commits `bytes_read` bytes written into the buffer returned by
+  // PrepareReadBuffer().
+  void CommitReadBytes(std::size_t bytes_read) noexcept;
   std::optional<CommandArgs> NextCommand(
       const std::function<bool(std::string_view, std::size_t)>& accept = {});
   // Fast inline parser for fixed-shape GET (`*2\r\n$3\r\nGET\r\n...`) and
@@ -51,16 +64,21 @@ class RespCodec {
   // NextCommandViews() with identical error semantics.
   FastCommand TryNextFastCommand();
   // Parses one command into zero-copy views backed by the codec's internal stream.
-  // Views remain valid until the next AppendBytes(), Compact(), or NextCommand() call.
+  // Views remain valid until the next AppendBytes(), PrepareReadBuffer(),
+  // Compact(), or NextCommand() call.
   bool NextCommandViews(std::vector<std::string_view>* args_out,
                         const std::function<bool(std::string_view, std::size_t)>& accept = {});
   void Compact();
   bool HasProtocolError() const { return protocol_error_; }
   const std::string& ProtocolError() const { return protocol_error_text_; }
-  std::size_t BufferedBytes() const { return stream_.size() - read_offset_; }
+  std::size_t BufferedBytes() const { return stream_size_ - read_offset_; }
 
  private:
-  std::string stream_;
+  void GrowBuffer(std::size_t min_capacity);
+
+  std::unique_ptr<char[]> stream_;
+  std::size_t stream_size_ = 0;
+  std::size_t stream_cap_ = 0;
   std::size_t read_offset_ = 0;
   redis::RespLimits limits_;
   std::size_t max_stream_bytes_;

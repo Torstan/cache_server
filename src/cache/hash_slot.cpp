@@ -1,6 +1,7 @@
 #include "cache/hash_slot.h"
 
 #include <limits>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -19,14 +20,36 @@ std::uint64_t SaturatingDeadlineUs(std::uint64_t now_us, std::int64_t seconds) {
 
 }  // namespace
 
+HashSlot::HashSlot() = default;
+
+HashSlot::~HashSlot() {
+  const SlotRoot* live = root_ptr_->exchange(nullptr, std::memory_order_relaxed);
+  delete live;
+}
+
+void HashSlot::Bind(std::atomic<const SlotRoot*>* external_root, EbrDomain* ebr) noexcept {
+  root_ptr_ = external_root;
+  ebr_ = ebr;
+}
+
 ObjectMap HashSlot::SnapshotMap() const {
-  std::lock_guard<std::mutex> value_lock(value_mutex_);
-  return redis_obj_map_;
+  EbrGuard guard(Domain());
+  const SlotRoot* root = root_ptr_->load(std::memory_order_acquire);
+  return root != nullptr ? root->map : ObjectMap{};
+}
+
+void HashSlot::PublishRootUnlocked(const SlotRoot* next_root) {
+  const SlotRoot* old_root = root_ptr_->load(std::memory_order_relaxed);
+  root_ptr_->store(next_root, std::memory_order_seq_cst);
+  if (old_root != nullptr) {
+    Domain().Retire(const_cast<SlotRoot*>(old_root), &DeleteSlotRoot);
+  }
 }
 
 std::uint64_t HashSlot::CommitUnlocked(ObjectMap next_map, BinlogRecord record,
                                        std::uint64_t now_us, std::uint64_t deadline_us) {
   const std::uint64_t next_seq = slot_seq_ + 1;
+  auto next_root = std::make_unique<SlotRoot>(SlotRoot{std::move(next_map), next_seq});
   if (log_writes_) {
     record.seq = next_seq;
     record.written_at_us = now_us;
@@ -34,17 +57,15 @@ std::uint64_t HashSlot::CommitUnlocked(ObjectMap next_map, BinlogRecord record,
     binlog_buffer_.Append(std::move(record));
   }
   slot_seq_ = next_seq;
-  {
-    std::lock_guard<std::mutex> value_lock(value_mutex_);
-    redis_obj_map_ = std::move(next_map);
-    published_seq_ = next_seq;
-  }
+  PublishRootUnlocked(next_root.release());
   return next_seq;
 }
 
 std::optional<RedisObject> HashSlot::Get(std::string_view key, std::uint64_t now_us) const {
-  std::lock_guard<std::mutex> value_lock(value_mutex_);
-  const RedisObject* found = redis_obj_map_.FindAs(key);
+  EbrGuard guard(Domain());
+  const SlotRoot* root = root_ptr_->load(std::memory_order_acquire);
+  if (root == nullptr) return std::nullopt;
+  const RedisObject* found = root->map.FindAs(key);
   if (found == nullptr || found->IsExpired(now_us)) return std::nullopt;
   return *found;
 }
@@ -93,10 +114,11 @@ std::size_t HashSlot::DeleteExpired(std::size_t max_keys, std::uint64_t now_us) 
   std::size_t deleted = 0;
   for (const PackedString& packed_key : expired_keys) {
     std::lock_guard<std::mutex> write_lock(write_mutex_);
-    ObjectMap current_map = SnapshotMap();
-    const RedisObject* found = current_map.Find(packed_key);
+    const SlotRoot* current = root_ptr_->load(std::memory_order_relaxed);
+    if (current == nullptr) continue;
+    const RedisObject* found = current->map.Find(packed_key);
     if (found == nullptr || !found->IsExpired(now_us)) continue;
-    auto erased = current_map.Erase(packed_key);
+    auto erased = current->map.Erase(packed_key);
     if (!erased) continue;
     BinlogRecord record;
     if (log_writes_) record.args = {"DEL", packed_key.ToString()};
@@ -130,25 +152,37 @@ std::int64_t HashSlot::Ttl(std::string_view key, std::uint64_t now_us) const {
 }
 
 SlotSnapshot HashSlot::Snapshot() const {
-  std::lock_guard<std::mutex> value_lock(value_mutex_);
-  return SlotSnapshot{redis_obj_map_, published_seq_};
+  EbrGuard guard(Domain());
+  const SlotRoot* root = root_ptr_->load(std::memory_order_acquire);
+  if (root == nullptr) return SlotSnapshot{{}, 0};
+  return SlotSnapshot{root->map, root->published_seq};
+}
+
+std::uint64_t HashSlot::PublishedSeq() const {
+  EbrGuard guard(Domain());
+  const SlotRoot* root = root_ptr_->load(std::memory_order_acquire);
+  return root != nullptr ? root->published_seq : 0;
 }
 
 void HashSlot::InstallReplicaSnapshot(ObjectMap map, std::uint64_t seq) {
   std::lock_guard<std::mutex> write_lock(write_mutex_);
+  std::unique_ptr<SlotRoot> next_root;
+  if (!map.Empty() || seq != 0) {
+    next_root = std::make_unique<SlotRoot>(SlotRoot{std::move(map), seq});
+  }
   binlog_buffer_.Clear();
   slot_seq_ = seq;
-  std::lock_guard<std::mutex> value_lock(value_mutex_);
-  redis_obj_map_ = std::move(map);
-  published_seq_ = seq;
+  PublishRootUnlocked(next_root.release());
 }
 
 void HashSlot::MarkReplicaAppliedSeq(std::uint64_t seq) {
   std::lock_guard<std::mutex> write_lock(write_mutex_);
   if (seq <= slot_seq_) return;
+  const SlotRoot* current = root_ptr_->load(std::memory_order_relaxed);
+  ObjectMap map = current != nullptr ? current->map : ObjectMap{};
+  auto next_root = std::make_unique<SlotRoot>(SlotRoot{std::move(map), seq});
   slot_seq_ = seq;
-  std::lock_guard<std::mutex> value_lock(value_mutex_);
-  if (seq > published_seq_) published_seq_ = seq;
+  PublishRootUnlocked(next_root.release());
 }
 
 std::vector<BinlogRecord> HashSlot::CopyLogsAfter(std::uint64_t seq, std::size_t limit,
@@ -180,12 +214,14 @@ void HashSlot::SetLogWrites(bool enabled) {
 
 void HashSlot::SetReplicaDeadline(std::string_view key, std::uint64_t deadline_us) {
   std::lock_guard<std::mutex> lock(write_mutex_);
-  ObjectMap current_map = SnapshotMap();
-  if (const auto* object = current_map.FindAs(key);
+  const SlotRoot* current = root_ptr_->load(std::memory_order_relaxed);
+  if (current == nullptr) return;
+  if (const auto* object = current->map.FindAs(key);
       object != nullptr && object->DeadlineUs() != deadline_us) {
-    ObjectMap next_map = current_map.SetAs(key, object->WithDeadline(deadline_us));
-    std::lock_guard<std::mutex> value_lock(value_mutex_);
-    redis_obj_map_ = std::move(next_map);
+    ObjectMap next_map = current->map.SetAs(key, object->WithDeadline(deadline_us));
+    auto next_root =
+        std::make_unique<SlotRoot>(SlotRoot{std::move(next_map), current->published_seq});
+    PublishRootUnlocked(next_root.release());
   }
 }
 

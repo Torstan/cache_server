@@ -379,3 +379,196 @@ CACHE_TEST(HashSlotVisitStringAndSetPlainStringPreserveSemantics) {
   test::Require(st == cache::StringLookupStatus::kFound && got == "now-string",
                 "SetPlainString overwrites non-string object");
 }
+
+CACHE_TEST(EbrDomainReclaimsRetiredItemsAcrossThreadsAndLifecycle) {
+  std::atomic<int> destroyed{0};
+  auto deleter = [](void* ptr) {
+    auto* counter = static_cast<std::atomic<int>*>(ptr);
+    counter->fetch_add(1, std::memory_order_relaxed);
+  };
+
+  {
+    cache::EbrDomain domain;
+    std::atomic<bool> reader_entered{false};
+    std::atomic<bool> release_reader{false};
+
+    std::thread reader([&]() {
+      cache::EbrGuard outer(domain);
+      cache::EbrGuard inner(domain);  // Verify reentrant guard does not exit early.
+      reader_entered.store(true, std::memory_order_release);
+      while (!release_reader.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+    });
+
+    while (!reader_entered.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+
+    for (int i = 0; i < 10; ++i) {
+      domain.Retire(&destroyed, deleter);
+    }
+    domain.TryReclaim();
+    test::Require(destroyed.load(std::memory_order_relaxed) == 0,
+                  "active EBR reader delays reclamation of retired items");
+
+    release_reader.store(true, std::memory_order_release);
+    reader.join();
+
+    domain.TryReclaim();
+    test::Require(destroyed.load(std::memory_order_relaxed) == 10,
+                  "retired items are reclaimed once reader exits");
+
+    // Spawn and exit short-lived threads that retire items to verify thread-exit flush & reuse.
+    for (int t = 0; t < 16; ++t) {
+      std::thread worker([&]() {
+        cache::EbrGuard guard(domain);
+        domain.Retire(&destroyed, deleter);
+      });
+      worker.join();
+    }
+  }
+  // Destructor must drain every remaining retired item cleanly.
+  test::Require(destroyed.load(std::memory_order_relaxed) == 26,
+                "EbrDomain destructor drains all pending and retired items");
+}
+
+CACHE_TEST(CacheEngineGetBatchVisitHandlesMixedStatusesAndLargeBatches) {
+  cache::CacheEngine engine;
+  command::CommandDispatcher dispatcher;
+  constexpr std::uint64_t t0 = 1'000'000;
+
+  // Empty batch is a no-op.
+  bool empty_called = false;
+  engine.GetBatchVisit(
+      nullptr, 0, t0,
+      [&](std::size_t, cache::StringLookupStatus, std::string_view) { empty_called = true; });
+  test::Require(!empty_called, "empty GetBatchVisit invokes no callbacks");
+
+  // Populate > 32 keys spanning multiple chunks, including expired, hash, and large values.
+  constexpr std::size_t kLiveStrings = 70;
+  std::vector<std::string> key_storage;
+  key_storage.reserve(kLiveStrings + 4);
+  for (std::size_t i = 0; i < kLiveStrings; ++i) {
+    const std::string k = "batch:k:" + std::to_string(i);
+    const std::string v = (i == 17) ? std::string(6000, 'X') : ("val:" + std::to_string(i));
+    engine.SetPlainString(k, v, t0);
+    key_storage.push_back(k);
+  }
+  engine.SetPlainString("batch:expired", "old", t0);
+  test::Require(engine.Expire("batch:expired", 1, t0), "expire batch key");
+  dispatcher.Execute(std::vector<std::string>{"HSET", "batch:hash", "f", "v"}, engine, t0);
+
+  key_storage.emplace_back("batch:missing");
+  key_storage.emplace_back("batch:expired");
+  key_storage.emplace_back("batch:hash");
+  key_storage.emplace_back("batch:k:0");
+
+  std::vector<std::string_view> views;
+  views.reserve(key_storage.size());
+  for (const auto& k : key_storage) views.emplace_back(k);
+
+  // Single-key fast path (count == 1).
+  std::size_t single_calls = 0;
+  engine.GetBatchVisit(views.data(), 1, t0 + 2'000'000,
+                       [&](std::size_t idx, cache::StringLookupStatus st, std::string_view val) {
+                         ++single_calls;
+                         test::Require(
+                             idx == 0 && st == cache::StringLookupStatus::kFound && val == "val:0",
+                             "single-key GetBatchVisit matches exact value");
+                       });
+  test::Require(single_calls == 1, "single-key GetBatchVisit invokes callback once");
+
+  // Full multi-chunk batch (> 32 keys).
+  std::size_t seen = 0;
+  engine.GetBatchVisit(views.data(), views.size(), t0 + 2'000'000,
+                       [&](std::size_t idx, cache::StringLookupStatus st, std::string_view val) {
+                         test::Require(idx == seen, "GetBatchVisit preserves strict request order");
+                         ++seen;
+                         if (idx < kLiveStrings) {
+                           const std::string expected = (idx == 17)
+                                                            ? std::string(6000, 'X')
+                                                            : ("val:" + std::to_string(idx));
+                           test::Require(st == cache::StringLookupStatus::kFound && val == expected,
+                                         "live string matches expected value in GetBatchVisit");
+                         } else if (idx == kLiveStrings || idx == kLiveStrings + 1) {
+                           test::Require(st == cache::StringLookupStatus::kNotFound && val.empty(),
+                                         "missing and expired keys return kNotFound");
+                         } else if (idx == kLiveStrings + 2) {
+                           test::Require(st == cache::StringLookupStatus::kWrongType && val.empty(),
+                                         "hash key returns kWrongType");
+                         } else {
+                           test::Require(st == cache::StringLookupStatus::kFound && val == "val:0",
+                                         "trailing duplicate key returns expected value");
+                         }
+                       });
+  test::Require(seen == views.size(), "GetBatchVisit visits every key in batch");
+}
+
+CACHE_TEST(CacheEngineConcurrentLockFreeReadsWritesAndSnapshots) {
+  cache::CacheEngine engine;
+  engine.DisableBinlog();
+  constexpr std::uint64_t t0 = 1'000'000;
+  constexpr int kHotKeys = 16;
+  std::vector<std::string> keys;
+  keys.reserve(kHotKeys);
+  for (int i = 0; i < kHotKeys; ++i) {
+    keys.push_back("ebr:hot:" + std::to_string(i));
+    engine.SetPlainString(keys.back(), "init:" + std::to_string(i), t0);
+  }
+  std::vector<std::string_view> key_views(keys.begin(), keys.end());
+
+  std::atomic<bool> done{false};
+  std::atomic<bool> failed{false};
+
+  std::thread writer1([&]() {
+    for (int iter = 0; iter < 4000; ++iter) {
+      const std::string& k = keys[static_cast<std::size_t>(iter % kHotKeys)];
+      engine.SetPlainString(k, "w1:" + std::to_string(iter) + ":0123456789abcdef", t0);
+    }
+    done.store(true, std::memory_order_release);
+  });
+
+  std::thread writer2([&]() {
+    for (int iter = 0; iter < 4000; ++iter) {
+      const std::string& k = keys[static_cast<std::size_t>((iter * 7) % kHotKeys)];
+      engine.SetPlainString(k, "w2:" + std::to_string(iter) + ":fedcba9876543210", t0);
+    }
+  });
+
+  std::thread batch_reader([&]() {
+    while (!done.load(std::memory_order_acquire)) {
+      engine.GetBatchVisit(key_views.data(), key_views.size(), t0,
+                           [&](std::size_t, cache::StringLookupStatus st, std::string_view val) {
+                             if (st != cache::StringLookupStatus::kFound || val.empty()) {
+                               failed.store(true, std::memory_order_relaxed);
+                             }
+                           });
+    }
+  });
+
+  std::thread snapshot_reader([&]() {
+    const std::size_t slot0 = common::SlotForKey(keys[0]);
+    std::uint64_t last_seq = 0;
+    while (!done.load(std::memory_order_acquire)) {
+      const auto snap = engine.SlotById(slot0).Snapshot();
+      if (snap.published_seq < last_seq) {
+        failed.store(true, std::memory_order_relaxed);
+      }
+      last_seq = snap.published_seq;
+      const auto* obj = snap.map.FindAs(std::string_view(keys[0]));
+      if (obj == nullptr || obj->StringValue() == nullptr || obj->StringValue()->Empty()) {
+        failed.store(true, std::memory_order_relaxed);
+      }
+    }
+  });
+
+  writer1.join();
+  writer2.join();
+  batch_reader.join();
+  snapshot_reader.join();
+  engine.TryReclaim();
+
+  test::Require(!failed.load(std::memory_order_relaxed),
+                "concurrent lock-free reads, batch visits, writes, and snapshots stay consistent");
+}

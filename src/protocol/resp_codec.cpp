@@ -194,29 +194,84 @@ RespCodec::RespCodec(std::size_t max_stream_bytes, std::size_t max_bulk_bytes,
   limits_.max_depth = 1;
 }
 
+void RespCodec::GrowBuffer(std::size_t min_capacity) {
+  const std::size_t doubled =
+      stream_cap_ <= max_stream_bytes_ / 2 ? stream_cap_ * 2 : max_stream_bytes_;
+  const std::size_t initial = std::min<std::size_t>(4096, max_stream_bytes_);
+  std::size_t new_cap = std::max({min_capacity, doubled, initial});
+  if (new_cap > max_stream_bytes_) new_cap = max_stream_bytes_;
+  // Avoid zero-filling the entire newly grown buffer; only [0, stream_size_)
+  // is copied and subsequent writes initialize incoming bytes before commit.
+  std::unique_ptr<char[]> next(new char[new_cap]);
+  if (stream_size_ > 0) {
+    std::memcpy(next.get(), stream_.get(), stream_size_);
+  }
+  stream_ = std::move(next);
+  stream_cap_ = new_cap;
+}
+
 bool RespCodec::AppendBytes(std::string_view bytes) {
   if (protocol_error_) return false;
-  if (read_offset_ == stream_.size()) {
-    stream_.clear();
+  if (read_offset_ == stream_size_) {
+    stream_size_ = 0;
     read_offset_ = 0;
   } else if (read_offset_ > 0 && (read_offset_ >= kMaxRetainedStreamBytes ||
-                                  bytes.size() > max_stream_bytes_ - stream_.size())) {
+                                  bytes.size() > stream_cap_ - stream_size_)) {
     Compact();
   }
-  const std::size_t unread = stream_.size() - read_offset_;
+  const std::size_t unread = stream_size_ - read_offset_;
   if (bytes.size() > max_stream_bytes_ || unread > max_stream_bytes_ - bytes.size()) {
     protocol_error_ = true;
     protocol_error_text_ = "RESP stream size limit exceeded";
     return false;
   }
-  stream_.append(bytes.data(), bytes.size());
+  if (bytes.empty()) return true;
+  if (bytes.size() > stream_cap_ - stream_size_) {
+    GrowBuffer(stream_size_ + bytes.size());
+  }
+  std::memcpy(stream_.get() + stream_size_, bytes.data(), bytes.size());
+  stream_size_ += bytes.size();
   return true;
+}
+
+bool RespCodec::PrepareReadBuffer(std::size_t desired_bytes, char** out_ptr, std::size_t* out_cap) {
+  if (protocol_error_) return false;
+  if (read_offset_ == stream_size_) {
+    stream_size_ = 0;
+    read_offset_ = 0;
+  } else if (read_offset_ > 0 && (read_offset_ >= kMaxRetainedStreamBytes ||
+                                  desired_bytes > max_stream_bytes_ - stream_size_)) {
+    Compact();
+  }
+  const std::size_t unread = stream_size_ - read_offset_;
+  if (unread >= max_stream_bytes_) {
+    protocol_error_ = true;
+    protocol_error_text_ = "RESP stream size limit exceeded";
+    return false;
+  }
+  const std::size_t remaining = max_stream_bytes_ - unread;
+  const std::size_t want = std::min(std::max<std::size_t>(desired_bytes, 1), remaining);
+  if (want > stream_cap_ - stream_size_) {
+    if (read_offset_ > 0) Compact();
+    if (want > stream_cap_ - stream_size_) {
+      GrowBuffer(stream_size_ + want);
+    }
+  }
+  *out_ptr = stream_.get() + stream_size_;
+  *out_cap = std::min(stream_cap_ - stream_size_, remaining);
+  return true;
+}
+
+void RespCodec::CommitReadBytes(std::size_t bytes_read) noexcept {
+  if (bytes_read <= stream_cap_ - stream_size_) {
+    stream_size_ += bytes_read;
+  }
 }
 
 FastCommand RespCodec::TryNextFastCommand() {
   if (protocol_error_ || limits_.max_bulk_bytes < 3) return {};
-  const char* base = stream_.data() + read_offset_;
-  const char* end = stream_.data() + stream_.size();
+  const char* base = stream_.get() + read_offset_;
+  const char* end = stream_.get() + stream_size_;
   const std::size_t rem = static_cast<std::size_t>(end - base);
   if (rem >= 19 && limits_.max_array_elements >= 2 && std::memcmp(base, "*2\r\n$3\r\n", 8) == 0 &&
       (static_cast<unsigned char>(base[8]) | 0x20U) == 'g' &&
@@ -252,7 +307,7 @@ bool RespCodec::NextCommandViews(std::vector<std::string_view>* args_out,
                                  const std::function<bool(std::string_view, std::size_t)>& accept) {
   args_out->clear();
   if (protocol_error_) return false;
-  const std::string_view unread(stream_.data() + read_offset_, stream_.size() - read_offset_);
+  const std::string_view unread(stream_.get() + read_offset_, stream_size_ - read_offset_);
   const BulkArrayResult res = ParseFlatBulkArray(unread, args_out, limits_, accept);
   if (res.status == redis::RespStatus::kNeedMore) return false;
   if (res.status != redis::RespStatus::kOk) {
@@ -265,15 +320,18 @@ bool RespCodec::NextCommandViews(std::vector<std::string_view>* args_out,
 }
 
 void RespCodec::Compact() {
-  if (read_offset_ >= stream_.size()) {
-    stream_.clear();
+  if (read_offset_ >= stream_size_) {
+    stream_size_ = 0;
     read_offset_ = 0;
   } else if (read_offset_ > 0) {
-    stream_.erase(0, read_offset_);
+    const std::size_t unread = stream_size_ - read_offset_;
+    std::memmove(stream_.get(), stream_.get() + read_offset_, unread);
+    stream_size_ = unread;
     read_offset_ = 0;
   }
-  if (stream_.empty() && stream_.capacity() > kMaxRetainedStreamBytes) {
-    std::string().swap(stream_);
+  if (stream_size_ == 0 && stream_cap_ > kMaxRetainedStreamBytes) {
+    stream_.reset();
+    stream_cap_ = 0;
   }
 }
 
@@ -286,7 +344,7 @@ std::optional<CommandArgs> RespCodec::NextCommand(
   for (std::string_view view : views) {
     command.args.emplace_back(view);
   }
-  if (read_offset_ == stream_.size() || read_offset_ >= kMaxRetainedStreamBytes) {
+  if (read_offset_ == stream_size_ || read_offset_ >= kMaxRetainedStreamBytes) {
     Compact();
   }
   return command;
