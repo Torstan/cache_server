@@ -97,7 +97,7 @@ python3 tests/compare_cache_servers.py 127.0.0.1:7401 127.0.0.1:7402
 make test
 ```
 
-该命令以严格编译器告警（`-Werror`，仅作用于本项目目标，隔离 `thirdparty/`）构建项目并生成 `build/compile_commands.json`，通过 CTest 运行 C++ 用例、Redis 兼容用例、复制集成用例、数据比对工具单元测试、Lint 自测用例和已注册的 libco 用例，随后执行全仓 C++ 格式校验（`.clang-format`）与 `clang-tidy` 静态分析（`.clang-tidy`）。Redis 兼容用例会自动启动使用系统分配端口的专用实例，并在测试结束后关闭它。
+该命令以严格编译器告警（`-Werror`，仅作用于本项目目标，隔离 `thirdparty/`）构建项目并生成 `build/compile_commands.json`，通过 CTest 运行 C++ 用例、Lint 自测用例、Redis 兼容用例、网络 I/O 用例（`server_io_test`）、复制集成用例、数据比对工具单元测试和已注册的 libco 用例，随后执行全仓 C++ 格式校验（`.clang-format`）与 `clang-tidy` 静态分析（`.clang-tidy`）。Redis 兼容用例会自动启动使用系统分配端口的专用实例，并在测试结束后关闭它。
 
 单独执行代码格式化或静态检查：
 
@@ -145,24 +145,33 @@ make spec-diff-redis  # 以真实 Docker Redis 为外部黑盒 Oracle，对边�
 
 `make spec-proof` 仅需 `lean`（详见 `spec/lean/lean-toolchain`）；`make spec-fuzz` 需支持 `-fsanitize=fuzzer` 的 LLVM `clang++`（可通过 `FUZZ_CXX=... FUZZ_TIME=30` 覆盖）；`make spec-genmc` 与 `make spec-diff-redis` 需本机 Docker（后者可通过 `REDIS_DIFF_IMAGE=... REDIS_DIFF_STEPS=3000` 覆盖）。
 
-## 单线程压测
+## 性能压测
 
-安装 `redis-benchmark` 后，用一个工作线程启动独立实例，在另一终端运行压测。下面以流水线深度 64 分别执行 10000 次 `SET` 和 `GET`。
+### 与 `redis-server` 直连对比（macOS）
+
+仓库提供 [`benchmark/run_compare.py`](benchmark/run_compare.py)，使用 `proxy-benchmark` 与本机 `redis-server` 对照测量内存（Group A）、String（Group B）、Hash（Group C）、Set（Group D）与稳定性复测（Group R）。需要 Python 3.10+、本机 `redis-server` 与 `proxy-benchmark`（可通过 `--bench-bin`、`--redis-bin` 指定路径）。最新对比口径与结果见[性能对比报告](benchmark/REPORT.md)。
+
+```sh
+# 校准检查（macOS proc_pid_rusage 与 ps 对齐）
+python3 -B benchmark/run_compare.py --calibrate --out benchmark/results.json
+
+# 仅跑内存与 String 对比
+python3 -B benchmark/run_compare.py --groups A,B --out benchmark/results.json
+
+# 全量复跑（A/B/C/D/R）
+python3 -B benchmark/run_compare.py --groups A,B,C,D,R --out benchmark/results.json
+```
+
+### 快速 `redis-benchmark` 冒烟压测
+
+安装 `redis-benchmark` 后，可用单工作线程启动独立实例，在另一终端以流水线深度 64 执行 `SET` / `GET` 冒烟测量：
 
 ```sh
 ./build/cache_server 6380 1 1024
 ```
 
 ```sh
-./bench/run_single_worker_qps.sh 6380 10000
+redis-benchmark -h 127.0.0.1 -p 6380 -t set,get -n 100000 -P 64 -q
 ```
 
-`redis-benchmark` 可能提示 `Could not fetch server CONFIG`。这是它读取 Redis 配置时产生的提示，实际吞吐量见 `SET` 和 `GET` 的输出。
-
-### 集合内存与命令基准
-
-在 macOS 上可对基线、命令优化版和当前存储实现做六轮配对测量。输出目录需为新路径，结果包含活跃堆、命令吞吐和延迟。普通写入的计时包含旧版本回收，另列持有旧快照时的写入结果。阈值扫描和查找策略的复跑步骤见[基准报告](bench/collections/RESULTS.md)。
-
-```sh
-python3 bench/collections/run.py paired /tmp/cache-collections-paired
-```
+`redis-benchmark` 可能提示 `Could not fetch server CONFIG`，这是其读取 Redis 配置产生的提示，不影响 `SET` 和 `GET` 吞吐输出。

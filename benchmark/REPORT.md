@@ -1,8 +1,8 @@
 # `cache_server` 与 `redis-server` 直连性能对比报告（String / Hash / Set）
 
-本报告使用 [`/Users/ginobili/code/self/redis_proxy/build/proxy-benchmark`](file:///Users/ginobili/code/self/redis_proxy/build/proxy-benchmark)（统一 `--cmd` 模板与 O(1) 流式 RESP2 回复解析）直连本机 [`cache_server`](file:///Users/ginobili/code/self/cache_server/build/cache_server) 与 `redis-server`，在完全相同的客户端并发、流水线深度与数据结构规模下，系统对比两者的 **QPS、延迟、CPU 消耗（总 CPU%、user/sys 拆分与单请求 `µs/op`）以及内存消耗（Physical Footprint、RSS、峰值与单键/单元素开销）**，覆盖 String、Hash（含 `HGET` / `HGETALL` / `HSET` / `HMSET`）与 Set。
+本报告使用 `proxy-benchmark`（统一 `--cmd` 模板与 O(1) 流式 RESP2 回复解析）直连本机 `build/cache_server` 与 `redis-server`，在完全相同的客户端并发、流水线深度与数据结构规模下，系统对比两者的 **QPS、延迟、CPU 消耗（总 CPU%、user/sys 拆分与单请求 `µs/op`）以及内存消耗（Physical Footprint、RSS、峰值与单键/单元素开销）**，覆盖 String、Hash（含 `HGET` / `HGETALL` / `HSET` / `HMSET`）与 Set。
 
-原始数据见 [results.json](results.json)，复现脚本见 [run_compare.py](run_compare.py)。本次报告覆盖截至 **[D005](file:///Users/ginobili/code/self/cache_server/DECISIONS.md#d005-热冷槽分离非对称-ebr-无锁批读与零拷贝接收)** 的最新实现（包含按需连接协程池、`BinlogBuffer` 空队列释放、[D002](file:///Users/ginobili/code/self/cache_server/DECISIONS.md#d002-网络层改用持久-fdwatcher去-hook-原始读写fdnotifier-与零拷贝-resp-视图路径) 持久 `FdWatcher` 与零拷贝视图、[D003](file:///Users/ginobili/code/self/cache_server/DECISIONS.md#d003-大集合晋升改用-8-路持久化-hash-trie-与紧凑叶叠加槽层透明查找与延迟日志) 8 路持久化 Hash-Trie 大集合、[D004](file:///Users/ginobili/code/self/cache_server/DECISIONS.md#d004-零-binlog-预算关闭槽写日志并引入固定形态-resp2-getset-快路径) 零预算立即关槽写日志与固定形态 RESP2 `GET`/`SET` 快路径及几何预留快速编码，以及 [D005](file:///Users/ginobili/code/self/cache_server/DECISIONS.md#d005-热冷槽分离非对称-ebr-无锁批读与零拷贝接收) 781 KiB 热/冷槽分离、非对称 4-Epoch 每线程 EBR 无锁批读与 `RespCodec` 零拷贝直读）。Linux ARM64 同容器对比 `cbtree` 与 `redis` 的无上限压测数据另记于 [DECISIONS.md#D005](file:///Users/ginobili/code/self/cache_server/DECISIONS.md#d005-热冷槽分离非对称-ebr-无锁批读与零拷贝接收)。
+原始数据见 [results.json](results.json)，复现脚本见 [run_compare.py](run_compare.py)。本次报告覆盖截至 **[D005](../DECISIONS.md#d005-热冷槽分离非对称-ebr-无锁批读与零拷贝接收)** 的最新实现（包含按需连接协程池、`BinlogBuffer` 空队列释放、[D002](../DECISIONS.md#d002-网络层改用持久-fdwatcher去-hook-原始读写fdnotifier-与零拷贝-resp-视图路径) 持久 `FdWatcher` 与零拷贝视图、[D003](../DECISIONS.md#d003-大集合晋升改用-8-路持久化-hash-trie-与紧凑叶叠加槽层透明查找与延迟日志) 8 路持久化 Hash-Trie 大集合、[D004](../DECISIONS.md#d004-零-binlog-预算关闭槽写日志并引入固定形态-resp2-getset-快路径) 零预算立即关槽写日志与固定形态 RESP2 `GET`/`SET` 快路径及几何预留快速编码，以及 [D005](../DECISIONS.md#d005-热冷槽分离非对称-ebr-无锁批读与零拷贝接收) 781 KiB 热/冷槽分离、非对称 4-Epoch 每线程 EBR 无锁批读与 `RespCodec` 零拷贝直读）。Linux ARM64 同容器对比 `cbtree` 与 `redis` 的无上限压测数据另记于 [DECISIONS.md#D005](../DECISIONS.md#d005-热冷槽分离非对称-ebr-无锁批读与零拷贝接收)。
 
 ---
 
@@ -13,7 +13,7 @@
 | 宿主机 | Apple M5 Max（18 核物理 CPU，48 GiB RAM），macOS 26.5（ARM64） |
 | `cache_server` | `build/cache_server`（含 D004 + D005），`Release`（`-O3 -DNDEBUG`），系统 `libc` 分配器（`CACHE_SERVER_USE_JEMALLOC=OFF`）；对比 `1w` / `2w`（默认） / `4w`（均默认每线程上限 `1024` 连接协程、按需创建与复用），主矩阵 `--binlog-budget=0`，百万键内存另单列默认 `64 MiB` 对照 |
 | `redis-server` | `/opt/homebrew/bin/redis-server`，`v=8.10.1`（`malloc=libc`，与 `cache_server` 分配器一致），默认单线程，关闭 RDB/AOF（`--save "" --appendonly no`），每次使用独立临时 `--dir` |
-| `proxy-benchmark` | `/Users/ginobili/code/self/redis_proxy/build/proxy-benchmark`（`Release`），统一采用 `--cmd` 模板（`__rand__int__` / `__rand_str__`）与 O(1) 内存流式 RESP2 解析器；常规饱和 `d64` 场景压测端目标速率上限 `--qps=5000000` |
+| `proxy-benchmark` | 外部 `proxy-benchmark`（`Release`，默认路径见 `run_compare.py --bench-bin`），统一采用 `--cmd` 模板（`__rand__int__` / `__rand_str__`）与 O(1) 内存流式 RESP2 解析器；常规饱和 `d64` 场景压测端目标速率上限 `--qps=5000000` |
 | 大响应 `HGETALL 10K` 口径 | 10,000 元素 Hash（16B field / 16B value）单次 `HGETALL` 回复约 **450 KiB**（20,000 个 bulk string）；为避免 `50×64=3,200` 在途产生 ~1.44 GiB 排队超时，`C2 HGETALL 10K` 采用 `d1`（`2t/100c/p1`）、温和流水线 `d8`（`4t/16c/p8`，128 在途 ≈ 57 MiB）与固定 `1k QPS`（`2t/16c/p1`），`timeout=5000ms`；8 元素 `C1 HGETALL`（373 B/回复）沿用标准 `d1` / `d64` / `40k` |
 | 压测窗口与校准 | 持续场景运行 8s（`D2_sadd_10k_d64` 为 6s），丢弃前 2s 预热与末位不完整秒，取第 3–7s 稳态窗口均值；CPU 与内存通过 macOS `proc_pid_rusage(RUSAGE_INFO_V4)`（`mach_timebase = 125/3`）采集，并与 `ps -o cputime=,rss=` 校准（`redis` CPU 差 `0.0084s`、`cache_1w` CPU 差 `0.0043s`，RSS 100% 一致） |
 | 正确性保证 | 全部场景均强制校验 `failed = 0`（`timeouts = disconnected = reply_errors = 0`）与 `planned == success + failed + dropped`；`redis-server` 每轮额外校验 `INFO commandstats` 执行增量（含 `cmdstat_hgetall`）与客户端 `success` 100% 一致；Hash/Set 预填与覆写后校验 `HLEN`/`SCARD`（固定速率场景仅 `C1_hgetall_8_40k` `cache_2w` 与 `D2_sismember_10k_40k` `redis` 出现少量瞬时抖动丢弃，已在表注中标明） |
@@ -23,7 +23,7 @@
 ## 2. 核心结论总览
 
 1. **高流水线点查读（`d64`）：单核在全部 5 个点查场景全面反超 `redis`（+5% ~ +60%），`GET d64` 单核即顶满 5.00M 压测上限**
-   - 叠加 [D004](file:///Users/ginobili/code/self/cache_server/DECISIONS.md#d004-零-binlog-预算关闭槽写日志并引入固定形态-resp2-getset-快路径) 与 [D005](file:///Users/ginobili/code/self/cache_server/DECISIONS.md#d005-热冷槽分离非对称-ebr-无锁批读与零拷贝接收) 无锁 EBR 预取批读后，**`B2 GET d64` 单核 `cache_1w` 由 `2.92M` 跃升至 `5.00M QPS`†**（`0.202 µs/op`，+71%），直接打满压测端 5M 上限并反超单线程 `redis`（`3.73M` / `0.266 µs/op`）**+34% 以上**；`cache_2w` / `cache_4w` 全部零积压跑满 `5.00M QPS`（`avg 0.045–0.052 ms`）。
+   - 叠加 [D004](../DECISIONS.md#d004-零-binlog-预算关闭槽写日志并引入固定形态-resp2-getset-快路径) 与 [D005](../DECISIONS.md#d005-热冷槽分离非对称-ebr-无锁批读与零拷贝接收) 无锁 EBR 预取批读后，**`B2 GET d64` 单核 `cache_1w` 由 `2.92M` 跃升至 `5.00M QPS`†**（`0.202 µs/op`，+71%），直接打满压测端 5M 上限并反超单线程 `redis`（`3.73M` / `0.266 µs/op`）**+34% 以上**；`cache_2w` / `cache_4w` 全部零积压跑满 `5.00M QPS`（`avg 0.045–0.052 ms`）。
    - **全部集合点查单核全面领先 `redis`**：`HGET 8 d64` `cache_1w` **2.63M** vs `redis` **2.36M**（**+11.6%**）；`HGET 10K d64` **2.45M** vs **1.68M**（**+45.6%**）；`SISMEMBER 8 d64` **2.64M** vs **2.51M**（**+5.3%**）；`SISMEMBER 10K d64` **2.63M** vs **1.65M**（**+59.8%**）。`cache_4w` 在全部 5 个点查 `d64` 场景均打满 **5.00M QPS**†。
 2. **非流水线单请求（`d1`）与固定速率 CPU 效率：单核读全面追平/微超 `redis`，双核全面领先 +17% ~ +29%**
    - **单核 `cache_1w`**：`GET d1` **272k** vs `redis` 263k（+3.5%）、`HGET 8/10K d1` **262k / 267k** vs 253k / 259k、`HGETALL 8 d1` **245k** vs 246k、`SISMEMBER 8/10K d1` **264k / 253k** vs 260k / 258k；单核写为 `redis` 的 **88%–96%**（`227k–250k` vs `241k–261k`）。
@@ -56,7 +56,7 @@
 
 ### 3.2 String / Hash（8 & 10,000 元素）/ Set（8 & 10,000 元素）稳态与峰值内存（A1–A3）
 
-> 写入完成后均静置 `2.5s` 再采样稳态内存。`--binlog-budget=0` 下 [D004](file:///Users/ginobili/code/self/cache_server/DECISIONS.md#d004-零-binlog-预算关闭槽写日志并引入固定形态-resp2-getset-快路径) 已直接关闭各槽 `log_writes_`，因此全部 `budget=0` 场景的**稳态物理内存与全程峰值物理内存完全一致（零 binlog 尖峰）**。
+> 写入完成后均静置 `2.5s` 再采样稳态内存。`--binlog-budget=0` 下 [D004](../DECISIONS.md#d004-零-binlog-预算关闭槽写日志并引入固定形态-resp2-getset-快路径) 已直接关闭各槽 `log_writes_`，因此全部 `budget=0` 场景的**稳态物理内存与全程峰值物理内存完全一致（零 binlog 尖峰）**。
 
 | 场景 | 服务端 | 空载 Phys (MiB) | 稳态 Phys (MiB) | 全程峰值 Phys (MiB) | 稳态 RSS (MiB) | 净增量 `B/Key` | 净增量 `B/Elem` | Redis `used_memory` (MiB) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -112,7 +112,7 @@
 | | `cache_1w` / `2w` / `4w` | 40,000 | 0.017 / **0.016** / 0.018 | 31.4% / **29.2%** / 31.9% | 7.86 / **7.29** / 7.97 | 41.9% | 64 / 72 / 174 |
 
 > **注**：
-> - `†` 标示该场景已触及 `run_compare.py` 中 `proxy-benchmark --qps=5000000` 压测端发送速率上限（非服务端饱和瓶颈）。`B2 GET d64` 下 `cache_1w` 单核已以 `0.202 µs/op`（其中用户态仅 `45.7%` CPU ≈ `91 ns/op`）触顶 5.00M 上限；在无 5M 封顶的 Linux ARM64 同核对比中，`cache_1w/2w/4w` 实测可达 **`6.83M / 15.68M / 32.62M QPS`**（见 [DECISIONS.md#D005](file:///Users/ginobili/code/self/cache_server/DECISIONS.md#d005-热冷槽分离非对称-ebr-无锁批读与零拷贝接收)）。
+> - `†` 标示该场景已触及 `run_compare.py` 中 `proxy-benchmark --qps=5000000` 压测端发送速率上限（非服务端饱和瓶颈）。`B2 GET d64` 下 `cache_1w` 单核已以 `0.202 µs/op`（其中用户态仅 `45.7%` CPU ≈ `91 ns/op`）触顶 5.00M 上限；在无 5M 封顶的 Linux ARM64 同核对比中，`cache_1w/2w/4w` 实测可达 **`6.83M / 15.68M / 32.62M QPS`**（见 [DECISIONS.md#D005](../DECISIONS.md#d005-热冷槽分离非对称-ebr-无锁批读与零拷贝接收)）。
 > - `B4 SET d64` 下 `cache_4w` 达 `4.94M QPS`（接近 5M 上限），其 `770.4 MiB` 物理内存为 macOS `libmalloc` 在 4 线程近 500 万次/秒覆写期间的短暂未归还杂志缓存，紧随其后的 `B5` 阶段即自然回落至 `174.2 MiB`（旧版峰值曾达 `1,805 MiB` 且 `B5` 仍滞留 `1,188 MiB`）。
 
 ---
@@ -268,14 +268,14 @@
 
 ## 8. 架构归因与后续优化线索
 
-1. **[D004](file:///Users/ginobili/code/self/cache_server/DECISIONS.md#d004-零-binlog-预算关闭槽写日志并引入固定形态-resp2-getset-快路径) + [D005](file:///Users/ginobili/code/self/cache_server/DECISIONS.md#d005-热冷槽分离非对称-ebr-无锁批读与零拷贝接收) 带来的核心跃升**
-   - **单核读全面反超 `redis`**：`CacheEngine` 将 781 KiB 原子热根数组 `hot_roots_` 与冷槽表分离并移除 `HashSlot::value_mutex_`，由非对称 4-Epoch 每线程 EBR（[ebr.h](file:///Users/ginobili/code/self/cache_server/src/cache/ebr.h)）保护全部无锁读与 `Snapshot()`；叠加固定形态 RESP2 快路径、32 键分块预取 `GetBatchVisit`、`RespCodec` 零拷贝直读（[resp_codec.cpp](file:///Users/ginobili/code/self/cache_server/src/protocol/resp_codec.cpp)）与几何预留快速响应编码，`B2 GET d64` 单核即由 `2.92M` 跃升至 **`5.00M QPS`†**（+71%），`C1 HGET 8 d64` 由 `1.96M → 2.63M`（+34%），`C1 HGETALL 8 d64` 由 `1.21M → 1.58M`（+31%），`C2 HGETALL 10K d1` 由 `2,270 → 2,882 QPS`（+27%）。
-   - **零预算内存峰值与写吞吐根治**：`--binlog-budget=0` 立即关闭全部 100,003 槽的 `log_writes_`（[master_replicator.cpp](file:///Users/ginobili/code/self/cache_server/src/repl/master_replicator.cpp)），彻底消除 1 秒窗口 `std::deque` 峰值（200K/1M String 峰值分别下降 **-88.6% / -73.8%**，Hash/Set 10K 真实密度 **53.2 / 29.1 B/elem** 全面低于 Redis），同时推动 `B4 SET d64` 提升至 `1.71M / 2.76M / 4.94M`、`C1 HSET 8 d64` 提升至 `1.28M / 1.65M / 3.05M`。
+1. **[D004](../DECISIONS.md#d004-零-binlog-预算关闭槽写日志并引入固定形态-resp2-getset-快路径) + [D005](../DECISIONS.md#d005-热冷槽分离非对称-ebr-无锁批读与零拷贝接收) 带来的核心跃升**
+   - **单核读全面反超 `redis`**：`CacheEngine` 将 781 KiB 原子热根数组 `hot_roots_` 与冷槽表分离并移除 `HashSlot::value_mutex_`，由非对称 4-Epoch 每线程 EBR（[ebr.h](../src/cache/ebr.h)）保护全部无锁读与 `Snapshot()`；叠加固定形态 RESP2 快路径、32 键分块预取 `GetBatchVisit`、`RespCodec` 零拷贝直读（[resp_codec.cpp](../src/protocol/resp_codec.cpp)）与几何预留快速响应编码，`B2 GET d64` 单核即由 `2.92M` 跃升至 **`5.00M QPS`†**（+71%），`C1 HGET 8 d64` 由 `1.96M → 2.63M`（+34%），`C1 HGETALL 8 d64` 由 `1.21M → 1.58M`（+31%），`C2 HGETALL 10K d1` 由 `2,270 → 2,882 QPS`（+27%）。
+   - **零预算内存峰值与写吞吐根治**：`--binlog-budget=0` 立即关闭全部 100,003 槽的 `log_writes_`（[master_replicator.cpp](../src/repl/master_replicator.cpp)），彻底消除 1 秒窗口 `std::deque` 峰值（200K/1M String 峰值分别下降 **-88.6% / -73.8%**，Hash/Set 10K 真实密度 **53.2 / 29.1 B/elem** 全面低于 Redis），同时推动 `B4 SET d64` 提升至 `1.71M / 2.76M / 4.94M`、`C1 HSET 8 d64` 提升至 `1.28M / 1.65M / 3.05M`。
 2. **当前剩余的四条高价值优化线索**
    - **纯字符串小槽单块紧凑存储（`CompactSlotBlock`）**：当前外层 `ObjectMap` 仍使用不可变 AVL 节点 + `PackedString`（14B 内联上限导致 16B 键/值均触发独立堆分配），是 Linux 无上限对比 `cbtree` 时 `B2 GET d64`（16B/16B）与 `B4 SET d64` 剩余用户态差距及 16B String 单键 `131–174 B/key` 内存开销的唯一主因；每槽平均仅 ~2 键，改为单块紧凑存储并保留超限晋升即可同时逼近/反超 `cbtree` 读写吞吐并将 String 内存压至 ~60–80 B/key。
    - **`HGETALL` / `SMEMBERS` / `ZRANGE` 跳过 `vector<Response>` 直写输出缓冲**：虽然快速编码与无锁读已使 `C2 HGETALL 10K` 达到 `4.08×–4.31× Redis`（~4.3 GB/s），但单次 10K 遍历仍构造 20,000 个临时 `Response` 对象，直写 `out` 缓冲可进一步压低长值（>22B）开销与 `p99`。
    - **默认 `64 MiB` binlog 预算下的 `std::deque` 块放大**：`cache_2w_64m` 在 `1M String` 下仍为 `611.28 MiB`，将每槽 `BinlogBuffer` 改为小初始容量循环缓冲或全局共享日志段可消除每非空槽 4 KiB 块碎片放大。
-   - **独占路径原地写（[D003 Phase 3 延期项](file:///Users/ginobili/code/self/cache_server/DECISIONS.md#d003-大集合晋升改用-8-路持久化-hash-trie-与紧凑叶叠加槽层透明查找与延迟日志)）**：在 `D1 SADD ≤10 d64` 与大集合高频写中，持久化写时复制仍比 Redis 原地修改多出一定分配与回收开销。
+   - **独占路径原地写（[D003 Phase 3 延期项](../DECISIONS.md#d003-大集合晋升改用-8-路持久化-hash-trie-与紧凑叶叠加槽层透明查找与延迟日志)）**：在 `D1 SADD ≤10 d64` 与大集合高频写中，持久化写时复制仍比 Redis 原地修改多出一定分配与回收开销。
 
 ---
 

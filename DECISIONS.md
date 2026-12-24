@@ -8,11 +8,11 @@
 
 条目数和含头部的块字节数各有一个编译期上限。写入超过任一上限时，从有序条目直接构造平衡 AVL，随后按路径复制。非空树经删除后保留树表示，以避免边界附近反复重建。删空后，下次写入重新选择表示。空集合和紧凑块上的批写只构建一个最终版本，树上的批写沿用逐项更新。该选择保持 `RedisObject` 为 40 字节，命令、binlog 和 `CACHE.SNAPSHOT.V1` 继续使用既有表示。
 
-三类集合均已接入，默认上限为 **128 条、4096 字节**，恰好达到上限仍用紧凑块。macOS arm64 上对 12 种条数与字节组合各测六轮，以活跃堆和命令耗时等权选择。单次跨界插入需要重建整棵树，其延迟单列于[基准报告](bench/collections/RESULTS.md)。小集合以不超过 8 条为线性查找界限，再大使用二分。[存储实现](thirdparty/cpp_util/immutable_container/include/immutable_container/adaptive_immutable_tree.h) · [快照兼容用例](tests/snapshot_codec_test.cpp)
+三类集合均已接入，默认上限为 **128 条、4096 字节**，恰好达到上限仍用紧凑块。macOS arm64 上对 12 种条数与字节组合各测六轮，以活跃堆和命令耗时等权选择。单次跨界插入需要重建整棵树，其延迟曾记录于 `bench/collections/RESULTS.md`（该历史基准目录已于提交 `aa515ec` 移除）。小集合以不超过 8 条为线性查找界限，再大使用二分。[存储实现](thirdparty/cpp_util/immutable_container/include/immutable_container/adaptive_immutable_tree.h) · [快照兼容用例](tests/snapshot_codec_test.cpp)
 
 更改阈值需要重编译。回退存储实现只需替换进程二进制，各进程启动时重建内存状态。若实际写入分布、分配器或长时间持有的小集合快照显著改变，按相同负载重测复制开销、峰值和回收后的活跃堆，再考虑调整阈值或降级策略。
 
-2026-12-10 复测。首次计时为恢复样本保留了旧槽根，将普通写入在命令返回前释放旧版本的成本移出了窗口。修正后的阈值扫描对每种策略使用独立预填的集合，将回收计入普通写耗时。持有快照的写入在三版本配对实验中单列。12 组策略各运行六轮，HASH、SET 和 ZSET 的最低综合分仍在 128 条、4096 字节。[复测负载与结果](bench/collections/RESULTS.md)
+2026-12-10 复测。首次计时为恢复样本保留了旧槽根，将普通写入在命令返回前释放旧版本的成本移出了窗口。修正后的阈值扫描对每种策略使用独立预填的集合，将回收计入普通写耗时。持有快照的写入在三版本配对实验中单列。12 组策略各运行六轮，HASH、SET 和 ZSET 的最低综合分仍在 128 条、4096 字节（原复测负载与结果见提交 `aa515ec` 前的 `bench/collections/RESULTS.md`）。
 
 2026-12-10 部分替代说明：小集合单块紧凑存储（128 条 / 4096 字节上限）保持有效；超限后的晋升数据结构由平衡 AVL 替换为 8 路持久化 Hash-Trie + 紧凑叶，详见 [D003 大集合晋升改用 8 路持久化 Hash-Trie 与紧凑叶，叠加槽层透明查找与延迟日志](#d003-大集合晋升改用-8-路持久化-hash-trie-与紧凑叶叠加槽层透明查找与延迟日志)。
 
@@ -124,4 +124,4 @@
    - **`make spec-genmc`（[genmc_ebr_slot_test.c](tests/formal/genmc_ebr_slot_test.c)）**：通过 Docker `genmc/genmc`（v0.20.0）在 RC11（601 条完备执行）与 ARMv8（567 条完备执行）弱内存模型下穷尽检验 `EbrDomain` + `HashSlot` 无锁读原子协议（含 `high_water_` 注册、`seq_cst` StoreLoad 屏障、overflow 读路径与线程退出回收）；变异自检（弱化 `Enter()` 屏障或移除 `atomic_thread_fence(seq_cst)`）均在 0.5 s 内捕获 UAF。注：GenMC 内置 `pthread.h` 无法直接编译 libstdc++ `<memory>`/`<mutex>`/`thread_local`，故检验的是精确 C11 原子协议模型，真实 C++ 容器路径由 TSan/ASan 混沌测试覆盖。
    - **`make spec-diff-redis`（[diff_redis.py](tests/formal/diff_redis.py)）**：以官方 Docker Redis（默认 `redis:7.0-alpine`）作为外部黑盒 Oracle，通过标准 RESP2 TCP 对边界探针、晋升集合与有状态随机命令流做全量响应差分。首轮即独立检出 3 处生产语义缺陷（`ParseInt64` 误接受 `"-0"`/前导零、`ZADD`/`ZINCRBY` 拒绝 `+/-inf` 及非规格化浮点 `1e-320`、`SCAN ... COUNT 0` 未报语法错误），现均已修复并纳入回归测试。
 
-**回退成本**：`spec/lean/` 与 `tests/formal/` 完全独立于生产代码，移除对应目录与 [Makefile](Makefile)/[CMakeLists.txt](CMakeLists.txt) 可选条目即可零影响回退。
+**回退与复核条件**：`spec/lean/` 与 `tests/formal/` 完全独立于生产代码，移除对应目录与 [Makefile](Makefile)/[CMakeLists.txt](CMakeLists.txt) 可选条目即可零影响回退。若未来修改 `CACHE.REPL` 协议状态机、快照收敛条件或 `EbrDomain` 原子内存序，应同步更新对应规范/模型并重跑 `make spec-proof`、`make spec-genmc` 与 `make spec-chaos`；若新增或改动公开 Redis 命令语义，应重跑 `make spec-fuzz` 与 `make spec-diff-redis`。
