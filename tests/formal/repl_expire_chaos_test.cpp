@@ -18,6 +18,7 @@
 #include "repl/master_replicator.h"
 #include "repl/repl_frame.h"
 #include "repl/slave_replicator.h"
+#include "resp_test_utils.h"
 
 namespace {
 
@@ -32,7 +33,7 @@ std::uint64_t NextRand(std::uint64_t* state) noexcept {
 std::string CanonicalKeyState(command::CommandDispatcher& disp, cache::CacheEngine& eng,
                               const std::string& key, std::uint64_t now_us) {
   auto run = [&](std::initializer_list<std::string_view> args) {
-    return disp.Execute(std::vector<std::string_view>(args), eng, now_us);
+    return test::Exec(disp, eng, now_us, args);
   };
   const auto t = run({"TYPE", key});
   std::string out = t.text + ":";
@@ -116,9 +117,9 @@ int main(int argc, char** argv) {
       zargs.push_back(std::to_string(i));
       zargs.push_back(f);
     }
-    (void)disp.Execute(hargs, master_engine, seed_now);
-    (void)disp.Execute(sargs, master_engine, seed_now);
-    (void)disp.Execute(zargs, master_engine, seed_now);
+    (void)test::Exec(disp, master_engine, seed_now, hargs);
+    (void)test::Exec(disp, master_engine, seed_now, sargs);
+    (void)test::Exec(disp, master_engine, seed_now, zargs);
   }
 
   std::atomic<bool> stop{false};
@@ -186,7 +187,11 @@ int main(int argc, char** argv) {
             args = {"ZREM", k, f};
             break;
         }
-        (void)local_disp.Execute(args, master_engine, now);
+        std::string reply;
+        std::vector<std::string_view> arg_views;
+        arg_views.reserve(args.size());
+        for (const auto& a : args) arg_views.emplace_back(a);
+        local_disp.Execute(arg_views, master_engine, now, &reply);
         write_ops.fetch_add(1, std::memory_order_relaxed);
       }
     });
@@ -267,16 +272,16 @@ int main(int argc, char** argv) {
       const std::uint64_t now = common::NowMicros();
       const std::string_view k0 = keys[NextRand(&st) % keys.size()];
       const std::string_view k1 = keys[NextRand(&st) % keys.size()];
-      const auto r1 = rep->ExecuteReadViews({"MGET", k0, k1}, now, true);
-      if (r1.type == protocol::ResponseType::kError && r1.text.rfind("TRYAGAIN", 0) != 0) {
+      const auto r1 = test::ReadReplica(*rep, {"MGET", k0, k1}, now, true);
+      if (r1.type == test::ResponseType::kError && r1.text.rfind("TRYAGAIN", 0) != 0) {
         failed.store(true, std::memory_order_relaxed);
       }
-      const auto r2 = rep->ExecuteReadViews({"EXISTS", k0, k1}, now, true);
-      if (r2.type == protocol::ResponseType::kError && r2.text.rfind("TRYAGAIN", 0) != 0) {
+      const auto r2 = test::ReadReplica(*rep, {"EXISTS", k0, k1}, now, true);
+      if (r2.type == test::ResponseType::kError && r2.text.rfind("TRYAGAIN", 0) != 0) {
         failed.store(true, std::memory_order_relaxed);
       }
-      const auto r3 = rep->ExecuteReadViews({"SCAN", "0", "COUNT", "16"}, now, true);
-      if (r3.type == protocol::ResponseType::kError && r3.text.rfind("TRYAGAIN", 0) != 0) {
+      const auto r3 = test::ReadReplica(*rep, {"SCAN", "0", "COUNT", "16"}, now, true);
+      if (r3.type == test::ResponseType::kError && r3.text.rfind("TRYAGAIN", 0) != 0) {
         failed.store(true, std::memory_order_relaxed);
       }
       read_ops.fetch_add(3, std::memory_order_relaxed);
@@ -317,8 +322,8 @@ int main(int argc, char** argv) {
       const std::uint64_t now = common::NowMicros();
       bool all_online = true;
       for (const auto& k : keys) {
-        const auto r = rep->ExecuteReadViews({"TYPE", k}, now, true);
-        if (r.type == protocol::ResponseType::kError) {
+        const auto r = test::ReadReplica(*rep, {"TYPE", k}, now, true);
+        if (r.type == test::ResponseType::kError) {
           all_online = false;
           break;
         }

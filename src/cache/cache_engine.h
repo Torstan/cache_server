@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -51,14 +50,10 @@ class CacheEngine {
     using Ptr = decltype((std::declval<const RedisObject&>().*getter)());
     if (root == nullptr) return fn(static_cast<Ptr>(nullptr), false);
     if (root->IsCompact()) {
-      const std::size_t idx = compact_slot::FindIndex(root, key, compact_slot::Fingerprint(h));
-      if (idx == compact_slot::kNotFoundIdx) return fn(static_cast<Ptr>(nullptr), false);
-      if (root->HasDeadlines()) {
-        const std::uint64_t dl = compact_slot::Deadlines(root)[idx];
-        if (dl != 0 && now_us >= dl) return fn(static_cast<Ptr>(nullptr), false);
-      }
-      // Compact slots only hold strings, so any collection lookup is WRONGTYPE.
-      return fn(static_cast<Ptr>(nullptr), true);
+      const std::size_t idx =
+          compact_slot::FindLiveIndex(root, key, compact_slot::Fingerprint(h), now_us);
+      // Compact slots only hold strings, so any live match is WRONGTYPE.
+      return fn(static_cast<Ptr>(nullptr), idx != compact_slot::kNotFoundIdx);
     }
     const RedisObject* found = static_cast<const TreeSlotRoot*>(root)->map.FindAs(key);
     if (found == nullptr || found->IsExpired(now_us)) {
@@ -82,10 +77,10 @@ class CacheEngine {
         std::memory_order_acquire);
     if (root == nullptr) return {};
     if (root->IsCompact()) {
-      const std::size_t idx = compact_slot::FindIndex(root, key, compact_slot::Fingerprint(h));
+      const std::size_t idx =
+          compact_slot::FindLiveIndex(root, key, compact_slot::Fingerprint(h), now_us);
       if (idx == compact_slot::kNotFoundIdx) return {};
       const std::uint64_t dl = root->HasDeadlines() ? compact_slot::Deadlines(root)[idx] : 0;
-      if (dl != 0 && now_us >= dl) return {};
       return ObjectMeta{true, RedisObjectType::kString, dl};
     }
     const RedisObject* found = static_cast<const TreeSlotRoot*>(root)->map.FindAs(key);
@@ -105,14 +100,10 @@ class CacheEngine {
           std::memory_order_acquire);
       if (root == nullptr) continue;
       if (root->IsCompact()) {
-        const std::size_t idx =
-            compact_slot::FindIndex(root, keys[i], compact_slot::Fingerprint(h));
-        if (idx == compact_slot::kNotFoundIdx) continue;
-        if (root->HasDeadlines()) {
-          const std::uint64_t dl = compact_slot::Deadlines(root)[idx];
-          if (dl != 0 && now_us >= dl) continue;
+        if (compact_slot::FindLiveIndex(root, keys[i], compact_slot::Fingerprint(h), now_us) !=
+            compact_slot::kNotFoundIdx) {
+          ++live;
         }
-        ++live;
       } else {
         const RedisObject* found = static_cast<const TreeSlotRoot*>(root)->map.FindAs(keys[i]);
         if (found != nullptr && !found->IsExpired(now_us)) ++live;
@@ -128,10 +119,10 @@ class CacheEngine {
         std::memory_order_acquire);
     if (root == nullptr) return std::nullopt;
     if (root->IsCompact()) {
-      const std::size_t idx = compact_slot::FindIndex(root, key, compact_slot::Fingerprint(h));
+      const std::size_t idx =
+          compact_slot::FindLiveIndex(root, key, compact_slot::Fingerprint(h), now_us);
       if (idx == compact_slot::kNotFoundIdx) return std::nullopt;
       const auto entry = compact_slot::EntryAt(root, idx);
-      if (entry.deadline_us != 0 && now_us >= entry.deadline_us) return std::nullopt;
       RedisObject obj = RedisObject::MakeString(entry.value);
       if (entry.deadline_us != 0) obj = std::move(obj).WithDeadline(entry.deadline_us);
       return obj;
@@ -224,10 +215,10 @@ class CacheEngine {
     return slots_[static_cast<std::size_t>(h % common::kSlotCount)].SetPlainString(
         key, value, now_us, compact_slot::Fingerprint(h));
   }
-  void ForEachLiveObjectInSlot(
-      std::size_t slot_id, std::uint64_t now_us,
-      const std::function<void(const PackedString&, const RedisObject&)>& visitor) const {
-    SlotById(slot_id).ForEachLiveObject(now_us, visitor);
+  template <typename Visitor>
+  void ForEachLiveKeyTypeInSlot(std::size_t slot_id, std::uint64_t now_us,
+                                Visitor&& visitor) const {
+    SlotById(slot_id).ForEachLiveKeyType(now_us, std::forward<Visitor>(visitor));
   }
   template <typename Mutator, typename RecordBuilder>
   WriteResult MutateKey(std::string_view key, Mutator&& mutator, RecordBuilder&& build_record,

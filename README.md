@@ -153,7 +153,7 @@ make spec-diff-redis  # 以真实 Docker Redis 为外部黑盒 Oracle，对边�
 
 ### 与 `redis-server` 直连对比（macOS）
 
-仓库提供 [`benchmark/run_compare.py`](benchmark/run_compare.py)，使用 `proxy-benchmark` 与本机 `redis-server` 对照测量内存（Group A）、String（Group B）、Hash（Group C）、Set（Group D）与稳定性复测（Group R）。需要 Python 3.10+、本机 `redis-server` 与 `proxy-benchmark`（可通过 `--bench-bin`、`--redis-bin` 指定路径）。最新对比口径与结果见[性能对比报告](benchmark/REPORT.md)。
+仓库提供 [`benchmark/run_compare.py`](benchmark/run_compare.py)，使用 `proxy-benchmark` 与本机 `redis-server` 对照测量内存（Group A）、String（Group B）、Hash（Group C）、Set（Group D）、ZSet（Group E）与稳定性复测（Group R）。需要 Python 3.10+、本机 `redis-server` 与 `proxy-benchmark`（可通过 `--bench-bin`、`--redis-bin` 指定路径）。最新对比口径与结果见[性能对比报告](benchmark/REPORT.md)。
 
 ```sh
 # 校准检查（macOS proc_pid_rusage 与 ps 对齐）
@@ -162,8 +162,8 @@ python3 -B benchmark/run_compare.py --calibrate --out benchmark/results.json
 # 仅跑内存与 String 对比
 python3 -B benchmark/run_compare.py --groups A,B --out benchmark/results.json
 
-# 全量复跑（A/B/C/D/R）
-python3 -B benchmark/run_compare.py --groups A,B,C,D,R --out benchmark/results.json
+# 全量复跑（A/B/C/D/E/R）
+python3 -B benchmark/run_compare.py --groups A,B,C,D,E,R --out benchmark/results.json
 ```
 
 ### 快速 `redis-benchmark` 冒烟压测

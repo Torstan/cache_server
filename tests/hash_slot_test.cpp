@@ -25,6 +25,7 @@
 #include "command/command_dispatcher.h"
 #include "common/hash.h"
 #include "repl/snapshot_codec.h"
+#include "resp_test_utils.h"
 
 namespace {
 
@@ -229,7 +230,7 @@ CACHE_TEST(BinlogBufferReleasesBackingMemoryWhenEmptied) {
     cache::BinlogRecord record;
     record.seq = 1;
     record.args = {"SET", "k", std::string(2048, 'x')};
-    buffer.Append(std::move(record));
+    buffer.Append(record);
   }
 
 #if defined(__APPLE__) && !defined(CACHE_HAS_SANITIZER_ALLOCATOR)
@@ -255,7 +256,7 @@ CACHE_TEST(BinlogBufferReleasesBackingMemoryWhenEmptied) {
     cache::BinlogRecord record;
     record.seq = 2;
     record.args = {"SET", "k", "v2"};
-    buffer.Append(std::move(record));
+    buffer.Append(record);
   }
   test::Require(buffers[0].CopyAfter(0, 10).size() == 1 && buffers[0].CopyAfter(0, 10)[0].seq == 2,
                 "append works after ack releases storage");
@@ -277,8 +278,8 @@ CACHE_TEST(BinlogBufferReleasesBackingMemoryWhenEmptied) {
   cache::BinlogRecord r4;
   r4.seq = 4;
   r4.args = {"SET", "k", "v4"};
-  buffers[0].Append(std::move(r3));
-  buffers[0].Append(std::move(r4));
+  buffers[0].Append(r3);
+  buffers[0].Append(r4);
   test::Require(buffers[0].AckThroughAndCountBytes(3) > 0, "partial ack removes first record");
   test::Require(buffers[0].MinSeq() == 4 && buffers[0].MaxSeq() == 4,
                 "partial ack preserves remaining record");
@@ -297,9 +298,8 @@ CACHE_TEST(LargeHashTrieHandlesConcurrentReadsWritesAndSnapshots) {
   for (int i = 0; i < kInitialFields; ++i) {
     const std::string field = "f:" + std::to_string(i);
     const std::string val = "init_" + std::to_string(i) + "_padding_value";
-    auto r = dispatcher.Execute(std::vector<std::string>{"HSET", "big_hash", field, val}, engine,
-                                now_us);
-    test::Require(r.type == protocol::ResponseType::kInteger && r.integer == 1,
+    auto r = test::Exec(dispatcher, engine, now_us, {"HSET", "big_hash", field, val});
+    test::Require(r.type == test::ResponseType::kInteger && r.integer == 1,
                   "prefill field inserted");
   }
   const std::size_t slot_id = common::SlotForKey("big_hash");
@@ -311,9 +311,8 @@ CACHE_TEST(LargeHashTrieHandlesConcurrentReadsWritesAndSnapshots) {
     for (int iter = 0; iter < 500; ++iter) {
       const std::string field = "f:" + std::to_string(iter % kInitialFields);
       const std::string val = "v:" + std::to_string(iter) + ":0123456789abcdef";
-      auto r = dispatcher.Execute(std::vector<std::string>{"HSET", "big_hash", field, val}, engine,
-                                  now_us);
-      if (r.type != protocol::ResponseType::kInteger) failed.store(true);
+      auto r = test::Exec(dispatcher, engine, now_us, {"HSET", "big_hash", field, val});
+      if (r.type != test::ResponseType::kInteger) failed.store(true);
     }
     done.store(true);
   });
@@ -322,9 +321,8 @@ CACHE_TEST(LargeHashTrieHandlesConcurrentReadsWritesAndSnapshots) {
     int i = 0;
     while (!done.load()) {
       const std::string field = "f:" + std::to_string((i++) % kInitialFields);
-      auto r =
-          dispatcher.Execute(std::vector<std::string>{"HGET", "big_hash", field}, engine, now_us);
-      if (r.type != protocol::ResponseType::kBulkString || r.text.empty()) {
+      auto r = test::Exec(dispatcher, engine, now_us, {"HGET", "big_hash", field});
+      if (r.type != test::ResponseType::kBulkString || r.text.empty()) {
         failed.store(true);
       }
     }
@@ -405,7 +403,7 @@ CACHE_TEST(SetPlainStringAndSingleKeyBatchVisitPreserveSemantics) {
                 "SetPlainString clears existing TTL");
 
   // Non-string key -> kWrongType; SetPlainString overwrites non-string
-  dispatcher.Execute(std::vector<std::string>{"HSET", "hkey", "f", "v"}, engine, t0);
+  (void)test::Exec(dispatcher, engine, t0, {"HSET", "hkey", "f", "v"});
   got.clear();
   test::Require(visit_one("hkey", t0, &got) == cache::StringLookupStatus::kWrongType && got.empty(),
                 "GetBatchVisit reports kWrongType on hash");
@@ -529,7 +527,7 @@ CACHE_TEST(CacheEngineGetBatchVisitHandlesMixedStatusesAndLargeBatches) {
   }
   engine.SetPlainString("batch:expired", "old", t0);
   test::Require(engine.Expire("batch:expired", 1, t0), "expire batch key");
-  dispatcher.Execute(std::vector<std::string>{"HSET", "batch:hash", "f", "v"}, engine, t0);
+  (void)test::Exec(dispatcher, engine, t0, {"HSET", "batch:hash", "f", "v"});
 
   key_storage.emplace_back("batch:missing");
   key_storage.emplace_back("batch:expired");
@@ -701,4 +699,72 @@ CACHE_TEST(CompactSlotRootHandlesLifecyclePromotionAndSeqPreservation) {
   test::Require(!fixture.Get("r1", t0 + 4'000'000).has_value() &&
                     fixture.Get("r2", t0 + 4'000'000).has_value(),
                 "non-expired sibling key remains live after compact expiry");
+}
+
+CACHE_TEST(EbrDomainReclaimStepAdvancesOneEpochAndHandlesOrphans) {
+  std::atomic<int> destroyed{0};
+  auto deleter = [](void* ptr) {
+    static_cast<std::atomic<int>*>(ptr)->fetch_add(1, std::memory_order_relaxed);
+  };
+
+  cache::EbrDomain domain;
+  // Empty domain is a fast no-op.
+  domain.ReclaimStep();
+  test::Require(destroyed.load(std::memory_order_relaxed) == 0, "empty ReclaimStep is a no-op");
+
+  // Active reader pins epoch advancement so retired items wait until reader exits.
+  std::atomic<bool> reader_entered{false};
+  std::atomic<bool> release_reader{false};
+  std::thread reader([&]() {
+    cache::EbrGuard guard(domain);
+    reader_entered.store(true, std::memory_order_release);
+    while (!release_reader.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+  });
+  while (!reader_entered.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+
+  for (int i = 0; i < 4; ++i) domain.Retire(&destroyed, deleter);
+  for (int step = 0; step < 4; ++step) domain.ReclaimStep();
+  test::Require(destroyed.load(std::memory_order_relaxed) == 0,
+                "active EBR reader prevents ReclaimStep from reclaiming pinned items");
+
+  release_reader.store(true, std::memory_order_release);
+  reader.join();
+
+  // Reader pinned epoch at E+1 after first step; two more steps reach E+3 and reclaim.
+  domain.ReclaimStep();
+  test::Require(destroyed.load(std::memory_order_relaxed) == 0,
+                "ReclaimStep advances only one epoch per call");
+  domain.ReclaimStep();
+  test::Require(destroyed.load(std::memory_order_relaxed) == 4,
+                "ReclaimStep reclaims items once 3 epochs have elapsed");
+
+  // Without active readers, a fresh batch takes exactly 3 ReclaimStep calls.
+  for (int i = 0; i < 5; ++i) domain.Retire(&destroyed, deleter);
+  domain.ReclaimStep();
+  domain.ReclaimStep();
+  test::Require(destroyed.load(std::memory_order_relaxed) == 4,
+                "two ReclaimStep calls are not yet enough to reclaim new batch");
+  domain.ReclaimStep();
+  test::Require(destroyed.load(std::memory_order_relaxed) == 9,
+                "third ReclaimStep call reclaims new batch");
+
+  // Exiting worker flushes items to orphaned_; ReclaimStep drains them across 3 steps.
+  std::thread orphan_worker([&]() {
+    for (int i = 0; i < 3; ++i) domain.Retire(&destroyed, deleter);
+  });
+  orphan_worker.join();
+  domain.ReclaimStep();
+  domain.ReclaimStep();
+  test::Require(destroyed.load(std::memory_order_relaxed) == 9,
+                "orphaned items respect 3-epoch grace period under ReclaimStep");
+  domain.ReclaimStep();
+  test::Require(destroyed.load(std::memory_order_relaxed) == 12,
+                "ReclaimStep drains orphaned items after grace period");
+  domain.ReclaimStep();
+  test::Require(destroyed.load(std::memory_order_relaxed) == 12,
+                "subsequent ReclaimStep is a clean no-op once empty");
 }

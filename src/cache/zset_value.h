@@ -136,10 +136,15 @@ class ScoreBTree {
            (arena_bytes > 0 ? arena_bytes : 1);
   }
 
-  template <typename EntryAt>
-  static NodePtr BuildLeaf(std::size_t n, std::size_t arena_bytes, EntryAt&& entry_at) {
-    const std::size_t bytes = LeafAllocationBytes(n, arena_bytes);
-    auto* node = new (Node::Extent{bytes})
+  struct LeafBuffers {
+    NodePtr owner;
+    double* scores = nullptr;
+    std::uint32_t* offs = nullptr;
+    char* arena = nullptr;
+  };
+
+  static LeafBuffers AllocateLeaf(std::size_t n, std::size_t arena_bytes) {
+    auto* node = new (Node::Extent{LeafAllocationBytes(n, arena_bytes)})
         Node(true, static_cast<std::uint16_t>(n), static_cast<std::uint32_t>(n));
     NodePtr owner = NodePtr::Adopt(node);
     char* base = reinterpret_cast<char*>(node);
@@ -147,18 +152,24 @@ class ScoreBTree {
     auto* offs = ::new (base + sizeof(Node) + n * sizeof(double)) std::uint32_t[n + 1];
     char* arena = ::new (base + sizeof(Node) + n * sizeof(double) +
                          (n + 1) * sizeof(std::uint32_t)) char[arena_bytes > 0 ? arena_bytes : 1];
+    return LeafBuffers{std::move(owner), scores, offs, arena};
+  }
+
+  template <typename EntryAt>
+  static NodePtr BuildLeaf(std::size_t n, std::size_t arena_bytes, EntryAt&& entry_at) {
+    auto leaf = AllocateLeaf(n, arena_bytes);
     std::uint32_t pos = 0;
-    offs[0] = 0;
+    leaf.offs[0] = 0;
     for (std::size_t i = 0; i < n; ++i) {
       const EntryView e = entry_at(i);
-      scores[i] = e.score;
+      leaf.scores[i] = e.score;
       if (!e.member.empty()) {
-        std::memcpy(arena + pos, e.member.data(), e.member.size());
+        std::memcpy(leaf.arena + pos, e.member.data(), e.member.size());
         pos += static_cast<std::uint32_t>(e.member.size());
       }
-      offs[i + 1] = pos;
+      leaf.offs[i + 1] = pos;
     }
-    return owner;
+    return std::move(leaf.owner);
   }
 
   static NodePtr LeafInsertAt(const Node* leaf, std::size_t idx, double score,
@@ -171,35 +182,28 @@ class ScoreBTree {
     const std::size_t old_arena_bytes = old_offs[old_n];
     const std::size_t new_arena_bytes = old_arena_bytes + member.size();
 
-    auto* node = new (Node::Extent{LeafAllocationBytes(new_n, new_arena_bytes)})
-        Node(true, static_cast<std::uint16_t>(new_n), static_cast<std::uint32_t>(new_n));
-    NodePtr owner = NodePtr::Adopt(node);
-    char* base = reinterpret_cast<char*>(node);
-    auto* scores = ::new (base + sizeof(Node)) double[new_n];
-    auto* offs = ::new (base + sizeof(Node) + new_n * sizeof(double)) std::uint32_t[new_n + 1];
-    char* arena =
-        ::new (base + sizeof(Node) + new_n * sizeof(double) +
-               (new_n + 1) * sizeof(std::uint32_t)) char[new_arena_bytes > 0 ? new_arena_bytes : 1];
-
-    if (idx > 0) std::memcpy(scores, old_scores, idx * sizeof(double));
-    scores[idx] = score;
-    if (idx < old_n)
-      std::memcpy(scores + idx + 1, old_scores + idx, (old_n - idx) * sizeof(double));
+    auto dst = AllocateLeaf(new_n, new_arena_bytes);
+    if (idx > 0) std::memcpy(dst.scores, old_scores, idx * sizeof(double));
+    dst.scores[idx] = score;
+    if (idx < old_n) {
+      std::memcpy(dst.scores + idx + 1, old_scores + idx, (old_n - idx) * sizeof(double));
+    }
 
     const std::uint32_t prefix_bytes = old_offs[idx];
     const std::uint32_t mlen = static_cast<std::uint32_t>(member.size());
-    std::memcpy(offs, old_offs, (idx + 1) * sizeof(std::uint32_t));
-    offs[idx + 1] = prefix_bytes + mlen;
+    std::memcpy(dst.offs, old_offs, (idx + 1) * sizeof(std::uint32_t));
+    dst.offs[idx + 1] = prefix_bytes + mlen;
     for (std::size_t i = idx; i < old_n; ++i) {
-      offs[i + 2] = old_offs[i + 1] + mlen;
+      dst.offs[i + 2] = old_offs[i + 1] + mlen;
     }
 
-    if (prefix_bytes > 0) std::memcpy(arena, old_arena, prefix_bytes);
-    if (mlen > 0) std::memcpy(arena + prefix_bytes, member.data(), mlen);
+    if (prefix_bytes > 0) std::memcpy(dst.arena, old_arena, prefix_bytes);
+    if (mlen > 0) std::memcpy(dst.arena + prefix_bytes, member.data(), mlen);
     const std::size_t tail_bytes = old_arena_bytes - prefix_bytes;
-    if (tail_bytes > 0)
-      std::memcpy(arena + prefix_bytes + mlen, old_arena + prefix_bytes, tail_bytes);
-    return owner;
+    if (tail_bytes > 0) {
+      std::memcpy(dst.arena + prefix_bytes + mlen, old_arena + prefix_bytes, tail_bytes);
+    }
+    return std::move(dst.owner);
   }
 
   static NodePtr LeafEraseAt(const Node* leaf, std::size_t idx) {
@@ -213,30 +217,21 @@ class ScoreBTree {
     const std::uint32_t drop_len = drop_end - drop_begin;
     const std::size_t new_arena_bytes = old_offs[old_n] - drop_len;
 
-    auto* node = new (Node::Extent{LeafAllocationBytes(new_n, new_arena_bytes)})
-        Node(true, static_cast<std::uint16_t>(new_n), static_cast<std::uint32_t>(new_n));
-    NodePtr owner = NodePtr::Adopt(node);
-    char* base = reinterpret_cast<char*>(node);
-    auto* scores = ::new (base + sizeof(Node)) double[new_n];
-    auto* offs = ::new (base + sizeof(Node) + new_n * sizeof(double)) std::uint32_t[new_n + 1];
-    char* arena =
-        ::new (base + sizeof(Node) + new_n * sizeof(double) +
-               (new_n + 1) * sizeof(std::uint32_t)) char[new_arena_bytes > 0 ? new_arena_bytes : 1];
-
-    if (idx > 0) std::memcpy(scores, old_scores, idx * sizeof(double));
+    auto dst = AllocateLeaf(new_n, new_arena_bytes);
+    if (idx > 0) std::memcpy(dst.scores, old_scores, idx * sizeof(double));
     if (idx + 1 < old_n) {
-      std::memcpy(scores + idx, old_scores + idx + 1, (old_n - idx - 1) * sizeof(double));
+      std::memcpy(dst.scores + idx, old_scores + idx + 1, (old_n - idx - 1) * sizeof(double));
     }
 
-    std::memcpy(offs, old_offs, (idx + 1) * sizeof(std::uint32_t));
+    std::memcpy(dst.offs, old_offs, (idx + 1) * sizeof(std::uint32_t));
     for (std::size_t i = idx + 1; i <= old_n; ++i) {
-      offs[i - 1] = old_offs[i] - drop_len;
+      dst.offs[i - 1] = old_offs[i] - drop_len;
     }
 
-    if (drop_begin > 0) std::memcpy(arena, old_arena, drop_begin);
+    if (drop_begin > 0) std::memcpy(dst.arena, old_arena, drop_begin);
     const std::size_t tail_bytes = old_offs[old_n] - drop_end;
-    if (tail_bytes > 0) std::memcpy(arena + drop_begin, old_arena + drop_end, tail_bytes);
-    return owner;
+    if (tail_bytes > 0) std::memcpy(dst.arena + drop_begin, old_arena + drop_end, tail_bytes);
+    return std::move(dst.owner);
   }
 
   static NodePtr MergeLeaves(const Node* left, const Node* right) {
@@ -249,23 +244,14 @@ class ScoreBTree {
     const std::uint32_t rbytes = roffs[rn];
     const std::size_t arena_bytes = static_cast<std::size_t>(lbytes) + rbytes;
 
-    auto* node = new (Node::Extent{LeafAllocationBytes(total_n, arena_bytes)})
-        Node(true, static_cast<std::uint16_t>(total_n), static_cast<std::uint32_t>(total_n));
-    NodePtr owner = NodePtr::Adopt(node);
-    char* base = reinterpret_cast<char*>(node);
-    auto* scores = ::new (base + sizeof(Node)) double[total_n];
-    auto* offs = ::new (base + sizeof(Node) + total_n * sizeof(double)) std::uint32_t[total_n + 1];
-    char* arena =
-        ::new (base + sizeof(Node) + total_n * sizeof(double) +
-               (total_n + 1) * sizeof(std::uint32_t)) char[arena_bytes > 0 ? arena_bytes : 1];
-
-    std::memcpy(scores, LeafScores(left), ln * sizeof(double));
-    std::memcpy(scores + ln, LeafScores(right), rn * sizeof(double));
-    std::memcpy(offs, loffs, (ln + 1) * sizeof(std::uint32_t));
-    for (std::size_t i = 1; i <= rn; ++i) offs[ln + i] = lbytes + roffs[i];
-    if (lbytes > 0) std::memcpy(arena, LeafArena(left), lbytes);
-    if (rbytes > 0) std::memcpy(arena + lbytes, LeafArena(right), rbytes);
-    return owner;
+    auto dst = AllocateLeaf(total_n, arena_bytes);
+    std::memcpy(dst.scores, LeafScores(left), ln * sizeof(double));
+    std::memcpy(dst.scores + ln, LeafScores(right), rn * sizeof(double));
+    std::memcpy(dst.offs, loffs, (ln + 1) * sizeof(std::uint32_t));
+    for (std::size_t i = 1; i <= rn; ++i) dst.offs[ln + i] = lbytes + roffs[i];
+    if (lbytes > 0) std::memcpy(dst.arena, LeafArena(left), lbytes);
+    if (rbytes > 0) std::memcpy(dst.arena + lbytes, LeafArena(right), rbytes);
+    return std::move(dst.owner);
   }
 
   static NodePtr MakeBranch(ChildRef* kids, std::size_t n) {
@@ -723,14 +709,6 @@ class IndexedZSet {
 
   const double* FindAs(std::string_view member) const noexcept {
     return state_ ? state_->members.FindAs(member) : nullptr;
-  }
-
-  const double* Find(const immutable_container::PackedString& member) const noexcept {
-    return FindAs(member.View());
-  }
-
-  IndexedZSet Set(const immutable_container::PackedString& member, double score) const {
-    return SetView(member.View(), score);
   }
 
   bool ContainsAs(std::string_view member) const noexcept {

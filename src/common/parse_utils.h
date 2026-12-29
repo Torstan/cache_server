@@ -10,7 +10,6 @@ namespace common {
 bool ParseInt64(std::string_view text, std::int64_t* out) noexcept;
 bool ParseUint64(std::string_view text, std::uint64_t* out) noexcept;
 bool ParseRedisDouble(std::string_view text, double* out);
-bool ParseFiniteDouble(std::string_view text, double* out);
 // Zero-allocation formatting into caller-owned stack buffer (recommended >= 32 B).
 std::string_view FormatInt64ToBuffer(std::int64_t value, char* buf, std::size_t cap) noexcept;
 std::string_view FormatDoubleToBuffer(double value, char* buf, std::size_t cap) noexcept;

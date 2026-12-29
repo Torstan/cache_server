@@ -83,9 +83,12 @@ bool SlaveReplicator::ApplyRecord(const cache::BinlogRecord& record, std::uint64
     engine_->Del(record.args[1], 0);
     return true;
   }
-  auto result =
-      dispatcher_.Execute(record.args, *engine_, record.written_at_us ? record.written_at_us : now);
-  if (result.type == protocol::ResponseType::kError) return false;
+  std::vector<std::string_view> views;
+  views.reserve(record.args.size());
+  for (const std::string& arg : record.args) views.emplace_back(arg);
+  std::string reply;
+  dispatcher_.Execute(views, *engine_, record.written_at_us ? record.written_at_us : now, &reply);
+  if (reply.empty() || reply[0] == '-') return false;
   if (record.written_at_us) {
     engine_->SlotById(slot).SetReplicaDeadline(record.args[1], record.deadline_us);
   }
@@ -112,23 +115,8 @@ bool SlaveReplicator::ApplySnapshot(const Frame& frame) {
   return true;
 }
 
-protocol::Response SlaveReplicator::ExecuteReadViews(const std::vector<std::string_view>& args,
-                                                     std::uint64_t now, bool enabled) {
-  std::shared_lock<std::shared_mutex> lock(mutex_);
-  if (!engine_) return protocol::Response::Error("TRYAGAIN replica is unavailable");
-  if (!enabled) {
-    if (!args.empty() && dispatcher_.IsWriteCommand(args[0])) {
-      return protocol::Response::Error("READONLY replica does not accept writes");
-    }
-    return protocol::Response::Error("READONLY replica reads are disabled");
-  }
-  return dispatcher_.ExecuteReadOnly(args, *engine_, now, [&](std::size_t slot) {
-    return slot < slots_.size() && slots_[slot].state == SlotState::kOnline;
-  });
-}
-
-void SlaveReplicator::ExecuteReadViewsDirect(const std::vector<std::string_view>& args,
-                                             std::uint64_t now, bool enabled, std::string* out) {
+void SlaveReplicator::ExecuteReadViews(const std::vector<std::string_view>& args, std::uint64_t now,
+                                       bool enabled, std::string* out) {
   std::shared_lock<std::shared_mutex> lock(mutex_);
   if (!engine_) {
     protocol::AppendErrorFast("TRYAGAIN replica is unavailable", out);
@@ -142,7 +130,7 @@ void SlaveReplicator::ExecuteReadViewsDirect(const std::vector<std::string_view>
     protocol::AppendErrorFast("READONLY replica reads are disabled", out);
     return;
   }
-  dispatcher_.ExecuteReadOnlyDirect(
+  dispatcher_.ExecuteReadOnly(
       args, *engine_, now,
       [&](std::size_t slot) {
         return slot < slots_.size() && slots_[slot].state == SlotState::kOnline;

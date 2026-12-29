@@ -3,7 +3,6 @@
 #include <optional>
 #include <string>
 #include <utility>
-#include <vector>
 
 #include "command/command_handlers.h"
 #include "command/command_util.h"
@@ -87,9 +86,8 @@ const char* ParseSetOptions(CommandArgsView args, std::uint64_t now_us, SetOptio
   return (options->nx && options->get) ? kSyntaxError : nullptr;
 }
 
-const char* ExecIntegerMutationCore(CommandArgsView args, cache::CacheEngine& engine,
-                                    std::uint64_t now_us, std::int64_t operand, bool subtract,
-                                    std::int64_t* next_value_out) {
+void ExecIntegerMutation(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                         std::int64_t operand, bool subtract, std::string* out) {
   const char* error = nullptr;
   std::int64_t next_value = 0;
 
@@ -122,22 +120,6 @@ const char* ExecIntegerMutationCore(CommandArgsView args, cache::CacheEngine& en
       },
       [&]() { return MakeRecord(args); }, now_us);
 
-  *next_value_out = next_value;
-  return error;
-}
-
-protocol::Response ExecIntegerMutation(CommandArgsView args, cache::CacheEngine& engine,
-                                       std::uint64_t now_us, std::int64_t operand, bool subtract) {
-  std::int64_t next_value = 0;
-  const char* error = ExecIntegerMutationCore(args, engine, now_us, operand, subtract, &next_value);
-  return error ? protocol::Response::Error(error) : protocol::Response::Integer(next_value);
-}
-
-void ExecIntegerMutationDirect(CommandArgsView args, cache::CacheEngine& engine,
-                               std::uint64_t now_us, std::int64_t operand, bool subtract,
-                               std::string* out) {
-  std::int64_t next_value = 0;
-  const char* error = ExecIntegerMutationCore(args, engine, now_us, operand, subtract, &next_value);
   if (error != nullptr) {
     protocol::AppendErrorFast(error, out);
   } else {
@@ -145,15 +127,12 @@ void ExecIntegerMutationDirect(CommandArgsView args, cache::CacheEngine& engine,
   }
 }
 
-struct ApplySetOutcome {
+void ApplySet(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+              const SetOptions& options, bool integer_reply, std::string* out) {
   bool wrong_type = false;
   bool wrote = false;
   std::optional<std::string> old_value;
-};
 
-ApplySetOutcome ApplySetCore(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
-                             const SetOptions& options) {
-  ApplySetOutcome outcome;
   engine.MutateKey(
       args[1],
       [&](const cache::RedisObject* existing) -> cache::MutationResult {
@@ -161,10 +140,10 @@ ApplySetOutcome ApplySetCore(CommandArgsView args, cache::CacheEngine& engine, s
         if (options.get && exists) {
           const cache::PackedString* str = existing->StringValue();
           if (str == nullptr) {
-            outcome.wrong_type = true;
+            wrong_type = true;
             return {false, std::nullopt};
           }
-          outcome.old_value = str->ToString();
+          old_value = str->ToString();
         }
         if ((options.nx && exists) || (options.xx && !exists)) {
           return {false, std::nullopt};
@@ -172,37 +151,32 @@ ApplySetOutcome ApplySetCore(CommandArgsView args, cache::CacheEngine& engine, s
         const std::uint64_t deadline =
             options.deadline_us != 0 ? options.deadline_us
                                      : (options.keep_ttl && exists ? existing->DeadlineUs() : 0);
-        outcome.wrote = true;
+        wrote = true;
         return {true, WithOptionalDeadline(cache::RedisObject::MakeString(args[2]), deadline)};
       },
       [&]() { return MakeRecord(args); }, now_us);
-  return outcome;
-}
 
-protocol::Response ApplySet(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
-                            const SetOptions& options, bool integer_reply) {
-  ApplySetOutcome outcome = ApplySetCore(args, engine, now_us, options);
-  if (outcome.wrong_type) return protocol::Response::Error(kWrongTypeError);
-  if (integer_reply) return protocol::Response::Integer(outcome.wrote ? 1 : 0);
-  if (options.get) {
-    return outcome.old_value ? protocol::Response::BulkString(std::move(*outcome.old_value))
-                             : protocol::Response::NullBulk();
+  if (wrong_type) {
+    protocol::AppendErrorFast(kWrongTypeError, out);
+  } else if (integer_reply) {
+    protocol::AppendIntegerFast(wrote ? 1 : 0, out);
+  } else if (options.get) {
+    if (old_value) {
+      protocol::AppendBulkStringFast(*old_value, out);
+    } else {
+      protocol::AppendNullBulkFast(out);
+    }
+  } else if (wrote) {
+    protocol::AppendOkRun(1, out);
+  } else {
+    protocol::AppendNullBulkFast(out);
   }
-  return outcome.wrote ? protocol::Response::SimpleString("OK") : protocol::Response::NullBulk();
 }
 
 }  // namespace
 
-protocol::Response ExecSet(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us) {
-  SetOptions options;
-  if (const char* error = ParseSetOptions(args, now_us, &options)) {
-    return protocol::Response::Error(error);
-  }
-  return ApplySet(args, engine, now_us, options, false);
-}
-
-void ExecSetDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
-                   std::string* out) {
+void ExecSet(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+             std::string* out) {
   if (args.size() == 3) {
     engine.SetPlainString(args[1], args[2], now_us);
     protocol::AppendOkRun(1, out);
@@ -213,34 +187,11 @@ void ExecSetDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64
     protocol::AppendErrorFast(error, out);
     return;
   }
-  const ApplySetOutcome outcome = ApplySetCore(args, engine, now_us, options);
-  if (outcome.wrong_type) {
-    protocol::AppendErrorFast(kWrongTypeError, out);
-  } else if (options.get) {
-    if (outcome.old_value) {
-      protocol::AppendBulkStringFast(*outcome.old_value, out);
-    } else {
-      protocol::AppendNullBulkFast(out);
-    }
-  } else if (outcome.wrote) {
-    protocol::AppendOkRun(1, out);
-  } else {
-    protocol::AppendNullBulkFast(out);
-  }
+  ApplySet(args, engine, now_us, options, false, out);
 }
 
-protocol::Response ExecGet(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us) {
-  protocol::Response resp;
-  const auto st = engine.VisitString(
-      args[1], now_us, [&](std::string_view val) { resp = protocol::Response::BulkString(val); });
-  if (st == cache::StringLookupStatus::kFound) return resp;
-  if (st == cache::StringLookupStatus::kWrongType)
-    return protocol::Response::Error(kWrongTypeError);
-  return protocol::Response::NullBulk();
-}
-
-void ExecGetDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
-                   std::string* out) {
+void ExecGet(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+             std::string* out) {
   const auto st = engine.VisitString(
       args[1], now_us, [out](std::string_view val) { protocol::AppendBulkStringFast(val, out); });
   if (st == cache::StringLookupStatus::kNotFound) {
@@ -250,24 +201,8 @@ void ExecGetDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64
   }
 }
 
-protocol::Response ExecMGet(CommandArgsView args, cache::CacheEngine& engine,
-                            std::uint64_t now_us) {
-  const std::size_t count = args.size() - 1;
-  std::vector<protocol::Response> elements;
-  elements.reserve(count);
-  engine.GetBatchVisit(args.data() + 1, count, now_us,
-                       [&](std::size_t, cache::StringLookupStatus st, std::string_view val) {
-                         if (st == cache::StringLookupStatus::kFound) {
-                           elements.push_back(protocol::Response::BulkString(val));
-                         } else {
-                           elements.push_back(protocol::Response::NullBulk());
-                         }
-                       });
-  return protocol::Response::Array(std::move(elements));
-}
-
-void ExecMGetDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
-                    std::string* out) {
+void ExecMGet(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+              std::string* out) {
   const std::size_t count = args.size() - 1;
   protocol::AppendArrayHeaderFast(count, out);
   engine.GetBatchVisit(args.data() + 1, count, now_us,
@@ -280,32 +215,34 @@ void ExecMGetDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint6
                        });
 }
 
-protocol::Response ExecSetNx(CommandArgsView args, cache::CacheEngine& engine,
-                             std::uint64_t now_us) {
+void ExecSetNx(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+               std::string* out) {
   SetOptions options;
   options.nx = true;
-  return ApplySet(args, engine, now_us, options, true);
+  ApplySet(args, engine, now_us, options, true, out);
 }
 
-protocol::Response ExecGetSet(CommandArgsView args, cache::CacheEngine& engine,
-                              std::uint64_t now_us) {
+void ExecGetSet(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                std::string* out) {
   SetOptions options;
   options.get = true;
-  return ApplySet(args, engine, now_us, options, false);
+  ApplySet(args, engine, now_us, options, false, out);
 }
 
-protocol::Response ExecStrLen(CommandArgsView args, cache::CacheEngine& engine,
-                              std::uint64_t now_us) {
+void ExecStrLen(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                std::string* out) {
   std::int64_t len = 0;
   const auto st = engine.VisitString(
       args[1], now_us, [&](std::string_view val) { len = static_cast<std::int64_t>(val.size()); });
-  if (st == cache::StringLookupStatus::kWrongType)
-    return protocol::Response::Error(kWrongTypeError);
-  return protocol::Response::Integer(len);
+  if (st == cache::StringLookupStatus::kWrongType) {
+    protocol::AppendErrorFast(kWrongTypeError, out);
+  } else {
+    protocol::AppendIntegerFast(len, out);
+  }
 }
 
-protocol::Response ExecAppend(CommandArgsView args, cache::CacheEngine& engine,
-                              std::uint64_t now_us) {
+void ExecAppend(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                std::string* out) {
   bool wrong_type = false;
   std::int64_t length = 0;
   engine.MutateKey(
@@ -329,66 +266,41 @@ protocol::Response ExecAppend(CommandArgsView args, cache::CacheEngine& engine,
       },
       [&]() { return MakeRecord(args); }, now_us);
 
-  return wrong_type ? protocol::Response::Error(kWrongTypeError)
-                    : protocol::Response::Integer(length);
-}
-
-protocol::Response ExecIncr(CommandArgsView args, cache::CacheEngine& engine,
-                            std::uint64_t now_us) {
-  return ExecIntegerMutation(args, engine, now_us, 1, false);
-}
-
-void ExecIncrDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
-                    std::string* out) {
-  ExecIntegerMutationDirect(args, engine, now_us, 1, false, out);
-}
-
-protocol::Response ExecDecr(CommandArgsView args, cache::CacheEngine& engine,
-                            std::uint64_t now_us) {
-  return ExecIntegerMutation(args, engine, now_us, 1, true);
-}
-
-void ExecDecrDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
-                    std::string* out) {
-  ExecIntegerMutationDirect(args, engine, now_us, 1, true, out);
-}
-
-protocol::Response ExecIncrBy(CommandArgsView args, cache::CacheEngine& engine,
-                              std::uint64_t now_us) {
-  std::int64_t delta = 0;
-  if (!common::ParseInt64(args[2], &delta)) {
-    return protocol::Response::Error(kIntegerError);
+  if (wrong_type) {
+    protocol::AppendErrorFast(kWrongTypeError, out);
+  } else {
+    protocol::AppendIntegerFast(length, out);
   }
-  return ExecIntegerMutation(args, engine, now_us, delta, false);
 }
 
-void ExecIncrByDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
-                      std::string* out) {
+void ExecIncr(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+              std::string* out) {
+  ExecIntegerMutation(args, engine, now_us, 1, false, out);
+}
+
+void ExecDecr(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+              std::string* out) {
+  ExecIntegerMutation(args, engine, now_us, 1, true, out);
+}
+
+void ExecIncrBy(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                std::string* out) {
   std::int64_t delta = 0;
   if (!common::ParseInt64(args[2], &delta)) {
     protocol::AppendErrorFast(kIntegerError, out);
     return;
   }
-  ExecIntegerMutationDirect(args, engine, now_us, delta, false, out);
+  ExecIntegerMutation(args, engine, now_us, delta, false, out);
 }
 
-protocol::Response ExecDecrBy(CommandArgsView args, cache::CacheEngine& engine,
-                              std::uint64_t now_us) {
-  std::int64_t amount = 0;
-  if (!common::ParseInt64(args[2], &amount)) {
-    return protocol::Response::Error(kIntegerError);
-  }
-  return ExecIntegerMutation(args, engine, now_us, amount, true);
-}
-
-void ExecDecrByDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
-                      std::string* out) {
+void ExecDecrBy(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                std::string* out) {
   std::int64_t amount = 0;
   if (!common::ParseInt64(args[2], &amount)) {
     protocol::AppendErrorFast(kIntegerError, out);
     return;
   }
-  ExecIntegerMutationDirect(args, engine, now_us, amount, true, out);
+  ExecIntegerMutation(args, engine, now_us, amount, true, out);
 }
 
 }  // namespace command

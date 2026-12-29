@@ -55,13 +55,13 @@ class EbrDomain {
     struct alignas(kCacheLineSize) ReaderLine {
       std::atomic<std::uint64_t> epoch{0};
       ThreadRegistry* owner = nullptr;
-      StampedRetiredItem* ring = nullptr;
       std::uint32_t depth = 0;
       bool in_use = false;
     };
     struct alignas(kCacheLineSize) ProducerLine {
       std::atomic<std::uint64_t> ring_tail{0};
       std::uint64_t cached_head = 0;
+      StampedRetiredItem* ring = nullptr;
     };
     struct alignas(kCacheLineSize) ConsumerLine {
       std::atomic<std::uint64_t> ring_head{0};

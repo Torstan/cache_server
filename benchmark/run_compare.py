@@ -192,14 +192,25 @@ class ManagedServer:
 def parse_summary(text: str) -> dict[str, int]:
     for line in reversed(text.splitlines()):
         if line.startswith("summary "):
-            return {k: int(v) for item in line.split()[1:] for k, v in [item.split("=", 1)]}
+            out: dict[str, int] = {}
+            for item in line.split()[1:]:
+                k, v = item.split("=", 1)
+                if v != "-":
+                    out[k] = int(v)
+            return out
     raise RuntimeError(f"Missing summary line in output:\n{text}")
 
 
 def prefill_collection(port: int, kind: str, key_count: int, elem_count: int, val_size: int = 16) -> float:
-    is_hash = kind == "hash"
-    prefix, wcmd, lcmd = ("h:", b"HSET", "HLEN") if is_hash else ("s:", b"SADD", "SCARD")
-    batch, val, t0 = min(elem_count, 100 if is_hash else 200), b"v" * val_size, time.monotonic()
+    if kind == "hash":
+        prefix, wcmd, lcmd, batch = "h:", b"HSET", "HLEN", min(elem_count, 100)
+    elif kind == "set":
+        prefix, wcmd, lcmd, batch = "s:", b"SADD", "SCARD", min(elem_count, 200)
+    elif kind == "zset":
+        prefix, wcmd, lcmd, batch = "z:", b"ZADD", "ZCARD", min(elem_count, 100)
+    else:
+        raise ValueError(f"Unsupported collection kind: {kind}")
+    val, t0 = b"v" * val_size, time.monotonic()
     with RespClient(port, timeout=60.0) as client:
         buf, pending = bytearray(), 0
         for k in range(key_count):
@@ -207,9 +218,13 @@ def prefill_collection(port: int, kind: str, key_count: int, elem_count: int, va
             for i0 in range(0, elem_count, batch):
                 args: list[bytes] = [wcmd, key]
                 for i in range(i0, min(elem_count, i0 + batch)):
-                    args.append(f"{i:016d}".encode("ascii"))
-                    if is_hash:
-                        args.append(val)
+                    if kind == "zset":
+                        args.append(str(i).encode("ascii"))
+                        args.append(f"{i:016d}".encode("ascii"))
+                    else:
+                        args.append(f"{i:016d}".encode("ascii"))
+                        if kind == "hash":
+                            args.append(val)
                 buf.extend(pack_cmd(*args))
                 pending += 1
                 if pending >= 200 or len(buf) >= 256 * 1024:
@@ -292,26 +307,46 @@ class BenchEnv:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
         assert proc.stdout is not None
         rows: list[tuple[float, ...]] = []
+        seen_int_secs: set[int] = set()
+        col_idx: dict[str, int] = {}
+        lat_scale = 1.0
         t0_srv = t1_srv = t0_b = t1_b = ps0 = ps1 = summary = None
         raw_lines: list[str] = []
         try:
             for raw in proc.stdout:
                 line = raw.strip()
                 raw_lines.append(line)
-                if not line or line.startswith("sec "): continue
+                if not line: continue
+                if line.startswith("sec "):
+                    cols = line.split()
+                    col_idx = {name: i for i, name in enumerate(cols)}
+                    lat_scale = 1e-6 if "avg_ns" in col_idx else 1.0
+                    continue
                 if line.startswith("summary "): summary = parse_summary(line); continue
                 p = line.split()
-                if len(p) != 12: continue
+                if not col_idx or len(p) != len(col_idx): continue
                 sec = float(p[0])
-                rows.append((sec, float(p[3]), *(float("nan") if p[i] == "-" else float(p[i]) for i in (7, 8, 9, 10))))
                 si = int(round(sec))
-                if abs(sec - si) < 0.01:
-                    if si == warmup_sec and t0_srv is None:
-                        t0_srv, t0_b = sample_proc(srv_pid), sample_proc(proc.pid)
-                        ps0 = sample_ps(srv_pid) if check_ps else None
-                    elif si == sample_end and t1_srv is None:
-                        t1_srv, t1_b = sample_proc(srv_pid), sample_proc(proc.pid)
-                        ps1 = sample_ps(srv_pid) if check_ps else None
+                if abs(sec - si) >= 0.01 or si in seen_int_secs:
+                    continue
+                seen_int_secs.add(si)
+                qps_val = float(p[col_idx["total_qps"]])
+                lat_cols = (
+                    ("avg_ns", "p50_ns", "p99_ns", "p999_ns", "p9999_ns", "max_ns")
+                    if lat_scale != 1.0
+                    else ("avg_ms", "p50_ms", "p99_ms", "p999_ms", "p9999_ms", "max_ms")
+                )
+                lats = tuple(
+                    float("nan") if (c not in col_idx or p[col_idx[c]] == "-") else float(p[col_idx[c]]) * lat_scale
+                    for c in lat_cols
+                )
+                rows.append((sec, qps_val, *lats))
+                if si == warmup_sec and t0_srv is None:
+                    t0_srv, t0_b = sample_proc(srv_pid), sample_proc(proc.pid)
+                    ps0 = sample_ps(srv_pid) if check_ps else None
+                elif si == sample_end and t1_srv is None:
+                    t1_srv, t1_b = sample_proc(srv_pid), sample_proc(proc.pid)
+                    ps1 = sample_ps(srv_pid) if check_ps else None
             stderr_text = proc.stderr.read() if proc.stderr else ""
             rc = proc.wait(timeout=15)
         finally:
@@ -333,9 +368,14 @@ class BenchEnv:
 
         steady = [r for r in rows if warmup_sec + 0.01 < r[0] <= sample_end + 0.01] or rows
         window_ops = sum(r[1] for r in steady)
+        lat_metrics: dict[str, float] = {}
+        for i, k in enumerate(("avg_ms", "p50_ms", "p99_ms", "p999_ms", "p9999_ms", "max_ms"), 2):
+            vals = [r[i] for r in steady if r[i] == r[i]]
+            if vals:
+                lat_metrics[k] = round(statistics.mean(vals), 3)
         out: dict[str, Any] = {
             "server": server.spec.name, "qps": round(statistics.mean(r[1] for r in steady), 1),
-            **{k: round(statistics.mean(r[i] for r in steady), 3) for i, k in enumerate(("avg_ms", "p50_ms", "p99_ms", "p999_ms"), 2)},
+            **lat_metrics,
             "summary": summary, "target_met": (summary["dropped"] == 0) if expect_zero_drop else None,
             "redis_calls_delta": calls_delta, "steady_secs": len(steady),
         }
@@ -406,8 +446,8 @@ class BenchEnv:
         return out
 
     def run_group_a(self, specs: list[ServerSpec]) -> dict[str, Any]:
-        print("\n=== Group A: Memory Consumption (Idle / String / Hash 8&10K / Set 8&10K) ===", flush=True)
-        res: dict[str, Any] = {"A0_idle": {}, "A1_string": {}, "A2_hash": {}, "A3_set": {}}
+        print("\n=== Group A: Memory Consumption (Idle / String / Hash / Set / ZSet 8&10K) ===", flush=True)
+        res: dict[str, Any] = {"A0_idle": {}, "A1_string": {}, "A2_hash": {}, "A3_set": {}, "A4_zset": {}}
         for spec in specs:
             with self.server(spec) as srv:
                 mem = sample_steady_memory(srv, settle_sec=0.5)
@@ -438,6 +478,7 @@ class BenchEnv:
         for grp, kind, cases in (
             ("A2_hash", "hash", (("hash_100k_x_8", 100_000, 8), ("hash_200_x_10000", 200, 10_000))),
             ("A3_set", "set", (("set_100k_x_8", 100_000, 8), ("set_200_x_10000", 200, 10_000))),
+            ("A4_zset", "zset", (("zset_100k_x_8", 100_000, 8), ("zset_200_x_10000", 200, 10_000))),
         ):
             for name, kcnt, ecnt in cases:
                 measure(grp, name, ALL_SPECS[:2], kcnt, ecnt, lambda s, kd=kind, k=kcnt, e=ecnt: prefill_collection(s.port, kd, k, e))
@@ -529,6 +570,44 @@ class BenchEnv:
                     log_case(name, spec.name, r, f" scard={r['post_scard']}")
         return res
 
+    def run_group_e(self, specs: list[ServerSpec]) -> dict[str, Any]:
+        print("\n=== Group E: ZSet Read/Write/Range (8 elements vs 10,000 elements, ScoreBTree vs Skiplist) ===", flush=True)
+        res: dict[str, Any] = {}
+        for tag, kcnt, ecnt in (("E1", 100_000, 8), ("E2", 200, 10_000)):
+            sfx = "8" if ecnt == 8 else "10k"
+            rc = [f"--rand_int_count={ecnt}", "--rand_int_length=16"]
+            kr = f"z:__rand__int:{kcnt}__"
+            if ecnt == 8:
+                cases: list[tuple[Any, ...]] = [
+                    (f"{tag}_zscore_{sfx}_d1", [f"--cmd=ZSCORE {kr} __rand__int__", *rc, "--qps=3000000", *D1], "zscore", False),
+                    (f"{tag}_zscore_{sfx}_d64", [f"--cmd=ZSCORE {kr} __rand__int__", *rc, "--qps=5000000", *D64], "zscore", False),
+                    (f"{tag}_zrange_{sfx}_d1", [f"--cmd=ZRANGE {kr} 0 -1 WITHSCORES", "--rand_int_length=16", "--qps=3000000", *D1], "zrange", False),
+                    (f"{tag}_zrange_{sfx}_d64", [f"--cmd=ZRANGE {kr} 0 -1 WITHSCORES", "--rand_int_length=16", "--qps=5000000", *D64], "zrange", False),
+                    (f"{tag}_zadd_{sfx}_d1", [f"--cmd=ZADD {kr} __rand__int:100000__ __rand__int__", *rc, "--qps=3000000", *D1], "zadd", False),
+                    (f"{tag}_zadd_{sfx}_d64", [f"--cmd=ZADD {kr} __rand__int:100000__ __rand__int__", *rc, "--qps=5000000", *D64], "zadd", False),
+                    (f"{tag}_zscore_{sfx}_40k", [f"--cmd=ZSCORE {kr} __rand__int__", *rc, "--qps=40000", *D1], "zscore", True),
+                ]
+            else:
+                cases = [
+                    (f"{tag}_zscore_{sfx}_d1", [f"--cmd=ZSCORE {kr} __rand__int__", *rc, "--qps=3000000", *D1], "zscore", False),
+                    (f"{tag}_zscore_{sfx}_d64", [f"--cmd=ZSCORE {kr} __rand__int__", *rc, "--qps=5000000", *D64], "zscore", False),
+                    (f"{tag}_zrank_{sfx}_d1", [f"--cmd=ZRANK {kr} __rand__int__", *rc, "--qps=3000000", *D1], "zrank", False),
+                    (f"{tag}_zrank_{sfx}_d64", [f"--cmd=ZRANK {kr} __rand__int__", *rc, "--qps=5000000", *D64], "zrank", False),
+                    (f"{tag}_zrange10_{sfx}_d1", [f"--cmd=ZRANGE {kr} 0 9 WITHSCORES", "--rand_int_length=16", "--qps=3000000", *D1], "zrange", False),
+                    (f"{tag}_zrange10_{sfx}_d64", [f"--cmd=ZRANGE {kr} 0 9 WITHSCORES", "--rand_int_length=16", "--qps=5000000", *D64], "zrange", False),
+                    (f"{tag}_zrange10_{sfx}_40k", [f"--cmd=ZRANGE {kr} 0 9 WITHSCORES", "--rand_int_length=16", "--qps=40000", *D1], "zrange", True),
+                    (f"{tag}_zadd_{sfx}_d1", [f"--cmd=ZADD {kr} __rand__int:100000__ __rand__int__", *rc, "--qps=3000000", *D1], "zadd", False),
+                    (f"{tag}_zadd_{sfx}_d64", [f"--cmd=ZADD {kr} __rand__int:100000__ __rand__int__", *rc, "--qps=5000000", *D64], "zadd", False),
+                ]
+            verify = lambda srv, exp=ecnt: self._assert_zcard(srv.port, exp)
+            res.update(self.run_suite(specs, cases, lambda s, k=kcnt, e=ecnt: prefill_collection(s.port, "zset", k, e), verify))
+        return res
+
+    @staticmethod
+    def _assert_zcard(port: int, expected: int) -> None:
+        with RespClient(port) as c:
+            assert c.execute("ZCARD", f"z:{0:016d}") == expected
+
     def run_recheck(self) -> dict[str, Any]:
         print("\n=== Stability Recheck (Round 2 on Key Representative Cases) ===", flush=True)
         pair, out = ALL_SPECS[:2], {}
@@ -539,6 +618,10 @@ class BenchEnv:
             ("C2_hset_10k_d1_rep2", ["--cmd=HSET h:__rand__int:200__ __rand__int__ __rand_str__", "--rand_int_count=10000", "--rand_int_length=16", "--rand_str_length=16", "--qps=3000000", *D1], "hset", False),
         ], lambda s: prefill_collection(s.port, "hash", 200, 10_000)))
         out.update(self.run_suite(pair, [("D2_sismember_10k_d1_rep2", ["--cmd=SISMEMBER s:__rand__int:200__ __rand__int__", "--rand_int_count=10000", "--rand_int_length=16", "--qps=3000000", *D1], "sismember", False)], lambda s: prefill_collection(s.port, "set", 200, 10_000)))
+        out.update(self.run_suite(pair, [
+            ("E2_zrange10_10k_d1_rep2", ["--cmd=ZRANGE z:__rand__int:200__ 0 9 WITHSCORES", "--rand_int_length=16", "--qps=3000000", *D1], "zrange", False),
+            ("E2_zadd_10k_d1_rep2", ["--cmd=ZADD z:__rand__int:200__ __rand__int:100000__ __rand__int__", "--rand_int_count=10000", "--rand_int_length=16", "--qps=3000000", *D1], "zadd", False),
+        ], lambda s: prefill_collection(s.port, "zset", 200, 10_000)))
         return out
 
     def collect_env(self) -> dict[str, Any]:
@@ -561,7 +644,7 @@ def main() -> int:
         ("--cache-bin", {"type": pathlib.Path, "default": DEFAULT_CACHE_BIN}),
         ("--redis-bin", {"type": pathlib.Path, "default": DEFAULT_REDIS_BIN}),
         ("--bench-bin", {"type": pathlib.Path, "default": DEFAULT_BENCH_BIN}),
-        ("--groups", {"default": "A,B,C,D,R"}), ("--servers", {"default": "redis,cache_1w,cache_2w,cache_4w"}),
+        ("--groups", {"default": "A,B,C,D,E,R"}), ("--servers", {"default": "redis,cache_1w,cache_2w,cache_4w"}),
         ("--seconds", {"type": int, "default": 8}), ("--calibrate", {"action": "store_true"}),
         ("--out", {"type": pathlib.Path, "default": ROOT / "benchmark" / "results.json"}),
     ):
@@ -580,7 +663,7 @@ def main() -> int:
         for g, key, fn in (
             ("A", "group_a", lambda: env.run_group_a(specs)), ("B", "group_b", lambda: env.run_group_b(specs)),
             ("C", "group_c", lambda: env.run_group_c(specs)), ("D", "group_d", lambda: env.run_group_d(specs)),
-            ("R", "recheck", env.run_recheck),
+            ("E", "group_e", lambda: env.run_group_e(specs)), ("R", "recheck", env.run_recheck),
         ):
             if g in groups: data[key] = fn()
 

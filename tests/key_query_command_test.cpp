@@ -7,35 +7,27 @@
 
 #include "cache/cache_engine.h"
 #include "command/command_dispatcher.h"
-#include "protocol/response.h"
+#include "resp_test_utils.h"
 #include "test_harness.h"
 
 namespace {
 
-protocol::Response Exec(command::CommandDispatcher& dispatcher, cache::CacheEngine& engine,
-                        std::uint64_t now_us, std::initializer_list<std::string_view> args) {
-  std::vector<std::string> owned;
-  owned.reserve(args.size());
-  for (std::string_view arg : args) {
-    owned.emplace_back(arg);
-  }
-  return dispatcher.Execute(owned, engine, now_us);
-}
+using test::Exec;
 
-void RequireType(const protocol::Response& response, protocol::ResponseType expected,
+void RequireType(const test::Response& response, test::ResponseType expected,
                  std::string_view message) {
   test::Require(response.type == expected, message);
 }
 
-void RequireInteger(const protocol::Response& response, std::int64_t expected,
+void RequireInteger(const test::Response& response, std::int64_t expected,
                     std::string_view message) {
-  RequireType(response, protocol::ResponseType::kInteger, message);
+  RequireType(response, test::ResponseType::kInteger, message);
   test::Require(response.integer == expected, message);
 }
 
-void RequireSimpleString(const protocol::Response& response, std::string_view expected,
+void RequireSimpleString(const test::Response& response, std::string_view expected,
                          std::string_view message) {
-  RequireType(response, protocol::ResponseType::kSimpleString, message);
+  RequireType(response, test::ResponseType::kSimpleString, message);
   test::RequireEqual(response.text, expected, message);
 }
 
@@ -96,7 +88,7 @@ CACHE_TEST(PTtlReportsMillisecondTtl) {
   RequireInteger(Exec(dispatcher, engine, now_us, {"PTTL", "plain"}), -1,
                  "PTTL persistent key returns -1");
   const auto pttl = Exec(dispatcher, engine, now_us + 400'000, {"PTTL", "volatile"});
-  RequireType(pttl, protocol::ResponseType::kInteger, "PTTL volatile key returns integer");
+  RequireType(pttl, test::ResponseType::kInteger, "PTTL volatile key returns integer");
   test::Require(pttl.integer >= 1000 && pttl.integer <= 1100,
                 "PTTL returns remaining milliseconds");
   RequireInteger(Exec(dispatcher, engine, now_us + 2'000, {"PTTL", "expired"}), -2,

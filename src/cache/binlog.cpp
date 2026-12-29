@@ -19,20 +19,20 @@ std::uint32_t ReadUint32(const char* ptr) noexcept {
   return value;
 }
 
+std::size_t EstimateBinlogViewsBytes(const std::string_view* args, std::size_t argc) noexcept {
+  std::size_t bytes = sizeof(BinlogRecord);
+  for (std::size_t i = 0; i < argc; ++i) {
+    bytes += sizeof(std::string) + args[i].size();
+  }
+  return bytes;
+}
+
 }  // namespace
 
 std::size_t EstimateBinlogRecordBytes(const BinlogRecord& record) {
   std::size_t bytes = sizeof(BinlogRecord);
   for (const std::string& arg : record.args) {
     bytes += sizeof(std::string) + arg.size();
-  }
-  return bytes;
-}
-
-std::size_t EstimateBinlogViewsBytes(const std::string_view* args, std::size_t argc) noexcept {
-  std::size_t bytes = sizeof(BinlogRecord);
-  for (std::size_t i = 0; i < argc; ++i) {
-    bytes += sizeof(std::string) + args[i].size();
   }
   return bytes;
 }

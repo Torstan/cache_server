@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
+#include <utility>
 
 namespace common {
 
@@ -33,6 +35,32 @@ bool ParseDoubleNullTerminated(const char* cstr, std::size_t len, double* out) n
   *out = value;
   return true;
 }
+
+// Detect floating-point std::to_chars directly via SFINAE: Apple libc++ implements
+// lock-free float to_chars in C++17 without defining __cpp_lib_to_chars.
+template <typename T, typename = void>
+struct HasFloatToChars : std::false_type {};
+
+template <typename T>
+struct HasFloatToChars<T, std::void_t<decltype(std::to_chars(
+                              std::declval<char*>(), std::declval<char*>(), std::declval<T>(),
+                              std::declval<std::chars_format>(), std::declval<int>()))>>
+    : std::true_type {};
+
+template <typename T>
+std::string_view FormatNonIntegerDouble(T value, char* buf, std::size_t cap) noexcept {
+  if constexpr (HasFloatToChars<T>::value) {
+    const auto res = std::to_chars(buf, buf + cap, value, std::chars_format::general, 17);
+    if (res.ec == std::errc{}) {
+      return std::string_view(buf, static_cast<std::size_t>(res.ptr - buf));
+    }
+    return {};
+  } else {
+    const int n = std::snprintf(buf, cap, "%.17g", value);
+    if (n <= 0 || static_cast<std::size_t>(n) >= cap) return {};
+    return std::string_view(buf, static_cast<std::size_t>(n));
+  }
+}
 }  // namespace
 
 bool ParseInt64(std::string_view text, std::int64_t* out) noexcept {
@@ -58,15 +86,6 @@ bool ParseRedisDouble(std::string_view text, double* out) {
   return ParseDoubleNullTerminated(str.c_str(), str.size(), out);
 }
 
-bool ParseFiniteDouble(std::string_view text, double* out) {
-  double value = 0.0;
-  if (!ParseRedisDouble(text, &value) || !std::isfinite(value)) {
-    return false;
-  }
-  *out = value;
-  return true;
-}
-
 std::string_view FormatInt64ToBuffer(std::int64_t value, char* buf, std::size_t cap) noexcept {
   const auto res = std::to_chars(buf, buf + cap, value);
   if (res.ec != std::errc{}) return {};
@@ -78,15 +97,13 @@ std::string_view FormatDoubleToBuffer(double value, char* buf, std::size_t cap) 
     return value > 0 ? std::string_view("inf", 3) : std::string_view("-inf", 4);
   }
   if (value == 0.0) value = 0.0;
-#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
-  const auto res = std::to_chars(buf, buf + cap, value, std::chars_format::general, 17);
-  if (res.ec == std::errc{}) {
-    return std::string_view(buf, static_cast<std::size_t>(res.ptr - buf));
+  // Every exact integer in [-2^53, 2^53] has <= 16 decimal digits, so "%.17g" always renders
+  // it as plain decimal digits without exponent.
+  constexpr double kMaxExactInt = 9007199254740992.0;
+  if (value >= -kMaxExactInt && value <= kMaxExactInt && std::trunc(value) == value) {
+    return FormatInt64ToBuffer(static_cast<std::int64_t>(value), buf, cap);
   }
-#endif
-  const int n = std::snprintf(buf, cap, "%.17g", value);
-  if (n <= 0 || static_cast<std::size_t>(n) >= cap) return {};
-  return std::string_view(buf, static_cast<std::size_t>(n));
+  return FormatNonIntegerDouble(value, buf, cap);
 }
 
 std::string FormatDouble(double value) {

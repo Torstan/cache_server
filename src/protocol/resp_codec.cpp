@@ -121,9 +121,8 @@ redis::RespStatus ParseBulkElement(std::string_view input, std::size_t pos,
   return redis::RespStatus::kOk;
 }
 
-template <typename Accept>
 BulkArrayResult ParseFlatBulkArray(std::string_view input, std::vector<std::string_view>* out,
-                                   redis::RespLimits limits, const Accept& accept) {
+                                   redis::RespLimits limits, RespCodec::AcceptFn accept) {
   out->clear();
   if (input.empty()) return {redis::RespStatus::kNeedMore, 0, ""};
   if (input[0] != '*') {
@@ -180,9 +179,8 @@ BulkArrayResult ParseFlatBulkArray(std::string_view input, std::vector<std::stri
 }  // namespace
 
 BulkArrayResult UnpackBulkArray(std::string_view input, std::vector<std::string_view>* out,
-                                redis::RespLimits limits,
-                                const std::function<bool(std::string_view, std::size_t)>& accept) {
-  return ParseFlatBulkArray(input, out, limits, accept);
+                                redis::RespLimits limits) {
+  return ParseFlatBulkArray(input, out, limits, nullptr);
 }
 
 RespCodec::RespCodec(std::size_t max_stream_bytes, std::size_t max_bulk_bytes,
@@ -297,23 +295,7 @@ FastCommand RespCodec::TryNextFastCommand() {
   return {};
 }
 
-bool RespCodec::NextCommandViews(std::vector<std::string_view>* args_out,
-                                 const std::function<bool(std::string_view, std::size_t)>& accept) {
-  args_out->clear();
-  if (protocol_error_) return false;
-  const std::string_view unread(stream_.get() + read_offset_, stream_size_ - read_offset_);
-  const BulkArrayResult res = ParseFlatBulkArray(unread, args_out, limits_, accept);
-  if (res.status == redis::RespStatus::kNeedMore) return false;
-  if (res.status != redis::RespStatus::kOk) {
-    protocol_error_ = true;
-    protocol_error_text_ = res.error;
-    return false;
-  }
-  read_offset_ += res.consumed;
-  return true;
-}
-
-bool RespCodec::NextCommandViewsFn(std::vector<std::string_view>* args_out, AcceptFn accept) {
+bool RespCodec::NextCommandViews(std::vector<std::string_view>* args_out, AcceptFn accept) {
   args_out->clear();
   if (protocol_error_) return false;
   const std::string_view unread(stream_.get() + read_offset_, stream_size_ - read_offset_);
@@ -453,30 +435,6 @@ void AppendOkRun(std::size_t count, std::string* out) {
     count -= 32;
   }
   if (count > 0) out->append(kOkBulk, count * 5);
-}
-
-void PackResponse(const Response& response, std::string* out) {
-  switch (response.type) {
-    case ResponseType::kSimpleString:
-      AppendSimpleStringFast(response.text, out);
-      break;
-    case ResponseType::kError:
-      AppendErrorFast(response.text, out);
-      break;
-    case ResponseType::kInteger:
-      AppendIntegerFast(response.integer, out);
-      break;
-    case ResponseType::kBulkString:
-      AppendBulkStringFast(response.text, out);
-      break;
-    case ResponseType::kNullBulkString:
-      AppendNullBulkFast(out);
-      break;
-    case ResponseType::kArray:
-      redis::PackArrayHeader(response.elements.size(), out);
-      for (const Response& element : response.elements) PackResponse(element, out);
-      break;
-  }
 }
 
 }  // namespace protocol

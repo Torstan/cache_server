@@ -19,6 +19,7 @@
 #include "repl/slave_replicator.h"
 #include "repl/snapshot_codec.h"
 #include "replication_test_access.h"
+#include "resp_test_utils.h"
 #include "test_harness.h"
 
 namespace {
@@ -535,7 +536,7 @@ CACHE_TEST(SlaveApplyReplaysGenericCommandTypes) {
   test::Require(zset->Type() == cache::RedisObjectType::kZSet, "zset type replays");
   const cache::ZSetValue* zset_value = zset->ZSet();
   test::Require(zset_value != nullptr, "zset pointer exists");
-  const double* score = zset_value->Find(cache::PackedString("m"));
+  const double* score = zset_value->FindAs("m");
   test::Require(score != nullptr && *score == 1.5, "zset score replays");
 
   apply({"SET", "gone", "v"});
@@ -854,8 +855,8 @@ CACHE_TEST(ReplicaConvergesAfterInitialEmptyPoll) {
 
   WriteString(master_engine, "k4", "100", 1000);
   command::CommandDispatcher dispatcher;
-  (void)dispatcher.Execute(std::vector<std::string>{"INCR", "k4"}, master_engine, 1000);
-  (void)dispatcher.Execute(std::vector<std::string>{"INCRBY", "k4", "10"}, master_engine, 1000);
+  (void)test::Exec(dispatcher, master_engine, 1000, {"INCR", "k4"});
+  (void)test::Exec(dispatcher, master_engine, 1000, {"INCRBY", "k4", "10"});
 
   for (int poll = 0; poll < 3; ++poll) {
     repl::Frame hello =

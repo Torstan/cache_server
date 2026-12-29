@@ -79,12 +79,12 @@ struct EbrDomain::ThreadRegistry {
 
       std::uint64_t head = slot.consumer.ring_head.load(std::memory_order_relaxed);
       const std::uint64_t tail = slot.producer.ring_tail.load(std::memory_order_acquire);
-      if (head < tail && slot.reader.ring != nullptr) {
+      const StampedRetiredItem* ring = slot.consumer.ring_storage.get();
+      if (head < tail && ring != nullptr) {
         try {
           std::lock_guard<std::mutex> orphan_lock(domain->orphaned_mutex_);
           while (head < tail) {
-            const StampedRetiredItem& item =
-                slot.reader.ring[static_cast<std::size_t>(head & kRetireRingMask)];
+            const StampedRetiredItem& item = ring[static_cast<std::size_t>(head & kRetireRingMask)];
             if (!domain->orphaned_.empty() && domain->orphaned_.back().epoch == item.epoch) {
               domain->orphaned_.back().items.push_back(RetiredItem{item.ptr, item.deleter});
             } else {
@@ -153,12 +153,12 @@ EbrDomain::~EbrDomain() {
   const std::size_t limit = high_water_.load(std::memory_order_relaxed);
   for (std::size_t i = 0; i < limit; ++i) {
     ThreadSlot& slot = slots_[i];
-    if (slot.reader.ring == nullptr) continue;
+    const StampedRetiredItem* ring = slot.consumer.ring_storage.get();
+    if (ring == nullptr) continue;
     std::uint64_t head = slot.consumer.ring_head.load(std::memory_order_relaxed);
     const std::uint64_t tail = slot.producer.ring_tail.load(std::memory_order_acquire);
     while (head < tail) {
-      const StampedRetiredItem& item =
-          slot.reader.ring[static_cast<std::size_t>(head & kRetireRingMask)];
+      const StampedRetiredItem& item = ring[static_cast<std::size_t>(head & kRetireRingMask)];
       if (item.ptr != nullptr && item.deleter != nullptr) {
         item.deleter(item.ptr);
       }
@@ -204,7 +204,7 @@ EbrDomain::ThreadSlot* EbrDomain::RegisterSlotSlow() noexcept {
             if (!slots_[i].consumer.ring_storage) {
               slots_[i].consumer.ring_storage =
                   std::make_unique<StampedRetiredItem[]>(kRetireRingCapacity);
-              slots_[i].reader.ring = slots_[i].consumer.ring_storage.get();
+              slots_[i].producer.ring = slots_[i].consumer.ring_storage.get();
             }
             reg.entries.push_back(ThreadRegistry::Registration{this, domain_id_, i});
             slots_[i].reader.in_use = true;
@@ -256,7 +256,7 @@ void EbrDomain::RetireSlow(ThreadSlot* slot, void* ptr, DeleterFn deleter, std::
   const std::uint64_t tail = slot->producer.ring_tail.load(std::memory_order_relaxed);
   slot->producer.cached_head = slot->consumer.ring_head.load(std::memory_order_acquire);
   if (tail - slot->producer.cached_head < kRetireRingCapacity) {
-    slot->reader.ring[static_cast<std::size_t>(tail & kRetireRingMask)] =
+    slot->producer.ring[static_cast<std::size_t>(tail & kRetireRingMask)] =
         StampedRetiredItem{ptr, deleter, epoch};
     slot->producer.ring_tail.store(tail + 1, std::memory_order_release);
     return;
@@ -268,7 +268,7 @@ void EbrDomain::Retire(void* ptr, DeleterFn deleter) {
   if (ptr == nullptr || deleter == nullptr) return;
   ThreadSlot* slot = GetOrRegisterSlot();
   const std::uint64_t g = global_epoch_.load(std::memory_order_seq_cst);
-  if (slot == nullptr || slot->reader.ring == nullptr) {
+  if (slot == nullptr || slot->producer.ring == nullptr) {
     PushOrphan(ptr, deleter, g);
     RunReclaimPasses(1, false);
     return;
@@ -282,7 +282,7 @@ void EbrDomain::Retire(void* ptr, DeleterFn deleter) {
       return;
     }
   }
-  slot->reader.ring[static_cast<std::size_t>(tail & kRetireRingMask)] =
+  slot->producer.ring[static_cast<std::size_t>(tail & kRetireRingMask)] =
       StampedRetiredItem{ptr, deleter, g};
   slot->producer.ring_tail.store(tail + 1, std::memory_order_release);
 }
@@ -317,12 +317,12 @@ void EbrDomain::CollectSafeUnlocked(std::uint64_t cur_epoch, std::vector<Retired
     ThreadSlot& slot = slots_[i];
     const std::uint64_t head = slot.consumer.ring_head.load(std::memory_order_relaxed);
     const std::uint64_t tail = slot.producer.ring_tail.load(std::memory_order_acquire);
-    if (head == tail || slot.reader.ring == nullptr) continue;
+    const StampedRetiredItem* ring = slot.consumer.ring_storage.get();
+    if (head == tail || ring == nullptr) continue;
 
     std::uint64_t consumed = head;
     while (consumed < tail) {
-      const StampedRetiredItem& item =
-          slot.reader.ring[static_cast<std::size_t>(consumed & kRetireRingMask)];
+      const StampedRetiredItem& item = ring[static_cast<std::size_t>(consumed & kRetireRingMask)];
       // Epochs within one thread's ring are monotonically non-decreasing.
       if (item.epoch + 3 > cur_epoch) break;
       out->push_back(RetiredItem{item.ptr, item.deleter});

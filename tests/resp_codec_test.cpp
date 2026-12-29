@@ -7,7 +7,6 @@
 #include "test_harness.h"
 
 using protocol::RespCodec;
-using protocol::Response;
 
 CACHE_TEST(RespCodecDoesNotAllocateTheConfiguredCeiling) {
   RespCodec codec(1024, 1024, std::numeric_limits<std::size_t>::max() - 2);
@@ -45,11 +44,13 @@ CACHE_TEST(RespCodecParsesPipelineCommands) {
 
 CACHE_TEST(RespCodecPacksResponses) {
   std::string out;
-  protocol::PackResponse(Response::SimpleString("OK"), &out);
-  protocol::PackResponse(Response::Integer(2), &out);
-  protocol::PackResponse(Response::BulkString("abc"), &out);
-  protocol::PackResponse(Response::NullBulk(), &out);
-  test::RequireEqual(out, "+OK\r\n:2\r\n$3\r\nabc\r\n$-1\r\n", "packed RESP");
+  protocol::AppendSimpleStringFast("OK", &out);
+  protocol::AppendIntegerFast(2, &out);
+  protocol::AppendBulkStringFast("abc", &out);
+  protocol::AppendNullBulkFast(&out);
+  protocol::AppendErrorFast("ERR boom", &out);
+  protocol::AppendArrayHeaderFast(3, &out);
+  test::RequireEqual(out, "+OK\r\n:2\r\n$3\r\nabc\r\n$-1\r\n-ERR boom\r\n*3\r\n", "packed RESP");
 }
 
 CACHE_TEST(RespCodecHonorsConfiguredArrayLimit) {
@@ -318,12 +319,12 @@ CACHE_TEST(RespCodecFastPackersMatchStandardWireFormat) {
   }
 
   out.clear();
-  protocol::PackResponse(Response::Integer(0), &out);
-  protocol::PackResponse(Response::Integer(-1), &out);
-  protocol::PackResponse(Response::Integer(std::numeric_limits<std::int64_t>::min()), &out);
-  protocol::PackResponse(Response::Integer(std::numeric_limits<std::int64_t>::max()), &out);
+  protocol::AppendIntegerFast(0, &out);
+  protocol::AppendIntegerFast(-1, &out);
+  protocol::AppendIntegerFast(std::numeric_limits<std::int64_t>::min(), &out);
+  protocol::AppendIntegerFast(std::numeric_limits<std::int64_t>::max(), &out);
   test::RequireEqual(out, ":0\r\n:-1\r\n:-9223372036854775808\r\n:9223372036854775807\r\n",
-                     "PackResponse integer handles edge integers");
+                     "AppendIntegerFast handles edge integers");
 }
 
 CACHE_TEST(RespCodecPrepareAndCommitZeroCopyReadMatchesAppendBytes) {

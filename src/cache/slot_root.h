@@ -32,7 +32,7 @@ struct alignas(8) SlotRoot {
   std::uint64_t published_seq = 0;
   std::uint16_t compact_count = 0;
   std::uint16_t flags = 0;
-  std::uint32_t total_bytes = 0;
+  std::uint32_t reserved_ = 0;  // Explicit tail padding to keep 8-byte aligned 16 B header.
 
   bool IsCompact() const noexcept { return (flags & kFlagCompact) != 0; }
   bool HasDeadlines() const noexcept { return (flags & kFlagHasDeadlines) != 0; }
@@ -151,6 +151,17 @@ inline std::size_t FindIndex(const SlotRoot* root, std::string_view key, std::ui
   return kNotFoundIdx;
 }
 
+inline std::size_t FindLiveIndex(const SlotRoot* root, std::string_view key, std::uint8_t fp,
+                                 std::uint64_t now_us) noexcept {
+  const std::size_t idx = FindIndex(root, key, fp);
+  if (idx == kNotFoundIdx) return kNotFoundIdx;
+  if (root->HasDeadlines()) {
+    const std::uint64_t dl = Deadlines(root)[idx];
+    if (dl != 0 && now_us >= dl) return kNotFoundIdx;
+  }
+  return idx;
+}
+
 inline SlotRoot* Allocate(std::uint64_t seq, const EntryView* entries, std::size_t count,
                           std::size_t arena_bytes, bool has_deadlines) {
   const auto bytes = AllocationBytes(count, arena_bytes, has_deadlines);
@@ -158,8 +169,7 @@ inline SlotRoot* Allocate(std::uint64_t seq, const EntryView* entries, std::size
   void* raw = ::operator new(*bytes, std::align_val_t{alignof(SlotRoot)});
   const std::uint16_t flags = static_cast<std::uint16_t>(
       SlotRoot::kFlagCompact | (has_deadlines ? SlotRoot::kFlagHasDeadlines : 0U));
-  auto* root = ::new (raw)
-      SlotRoot{seq, static_cast<std::uint16_t>(count), flags, static_cast<std::uint32_t>(*bytes)};
+  auto* root = ::new (raw) SlotRoot{seq, static_cast<std::uint16_t>(count), flags, 0};
   std::uint64_t* deadlines =
       has_deadlines ? StartArray<std::uint64_t>(raw, DeadlinesOffset(), count) : nullptr;
   std::uint16_t* offs =

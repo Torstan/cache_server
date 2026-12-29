@@ -11,77 +11,76 @@
 #include "cache/binlog.h"
 #include "cache/cache_engine.h"
 #include "command/command_dispatcher.h"
-#include "protocol/resp_codec.h"
-#include "protocol/response.h"
 #include "repl/snapshot_codec.h"
+#include "resp_test_utils.h"
 #include "test_harness.h"
 
 namespace {
 
-void RequireType(const protocol::Response& response, protocol::ResponseType expected,
+void RequireType(const test::Response& response, test::ResponseType expected,
                  std::string_view message) {
   test::Require(response.type == expected, message);
 }
 
-void RequireInteger(const protocol::Response& response, std::int64_t expected,
+void RequireInteger(const test::Response& response, std::int64_t expected,
                     std::string_view message) {
-  RequireType(response, protocol::ResponseType::kInteger, message);
+  RequireType(response, test::ResponseType::kInteger, message);
   test::Require(response.integer == expected, message);
 }
 
-void RequireBulk(const protocol::Response& response, std::string_view expected,
+void RequireBulk(const test::Response& response, std::string_view expected,
                  std::string_view message) {
-  RequireType(response, protocol::ResponseType::kBulkString, message);
+  RequireType(response, test::ResponseType::kBulkString, message);
   test::RequireEqual(response.text, expected, message);
 }
 
-void RequireNullBulk(const protocol::Response& response, std::string_view message) {
-  RequireType(response, protocol::ResponseType::kNullBulkString, message);
+void RequireNullBulk(const test::Response& response, std::string_view message) {
+  RequireType(response, test::ResponseType::kNullBulkString, message);
 }
 
-void RequireSimpleString(const protocol::Response& response, std::string_view expected,
+void RequireSimpleString(const test::Response& response, std::string_view expected,
                          std::string_view message) {
-  RequireType(response, protocol::ResponseType::kSimpleString, message);
+  RequireType(response, test::ResponseType::kSimpleString, message);
   test::RequireEqual(response.text, expected, message);
 }
 
-void RequireErrorContaining(const protocol::Response& response, std::string_view expected,
+void RequireErrorContaining(const test::Response& response, std::string_view expected,
                             std::string_view message) {
-  RequireType(response, protocol::ResponseType::kError, message);
+  RequireType(response, test::ResponseType::kError, message);
   test::Require(response.text.find(expected) != std::string::npos, message);
 }
 
-void RequireArrayTexts(const protocol::Response& response,
+void RequireArrayTexts(const test::Response& response,
                        std::initializer_list<std::string_view> expected, std::string_view message) {
-  RequireType(response, protocol::ResponseType::kArray, message);
+  RequireType(response, test::ResponseType::kArray, message);
   test::Require(response.elements.size() == expected.size(), message);
   std::size_t index = 0;
   for (std::string_view text : expected) {
-    const protocol::Response& element = response.elements[index++];
-    RequireType(element, protocol::ResponseType::kBulkString, message);
+    const test::Response& element = response.elements[index++];
+    RequireType(element, test::ResponseType::kBulkString, message);
     test::RequireEqual(element.text, text, message);
   }
 }
 
-void RequireArrayIntegers(const protocol::Response& response,
+void RequireArrayIntegers(const test::Response& response,
                           std::initializer_list<std::int64_t> expected, std::string_view message) {
-  RequireType(response, protocol::ResponseType::kArray, message);
+  RequireType(response, test::ResponseType::kArray, message);
   test::Require(response.elements.size() == expected.size(), message);
   std::size_t index = 0;
   for (std::int64_t value : expected) {
-    const protocol::Response& element = response.elements[index++];
-    RequireType(element, protocol::ResponseType::kInteger, message);
+    const test::Response& element = response.elements[index++];
+    RequireType(element, test::ResponseType::kInteger, message);
     test::Require(element.integer == value, message);
   }
 }
 
-bool ArrayHasBulkText(const protocol::Response& response, std::string_view expected) {
-  if (response.type != protocol::ResponseType::kArray) {
+bool ArrayHasBulkText(const test::Response& response, std::string_view expected) {
+  if (response.type != test::ResponseType::kArray) {
     return false;
   }
   return std::any_of(
-      response.elements.begin(), response.elements.end(), [&](const protocol::Response& element) {
-        return element.type == protocol::ResponseType::kBulkString && element.text == expected;
+      response.elements.begin(), response.elements.end(), [&](const test::Response& element) {
+        return element.type == test::ResponseType::kBulkString && element.text == expected;
       });
 }
 
@@ -92,14 +91,9 @@ bool SlotHasLogCommand(cache::CacheEngine& engine, std::string_view key, std::st
   });
 }
 
-protocol::Response Exec(command::CommandDispatcher& dispatcher, cache::CacheEngine& engine,
-                        std::uint64_t now_us, std::initializer_list<std::string_view> args) {
-  std::vector<std::string> owned_args;
-  owned_args.reserve(args.size());
-  for (std::string_view arg : args) {
-    owned_args.emplace_back(arg);
-  }
-  return dispatcher.Execute(owned_args, engine, now_us);
+test::Response Exec(const command::CommandDispatcher& dispatcher, cache::CacheEngine& engine,
+                    std::uint64_t now_us, std::initializer_list<std::string_view> args) {
+  return test::Exec(dispatcher, engine, now_us, args);
 }
 
 }  // namespace
@@ -110,56 +104,54 @@ CACHE_TEST(StringAndKeyCommandsMatchRedisSubset) {
   const std::uint64_t now_us = 1'000'000;
 
   auto set_response = Exec(dispatcher, engine, now_us, {"SET", "k", "v"});
-  RequireType(set_response, protocol::ResponseType::kSimpleString, "SET returns a simple string");
+  RequireType(set_response, test::ResponseType::kSimpleString, "SET returns a simple string");
   test::RequireEqual(set_response.text, "OK", "SET returns OK");
 
   auto get_response = Exec(dispatcher, engine, now_us, {"GET", "k"});
-  RequireType(get_response, protocol::ResponseType::kBulkString, "GET returns a bulk string");
+  RequireType(get_response, test::ResponseType::kBulkString, "GET returns a bulk string");
   test::RequireEqual(get_response.text, "v", "GET returns value");
 
   auto ttl_no_expire_response = Exec(dispatcher, engine, now_us, {"TTL", "k"});
-  RequireType(ttl_no_expire_response, protocol::ResponseType::kInteger, "TTL returns an integer");
+  RequireType(ttl_no_expire_response, test::ResponseType::kInteger, "TTL returns an integer");
   test::Require(ttl_no_expire_response.integer == -1, "TTL without expire returns -1");
 
   auto ttl_missing_response = Exec(dispatcher, engine, now_us, {"TTL", "missing"});
-  RequireType(ttl_missing_response, protocol::ResponseType::kInteger,
+  RequireType(ttl_missing_response, test::ResponseType::kInteger,
               "TTL missing key returns an integer");
   test::Require(ttl_missing_response.integer == -2, "TTL missing key returns -2");
 
   auto expire_response = Exec(dispatcher, engine, now_us, {"EXPIRE", "k", "2"});
-  RequireType(expire_response, protocol::ResponseType::kInteger, "EXPIRE returns an integer");
+  RequireType(expire_response, test::ResponseType::kInteger, "EXPIRE returns an integer");
   test::Require(expire_response.integer == 1, "EXPIRE existing key returns 1");
 
   auto ttl_response = Exec(dispatcher, engine, now_us + 500'000, {"TTL", "k"});
-  RequireType(ttl_response, protocol::ResponseType::kInteger, "TTL with expire returns an integer");
+  RequireType(ttl_response, test::ResponseType::kInteger, "TTL with expire returns an integer");
   test::Require(ttl_response.integer == 1, "TTL floors remaining seconds");
 
   auto expired_get_response = Exec(dispatcher, engine, now_us + 2'000'000, {"GET", "k"});
-  RequireType(expired_get_response, protocol::ResponseType::kNullBulkString,
+  RequireType(expired_get_response, test::ResponseType::kNullBulkString,
               "GET expired key returns null bulk");
 
   auto reset_response = Exec(dispatcher, engine, now_us + 2'000'000, {"SET", "k", "v2"});
-  RequireType(reset_response, protocol::ResponseType::kSimpleString,
+  RequireType(reset_response, test::ResponseType::kSimpleString,
               "SET after expire returns a simple string");
   test::Require(Exec(dispatcher, engine, now_us + 2'000'000, {"TTL", "k"}).integer == -1,
                 "SET clears prior TTL");
 
   auto delete_now_response = Exec(dispatcher, engine, now_us + 2'000'000, {"EXPIRE", "k", "0"});
-  RequireType(delete_now_response, protocol::ResponseType::kInteger,
-              "EXPIRE <= 0 returns an integer");
+  RequireType(delete_now_response, test::ResponseType::kInteger, "EXPIRE <= 0 returns an integer");
   test::Require(delete_now_response.integer == 1, "EXPIRE <= 0 deletes existing key");
   RequireType(Exec(dispatcher, engine, now_us + 2'000'000, {"GET", "k"}),
-              protocol::ResponseType::kNullBulkString,
-              "GET immediately deleted key returns null bulk");
+              test::ResponseType::kNullBulkString, "GET immediately deleted key returns null bulk");
 
   auto missing_del_response = Exec(dispatcher, engine, now_us + 2'000'000, {"DEL", "k"});
-  RequireType(missing_del_response, protocol::ResponseType::kInteger,
+  RequireType(missing_del_response, test::ResponseType::kInteger,
               "DEL missing key returns an integer");
   test::Require(missing_del_response.integer == 0, "DEL missing key returns 0");
 
   (void)Exec(dispatcher, engine, now_us + 2'000'000, {"SET", "k", "v3"});
   auto del_response = Exec(dispatcher, engine, now_us + 2'000'000, {"DEL", "k"});
-  RequireType(del_response, protocol::ResponseType::kInteger, "DEL returns an integer");
+  RequireType(del_response, test::ResponseType::kInteger, "DEL returns an integer");
   test::Require(del_response.integer == 1, "DEL removes key");
 
   (void)Exec(dispatcher, engine, now_us + 2'000'000, {"SET", "k1", "v"});
@@ -178,12 +170,11 @@ CACHE_TEST(ExpireUsesSaturatedTtlInBinlog) {
 
   const std::string max_int = std::to_string(std::numeric_limits<std::int64_t>::max());
   auto expire_response = Exec(dispatcher, engine, now_us, {"EXPIRE", "overflow", max_int});
-  RequireType(expire_response, protocol::ResponseType::kInteger,
-              "overflow EXPIRE returns an integer");
+  RequireType(expire_response, test::ResponseType::kInteger, "overflow EXPIRE returns an integer");
   test::Require(expire_response.integer == 1, "overflow EXPIRE succeeds for existing key");
 
   auto get_response = Exec(dispatcher, engine, now_us, {"GET", "overflow"});
-  RequireType(get_response, protocol::ResponseType::kBulkString,
+  RequireType(get_response, test::ResponseType::kBulkString,
               "saturated EXPIRE keeps key readable before deadline");
   test::RequireEqual(get_response.text, "v", "saturated EXPIRE keeps value");
 
@@ -198,7 +189,7 @@ CACHE_TEST(ExpireAlwaysRequiresDuration) {
   cache::CacheEngine engine;
   command::CommandDispatcher dispatcher;
   auto response = Exec(dispatcher, engine, 1000, {"EXPIRE", "ttl"});
-  test::Require(response.type == protocol::ResponseType::kError, "EXPIRE requires its duration");
+  test::Require(response.type == test::ResponseType::kError, "EXPIRE requires its duration");
 }
 
 CACHE_TEST(HashSetAndZSetCommandsMatchRedisSubset) {
@@ -243,7 +234,7 @@ CACHE_TEST(StringCommandsMatchRedis62CoreSemantics) {
   RequireSimpleString(Exec(dispatcher, engine, now_us, {"SET", "s", "ttl", "EX", "10"}), "OK",
                       "SET resets value with TTL");
   RequireType(Exec(dispatcher, engine, now_us, {"SET", "s", "blocked", "NX", "GET"}),
-              protocol::ResponseType::kError, "Redis 6.2 rejects SET NX GET combination");
+              test::ResponseType::kError, "Redis 6.2 rejects SET NX GET combination");
   RequireNullBulk(Exec(dispatcher, engine, now_us, {"SET", "s", "blocked", "NX"}),
                   "SET NX returns null bulk when condition fails");
   RequireBulk(Exec(dispatcher, engine, now_us, {"GET", "s"}), "ttl",
@@ -258,7 +249,7 @@ CACHE_TEST(StringCommandsMatchRedis62CoreSemantics) {
                            {"SET", "abs-sec", "v", "EXAT", std::to_string(unix_now_seconds + 10)}),
                       "OK", "SET accepts EXAT");
   const auto exat_ttl = Exec(dispatcher, engine, now_us, {"TTL", "abs-sec"});
-  RequireType(exat_ttl, protocol::ResponseType::kInteger, "SET EXAT stores a TTL");
+  RequireType(exat_ttl, test::ResponseType::kInteger, "SET EXAT stores a TTL");
   test::Require(exat_ttl.integer >= 5 && exat_ttl.integer <= 10,
                 "SET EXAT translates unix time to relative TTL");
 
@@ -268,7 +259,7 @@ CACHE_TEST(StringCommandsMatchRedis62CoreSemantics) {
            {"SET", "abs-ms", "v", "PXAT", std::to_string(unix_now_milliseconds + 10000)}),
       "OK", "SET accepts PXAT");
   const auto pxat_ttl = Exec(dispatcher, engine, now_us, {"TTL", "abs-ms"});
-  RequireType(pxat_ttl, protocol::ResponseType::kInteger, "SET PXAT stores a TTL");
+  RequireType(pxat_ttl, test::ResponseType::kInteger, "SET PXAT stores a TTL");
   test::Require(pxat_ttl.integer >= 5 && pxat_ttl.integer <= 10,
                 "SET PXAT translates unix time to relative TTL");
 
@@ -277,7 +268,7 @@ CACHE_TEST(StringCommandsMatchRedis62CoreSemantics) {
   RequireInteger(Exec(dispatcher, engine, now_us, {"SETNX", "new", "yes"}), 1,
                  "SETNX missing key returns 1");
   auto mget = Exec(dispatcher, engine, now_us, {"MGET", "s", "missing", "new"});
-  RequireType(mget, protocol::ResponseType::kArray, "MGET returns an array");
+  RequireType(mget, test::ResponseType::kArray, "MGET returns an array");
   test::Require(mget.elements.size() == 3, "MGET returns one item per key");
   RequireBulk(mget.elements[0], "kept", "MGET returns first value");
   RequireNullBulk(mget.elements[1], "MGET missing element is null bulk");
@@ -303,7 +294,7 @@ CACHE_TEST(StringCommandsMatchRedis62CoreSemantics) {
 
   RequireSimpleString(Exec(dispatcher, engine, now_us, {"SET", "bad-int", "abc"}), "OK",
                       "SET stores non-integer string");
-  RequireType(Exec(dispatcher, engine, now_us, {"INCR", "bad-int"}), protocol::ResponseType::kError,
+  RequireType(Exec(dispatcher, engine, now_us, {"INCR", "bad-int"}), test::ResponseType::kError,
               "INCR rejects non-integer strings");
   RequireSimpleString(Exec(dispatcher, engine, now_us, {"SET", "bad-leading", " 11"}), "OK",
                       "SET stores leading-space integer string");
@@ -335,7 +326,7 @@ CACHE_TEST(HashCommandsMatchRedis62CoreSemantics) {
   RequireSimpleString(Exec(dispatcher, engine, now_us, {"HMSET", "h", "d", "5", "e", "6"}), "OK",
                       "HMSET returns OK");
   auto hmget = Exec(dispatcher, engine, now_us, {"HMGET", "h", "a", "missing", "d"});
-  RequireType(hmget, protocol::ResponseType::kArray, "HMGET returns an array");
+  RequireType(hmget, test::ResponseType::kArray, "HMGET returns an array");
   test::Require(hmget.elements.size() == 3, "HMGET returns one item per field");
   RequireBulk(hmget.elements[0], "3", "HMGET returns first field");
   RequireNullBulk(hmget.elements[1], "HMGET missing field is null bulk");
@@ -400,17 +391,17 @@ CACHE_TEST(SetCommandsMatchRedis62CoreSemantics) {
   RequireInteger(Exec(dispatcher, engine, now_us, {"SCARD", "s"}), 2, "SREM updates cardinality");
 
   auto random_one = Exec(dispatcher, engine, now_us, {"SRANDMEMBER", "s"});
-  RequireType(random_one, protocol::ResponseType::kBulkString,
+  RequireType(random_one, test::ResponseType::kBulkString,
               "SRANDMEMBER without count returns one bulk string");
   auto random_many = Exec(dispatcher, engine, now_us, {"SRANDMEMBER", "s", "3"});
-  RequireType(random_many, protocol::ResponseType::kArray, "SRANDMEMBER with count returns array");
+  RequireType(random_many, test::ResponseType::kArray, "SRANDMEMBER with count returns array");
   test::Require(random_many.elements.size() <= 2,
                 "positive SRANDMEMBER count does not exceed cardinality");
   RequireErrorContaining(
       Exec(dispatcher, engine, now_us, {"SRANDMEMBER", "s", "-9223372036854775808"}),
       "value is out of range", "SRANDMEMBER rejects minimum int64 count as out of range");
   auto popped = Exec(dispatcher, engine, now_us, {"SPOP", "s", "2"});
-  RequireType(popped, protocol::ResponseType::kArray, "SPOP with count returns array");
+  RequireType(popped, test::ResponseType::kArray, "SPOP with count returns array");
   test::Require(popped.elements.size() == 2, "SPOP removes requested members");
   RequireInteger(Exec(dispatcher, engine, now_us, {"SCARD", "s"}), 0,
                  "SPOP removes popped members");
@@ -488,7 +479,7 @@ CACHE_TEST(ZSetCommandsMatchRedis62CoreSemantics) {
   RequireBulk(Exec(dispatcher, engine, now_us, {"ZINCRBY", "z-inf", "1e308", "big"}), "inf",
               "ZINCRBY overflow produces +inf");
   RequireType(Exec(dispatcher, engine, now_us, {"ZINCRBY", "z-inf", "-inf", "hi"}),
-              protocol::ResponseType::kError, "ZINCRBY +inf + -inf rejects NaN");
+              test::ResponseType::kError, "ZINCRBY +inf + -inf rejects NaN");
   RequireArrayTexts(
       Exec(dispatcher, engine, now_us, {"ZRANGE", "z-inf", "(-inf", "(+inf", "BYSCORE"}), {"sub"},
       "ZRANGE exclusive inf bounds exclude +/-inf members");
@@ -506,7 +497,7 @@ CACHE_TEST(CommandDispatcherParsesAndExecutesRespArgs) {
   test::RequireEqual(get.text, "1", "dispatcher executes GET");
 
   std::vector<std::string_view> get_views = {"GET", "a"};
-  auto get_view = dispatcher.Execute(get_views, engine, now_us);
+  auto get_view = test::Exec(dispatcher, engine, now_us, get_views);
   test::RequireEqual(get_view.text, "1", "string_view overload executes GET");
 
   auto hset = Exec(dispatcher, engine, now_us, {"HSET", "h", "f", "v"});
@@ -532,18 +523,17 @@ CACHE_TEST(CommandDispatcherParsesAndExecutesRespArgs) {
   test::Require(del.integer == 1, "dispatcher executes DEL");
 
   auto wrong_arity = Exec(dispatcher, engine, now_us, {"GET"});
-  test::Require(wrong_arity.type == protocol::ResponseType::kError, "wrong arity returns error");
+  test::Require(wrong_arity.type == test::ResponseType::kError, "wrong arity returns error");
 
   auto invalid_score = Exec(dispatcher, engine, now_us, {"ZADD", "z", "nan", "m"});
-  test::Require(invalid_score.type == protocol::ResponseType::kError,
-                "invalid score returns error");
+  test::Require(invalid_score.type == test::ResponseType::kError, "invalid score returns error");
 
   auto invalid_integer = Exec(dispatcher, engine, now_us, {"EXPIRE", "a", "oops"});
-  test::Require(invalid_integer.type == protocol::ResponseType::kError,
+  test::Require(invalid_integer.type == test::ResponseType::kError,
                 "invalid integer returns error");
 
   auto unknown = Exec(dispatcher, engine, now_us, {"NOPE", "a"});
-  test::Require(unknown.type == protocol::ResponseType::kError, "unknown command returns error");
+  test::Require(unknown.type == test::ResponseType::kError, "unknown command returns error");
 }
 
 CACHE_TEST(CommandDispatcherClassifiesWriteCommands) {
@@ -619,19 +609,10 @@ CACHE_TEST(UnsupportedRedis62CommandsRemainUnregistered) {
         "ZREMRANGEBYLEX", "ZLEXCOUNT",      "ZRANGESTORE",  "ZUNIONSTORE",     "ZINTERSTORE",
         "ZDIFFSTORE",     "ZSCAN"}) {
     auto response = Exec(dispatcher, engine, now_us, {cmd, "k"});
-    RequireType(response, protocol::ResponseType::kError, "unsupported command returns error");
+    RequireType(response, test::ResponseType::kError, "unsupported command returns error");
     test::Require(response.text.find("ERR unknown command") == 0,
                   "unsupported command remains unregistered");
   }
-}
-
-CACHE_TEST(CommandDispatcherClassifiesReadAndWriteCommands) {
-  command::CommandDispatcher dispatcher;
-  test::Require(dispatcher.IsWriteCommand("SET"), "SET is write");
-  test::Require(dispatcher.IsWriteCommand("del"), "DEL is write");
-  test::Require(!dispatcher.IsWriteCommand("GET"), "GET is read");
-  test::Require(!dispatcher.IsWriteCommand("ttl"), "TTL is read");
-  test::Require(!dispatcher.IsWriteCommand("NO_SUCH_COMMAND"), "unknown command is not write");
 }
 
 CACHE_TEST(CollectionCommandsPreserveDuplicatesAndByteOrderAcrossPromotion) {
@@ -649,15 +630,15 @@ CACHE_TEST(CollectionCommandsPreserveDuplicatesAndByteOrderAcrossPromotion) {
   RequireInteger(run({"HSET", "h", "2", request_value, "10", "a", "10", "b"}), 1,
                  "promotion counts an overwritten field and a new field correctly");
   request_value.front() = 'x';
-  auto require_unordered = [](const protocol::Response& response,
+  auto require_unordered = [](const test::Response& response,
                               std::vector<std::string_view> expected, const char* label) {
-    test::Require(response.type == protocol::ResponseType::kArray &&
-                      response.elements.size() == expected.size(),
-                  label);
+    test::Require(
+        response.type == test::ResponseType::kArray && response.elements.size() == expected.size(),
+        label);
     std::vector<std::string_view> actual;
     actual.reserve(response.elements.size());
     for (const auto& elem : response.elements) {
-      test::Require(elem.type == protocol::ResponseType::kBulkString, label);
+      test::Require(elem.type == test::ResponseType::kBulkString, label);
       actual.push_back(elem.text);
     }
     std::sort(actual.begin(), actual.end());
@@ -750,28 +731,27 @@ CACHE_TEST(ZSetScientificNotationScoresDoNotTruncateExponentZero) {
   cache::CacheEngine engine;
   command::CommandDispatcher dispatcher;
   auto run = [&](std::initializer_list<std::string_view> args) {
-    return dispatcher.Execute(std::vector<std::string_view>(args), engine, 1000);
+    return test::Exec(dispatcher, engine, 1000, args);
   };
   RequireInteger(run({"ZADD", "zs", "1.5e20", "big", "1.5e-10", "small"}), 2,
                  "ZADD scientific scores");
   auto big = run({"ZSCORE", "zs", "big"});
-  test::Require(big.type == protocol::ResponseType::kBulkString && std::stod(big.text) == 1.5e20,
+  test::Require(big.type == test::ResponseType::kBulkString && std::stod(big.text) == 1.5e20,
                 "ZSCORE preserves 1.5e20");
   auto small = run({"ZSCORE", "zs", "small"});
-  test::Require(
-      small.type == protocol::ResponseType::kBulkString && std::stod(small.text) == 1.5e-10,
-      "ZSCORE preserves 1.5e-10");
+  test::Require(small.type == test::ResponseType::kBulkString && std::stod(small.text) == 1.5e-10,
+                "ZSCORE preserves 1.5e-10");
 }
 
 CACHE_TEST(SRandMemberRejectsHugeNegativeCountWithoutCrashing) {
   cache::CacheEngine engine;
   command::CommandDispatcher dispatcher;
   auto run = [&](std::initializer_list<std::string_view> args) {
-    return dispatcher.Execute(std::vector<std::string_view>(args), engine, 1000);
+    return test::Exec(dispatcher, engine, 1000, args);
   };
   RequireInteger(run({"SADD", "s", "a", "b"}), 2, "seed set");
   auto res = run({"SRANDMEMBER", "s", "-9223372036854775807"});
-  test::Require(res.type == protocol::ResponseType::kError,
+  test::Require(res.type == test::ResponseType::kError,
                 "huge negative SRANDMEMBER returns error instead of throwing");
 }
 
@@ -779,11 +759,11 @@ CACHE_TEST(SPopEmptyingSetLogsDelInsteadOfSrem) {
   cache::CacheEngine engine;
   command::CommandDispatcher dispatcher;
   auto run = [&](std::initializer_list<std::string_view> args) {
-    return dispatcher.Execute(std::vector<std::string_view>(args), engine, 1000);
+    return test::Exec(dispatcher, engine, 1000, args);
   };
   RequireInteger(run({"SADD", "s", "a", "b", "c"}), 3, "seed set");
   auto res = run({"SPOP", "s", "5"});
-  test::Require(res.type == protocol::ResponseType::kArray && res.elements.size() == 3,
+  test::Require(res.type == test::ResponseType::kArray && res.elements.size() == 3,
                 "SPOP pops all members");
   auto logs = engine.SlotForKey("s").CopyLogsAfter(1, 10);
   test::Require(logs.size() == 1 && logs[0].args == std::vector<std::string>{"DEL", "s"},
@@ -794,91 +774,111 @@ CACHE_TEST(ZRangeByLexRejectsWithScores) {
   cache::CacheEngine engine;
   command::CommandDispatcher dispatcher;
   auto run = [&](std::initializer_list<std::string_view> args) {
-    return dispatcher.Execute(std::vector<std::string_view>(args), engine, 1000);
+    return test::Exec(dispatcher, engine, 1000, args);
   };
   RequireInteger(run({"ZADD", "z", "0", "a", "0", "b"}), 2, "seed zset");
   auto res = run({"ZRANGE", "z", "-", "+", "BYLEX", "WITHSCORES"});
-  test::Require(res.type == protocol::ResponseType::kError,
+  test::Require(res.type == test::ResponseType::kError,
                 "ZRANGE BYLEX WITHSCORES returns syntax error");
 }
 
-CACHE_TEST(ExecuteDirectMatchesPackResponseAcrossHotCommands) {
-  cache::CacheEngine e1;
-  cache::CacheEngine e2;
+CACHE_TEST(DirectWireEncodingMatchesResp2AcrossHotCommands) {
+  cache::CacheEngine engine;
   command::CommandDispatcher dispatcher;
   constexpr std::uint64_t t0 = 2'000'000;
 
-  auto check = [&](std::initializer_list<std::string_view> raw, std::uint64_t now_us = t0) {
+  auto exec_wire = [&](std::initializer_list<std::string_view> raw, std::uint64_t now_us = t0) {
     const std::vector<std::string_view> args(raw);
-    std::string packed;
-    protocol::PackResponse(dispatcher.Execute(args, e1, now_us), &packed);
-    std::string direct;
-    dispatcher.ExecuteDirect(args, e2, now_us, &direct);
-    test::RequireEqual(direct, packed,
-                       std::string("direct matches packed for ") + std::string(args[0]));
+    std::string wire;
+    dispatcher.Execute(args, engine, now_us, &wire);
+    test::Require(!wire.empty(), std::string("non-empty RESP wire for ") + std::string(args[0]));
+    (void)test::DecodeResp(wire);
+    return wire;
   };
 
-  check({"SET", "k1", "value-longer-than-14-bytes"});
-  check({"SET", "k2", "10", "EX", "5"});
-  check({"GET", "k1"});
-  check({"GET", "missing"});
-  check({"INCR", "k2"});
-  check({"INCRBY", "k2", "7"});
-  check({"DECR", "k2"});
-  check({"DECRBY", "k2", "3"});
-  check({"HSET", "h1", "f1", "v1-long-payload-bytes", "f2", "42"});
-  check({"HGET", "h1", "f1"});
-  check({"HGET", "h1", "missing"});
-  check({"HGET", "k1", "f1"});
-  check({"HMGET", "h1", "f1", "missing", "f2"});
-  check({"HLEN", "h1"});
-  check({"HEXISTS", "h1", "f1"});
-  check({"HSTRLEN", "h1", "f1"});
-  check({"HINCRBY", "h1", "f2", "8"});
-  check({"HGETALL", "h1"});
-  check({"MGET", "k1", "missing", "h1", "k2"});
-  check({"MGET", "k1", "k2"}, t0 + 6'000'000);
-  check({"EXISTS", "k1", "missing", "h1", "k2"});
-  check({"SADD", "s1", "a", "b", "c"});
-  check({"SISMEMBER", "s1", "b"});
-  check({"SCARD", "s1"});
+  test::RequireEqual(exec_wire({"SET", "k1", "value-longer-than-14-bytes"}), "+OK\r\n",
+                     "SET wire reply");
+  test::RequireEqual(exec_wire({"SET", "k2", "10", "EX", "5"}), "+OK\r\n", "SET EX wire reply");
+  test::RequireEqual(exec_wire({"GET", "k1"}), "$26\r\nvalue-longer-than-14-bytes\r\n",
+                     "GET hit wire reply");
+  test::RequireEqual(exec_wire({"GET", "missing"}), "$-1\r\n", "GET miss wire reply");
+  test::RequireEqual(exec_wire({"INCR", "k2"}), ":11\r\n", "INCR wire reply");
+  test::RequireEqual(exec_wire({"INCRBY", "k2", "7"}), ":18\r\n", "INCRBY wire reply");
+  test::RequireEqual(exec_wire({"DECR", "k2"}), ":17\r\n", "DECR wire reply");
+  test::RequireEqual(exec_wire({"DECRBY", "k2", "3"}), ":14\r\n", "DECRBY wire reply");
+  test::RequireEqual(exec_wire({"HSET", "h1", "f1", "v1-long-payload-bytes", "f2", "42"}), ":2\r\n",
+                     "HSET wire reply");
+  test::RequireEqual(exec_wire({"HGET", "h1", "f1"}), "$21\r\nv1-long-payload-bytes\r\n",
+                     "HGET hit wire reply");
+  test::RequireEqual(exec_wire({"HGET", "h1", "missing"}), "$-1\r\n", "HGET miss wire reply");
+  test::Require(exec_wire({"HGET", "k1", "f1"}).rfind("-WRONGTYPE", 0) == 0,
+                "HGET wrongtype wire reply");
+  test::RequireEqual(exec_wire({"HMGET", "h1", "f1", "missing", "f2"}),
+                     "*3\r\n$21\r\nv1-long-payload-bytes\r\n$-1\r\n$2\r\n42\r\n",
+                     "HMGET wire reply");
+  test::RequireEqual(exec_wire({"HLEN", "h1"}), ":2\r\n", "HLEN wire reply");
+  test::RequireEqual(exec_wire({"HEXISTS", "h1", "f1"}), ":1\r\n", "HEXISTS wire reply");
+  test::RequireEqual(exec_wire({"HSTRLEN", "h1", "f1"}), ":21\r\n", "HSTRLEN wire reply");
+  test::RequireEqual(exec_wire({"HINCRBY", "h1", "f2", "8"}), ":50\r\n", "HINCRBY wire reply");
+  const auto hgetall = test::DecodeResp(exec_wire({"HGETALL", "h1"}));
+  test::Require(hgetall.type == test::ResponseType::kArray && hgetall.elements.size() == 4,
+                "HGETALL wire decodes 4 entries");
+  test::RequireEqual(exec_wire({"MGET", "k1", "missing", "h1", "k2"}),
+                     "*4\r\n$26\r\nvalue-longer-than-14-bytes\r\n$-1\r\n$-1\r\n$2\r\n14\r\n",
+                     "MGET wire reply");
+  test::RequireEqual(exec_wire({"MGET", "k1", "k2"}, t0 + 6'000'000),
+                     "*2\r\n$26\r\nvalue-longer-than-14-bytes\r\n$-1\r\n",
+                     "MGET expired wire reply");
+  test::RequireEqual(exec_wire({"EXISTS", "k1", "missing", "h1", "k2"}), ":3\r\n",
+                     "EXISTS wire reply");
+  test::RequireEqual(exec_wire({"SADD", "s1", "a", "b", "c"}), ":3\r\n", "SADD wire reply");
+  test::RequireEqual(exec_wire({"SISMEMBER", "s1", "b"}), ":1\r\n", "SISMEMBER wire reply");
+  test::RequireEqual(exec_wire({"SCARD", "s1"}), ":3\r\n", "SCARD wire reply");
   for (int i = 0; i < 100; ++i) {
     const std::string score = std::to_string(100.0 + (i % 25) * 0.5);
     const std::string member = "m:" + std::to_string(i);
-    check({"ZADD", "z1", score, member});
+    test::RequireEqual(exec_wire({"ZADD", "z1", score, member}), ":1\r\n", "ZADD seed wire reply");
   }
-  check({"ZADD", "z1", "100.5", "m:1"});
-  check({"ZSCORE", "z1", "m:1"});
-  check({"ZSCORE", "z1", "missing"});
-  check({"ZSCORE", "k1", "m:1"});
-  check({"ZCARD", "z1"});
-  check({"ZINCRBY", "z1", "2.25", "m:1"});
-  check({"ZRANGE", "z1", "0", "9", "WITHSCORES"});
-  check({"ZRANGE", "z1", "0", "9", "REV", "WITHSCORES"});
-  check({"ZRANGE", "z1", "5", "70", "WITHSCORES"});
-  check({"ZRANGE", "z1", "101", "105", "BYSCORE", "LIMIT", "1", "5", "WITHSCORES"});
-  check({"ZRANGE", "z1", "105", "101", "BYSCORE", "REV", "LIMIT", "0", "5", "WITHSCORES"});
-  check({"ZRANGE", "z1", "[m:1", "[m:3", "BYLEX", "LIMIT", "0", "5"});
-  check({"DEL", "k1", "missing"});
+  test::RequireEqual(exec_wire({"ZADD", "z1", "100.5", "m:1"}), ":0\r\n", "ZADD update wire reply");
+  test::RequireEqual(exec_wire({"ZSCORE", "z1", "m:1"}), "$5\r\n100.5\r\n",
+                     "ZSCORE hit wire reply");
+  test::RequireEqual(exec_wire({"ZSCORE", "z1", "missing"}), "$-1\r\n", "ZSCORE miss wire reply");
+  test::Require(exec_wire({"ZSCORE", "k1", "m:1"}).rfind("-WRONGTYPE", 0) == 0,
+                "ZSCORE wrongtype wire reply");
+  test::RequireEqual(exec_wire({"ZCARD", "z1"}), ":100\r\n", "ZCARD wire reply");
+  test::RequireEqual(exec_wire({"ZINCRBY", "z1", "2.25", "m:1"}), "$6\r\n102.75\r\n",
+                     "ZINCRBY wire reply");
+  test::Require(
+      test::DecodeResp(exec_wire({"ZRANGE", "z1", "0", "9", "WITHSCORES"})).elements.size() == 20,
+      "ZRANGE rank WITHSCORES wire decodes 20 entries");
+  test::Require(test::DecodeResp(exec_wire({"ZRANGE", "z1", "0", "9", "REV", "WITHSCORES"}))
+                        .elements.size() == 20,
+                "ZRANGE REV WITHSCORES wire decodes 20 entries");
+  test::Require(
+      test::DecodeResp(exec_wire({"ZRANGE", "z1", "5", "70", "WITHSCORES"})).elements.size() == 132,
+      "ZRANGE wide slice WITHSCORES wire decodes 132 entries");
+  test::Require(test::DecodeResp(exec_wire({"ZRANGE", "z1", "101", "105", "BYSCORE", "LIMIT", "1",
+                                            "5", "WITHSCORES"}))
+                        .elements.size() == 10,
+                "ZRANGE BYSCORE LIMIT WITHSCORES wire decodes 10 entries");
+  test::Require(test::DecodeResp(exec_wire({"ZRANGE", "z1", "105", "101", "BYSCORE", "REV", "LIMIT",
+                                            "0", "5", "WITHSCORES"}))
+                        .elements.size() == 10,
+                "ZRANGE BYSCORE REV LIMIT WITHSCORES wire decodes 10 entries");
+  test::Require(
+      test::DecodeResp(exec_wire({"ZRANGE", "z1", "[m:1", "[m:3", "BYLEX", "LIMIT", "0", "5"}))
+              .type == test::ResponseType::kArray,
+      "ZRANGE BYLEX wire decodes array");
+  test::RequireEqual(exec_wire({"DEL", "k1", "missing"}), ":1\r\n", "DEL wire reply");
 }
 
 CACHE_TEST(IndexedZSetMaintainsScoreBTreeParityAcrossChurnAndSnapshot) {
   cache::CacheEngine engine;
-  cache::CacheEngine engine_direct;
   command::CommandDispatcher dispatcher;
   constexpr std::uint64_t t0 = 5'000'000;
 
   auto run = [&](const std::vector<std::string>& owned) {
-    std::vector<std::string_view> views;
-    views.reserve(owned.size());
-    for (const auto& s : owned) views.push_back(s);
-    protocol::Response resp = dispatcher.Execute(views, engine, t0);
-    std::string packed;
-    protocol::PackResponse(resp, &packed);
-    std::string direct;
-    dispatcher.ExecuteDirect(views, engine_direct, t0, &direct);
-    test::RequireEqual(direct, packed, "ZSet direct reply matches packed");
-    return resp;
+    return test::Exec(dispatcher, engine, t0, owned);
   };
 
   std::map<std::string, double> oracle;
@@ -933,9 +933,9 @@ CACHE_TEST(IndexedZSetMaintainsScoreBTreeParityAcrossChurnAndSnapshot) {
     run(batch);
   }
 
-  auto require_vec = [](const protocol::Response& response,
+  auto require_vec = [](const test::Response& response,
                         const std::vector<std::string_view>& expected, std::string_view label) {
-    RequireType(response, protocol::ResponseType::kArray, label);
+    RequireType(response, test::ResponseType::kArray, label);
     test::Require(response.elements.size() == expected.size(), label);
     for (std::size_t i = 0; i < expected.size(); ++i) {
       RequireBulk(response.elements[i], expected[i], label);

@@ -1,4 +1,4 @@
-.PHONY: all init update update-jemalloc update-libco update-cpp_util clean status help configure build format lint test test-redis bench build-asan test-asan build-ubsan test-ubsan build-tsan test-tsan test-sanitizers spec-proof spec-chaos spec-fuzz spec-genmc spec-diff-redis
+.PHONY: all init update update-jemalloc update-libco update-cpp_util clean status help configure build format lint test test-redis build-asan test-asan build-ubsan test-ubsan build-tsan test-tsan test-sanitizers spec-proof spec-chaos spec-fuzz spec-genmc spec-diff-redis
 
 ASAN_OPTIONS ?= halt_on_error=1:abort_on_error=0:detect_stack_use_after_return=0
 UBSAN_OPTIONS ?= print_stacktrace=1:halt_on_error=1
@@ -68,9 +68,6 @@ test-tsan: build-tsan
 
 test-sanitizers: test-asan test-ubsan test-tsan
 
-bench: build
-	./bench/run_single_worker_qps.sh
-
 FUZZ_CXX ?= $(shell if [ -x /opt/homebrew/opt/llvm/bin/clang++ ]; then echo /opt/homebrew/opt/llvm/bin/clang++; else echo clang++; fi)
 FUZZ_TIME ?= 20
 
@@ -84,7 +81,7 @@ spec-chaos: configure
 spec-fuzz:
 	$(FUZZ_CXX) -std=c++17 -O1 -g -fno-omit-frame-pointer \
 		-fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all \
-		-Isrc -isystem thirdparty/cpp_util/redis/include \
+		-Isrc -Itests -isystem thirdparty/cpp_util/redis/include \
 		-isystem thirdparty/cpp_util/immutable_container/include \
 		-isystem thirdparty/cpp_util/conn_util/include \
 		tests/formal/fuzz_public_contracts.cpp \
@@ -139,5 +136,4 @@ help:
 	@echo "  make spec-fuzz"
 	@echo "  make spec-genmc"
 	@echo "  make spec-diff-redis"
-	@echo "  make bench"
 	@echo "  make clean"

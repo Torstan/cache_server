@@ -18,7 +18,6 @@ struct BinlogRecord {
 };
 
 std::size_t EstimateBinlogRecordBytes(const BinlogRecord& record);
-std::size_t EstimateBinlogViewsBytes(const std::string_view* args, std::size_t argc) noexcept;
 
 // Flat packed binlog buffer: stores serialized command arguments in a single
 // contiguous byte arena plus a compact metadata index, eliminating per-record
@@ -26,7 +25,6 @@ std::size_t EstimateBinlogViewsBytes(const std::string_view* args, std::size_t a
 class BinlogBuffer {
  public:
   void Append(const BinlogRecord& record);
-  void Append(BinlogRecord&& record) { Append(static_cast<const BinlogRecord&>(record)); }
   void AppendViews(std::uint64_t seq, std::uint64_t written_at_us, std::uint64_t deadline_us,
                    const std::string_view* args, std::size_t argc);
 

@@ -42,7 +42,6 @@
 #include "net/adaptive_coalescer.h"
 #endif
 #include "protocol/resp_codec.h"
-#include "protocol/response.h"
 #include "repl/master_replicator.h"
 #include "repl/repl_frame.h"
 #include "repl/slave_replicator.h"
@@ -131,7 +130,8 @@ bool AcceptMasterCommand(std::string_view name, std::size_t count) {
   return count <= kClientMaxArrayElements || common::EqualsIgnoreCaseAscii(name, "CACHE.REPL");
 }
 
-bool WriteAllBlockingPoll(int fd, std::string_view bytes) {
+template <typename WaitWritableFn>
+bool WriteAllWith(int fd, std::string_view bytes, WaitWritableFn&& wait_writable) {
   std::size_t written = 0;
   int timeouts = 0;
   while (written < bytes.size()) {
@@ -143,10 +143,8 @@ bool WriteAllBlockingPoll(int fd, std::string_view bytes) {
     }
     if (ret < 0 && errno == EINTR) continue;
     if (ret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-      struct pollfd pfd{};
-      pfd.fd = fd;
-      pfd.events = POLLOUT;
-      const int prc = ::poll(&pfd, 1, 1000);
+      short revents = 0;
+      const int prc = wait_writable(&revents);
       if (prc < 0) {
         if (errno == EINTR) continue;
         return false;
@@ -155,15 +153,27 @@ bool WriteAllBlockingPoll(int fd, std::string_view bytes) {
         if (++timeouts >= kWritePollMaxTimeouts) return false;
         continue;
       }
-      if ((static_cast<unsigned short>(pfd.revents) &
-           static_cast<unsigned short>(POLLERR | POLLHUP | POLLNVAL)) != 0) {
-        return false;
-      }
+      if (revents != 0) return false;
       continue;
     }
     return false;
   }
   return true;
+}
+
+bool WriteAllBlockingPoll(int fd, std::string_view bytes) {
+  return WriteAllWith(fd, bytes, [fd](short* fatal_revents) {
+    struct pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLOUT;
+    const int prc = ::poll(&pfd, 1, 1000);
+    if (prc > 0) {
+      *fatal_revents =
+          static_cast<short>(static_cast<unsigned short>(pfd.revents) &
+                             static_cast<unsigned short>(POLLERR | POLLHUP | POLLNVAL));
+    }
+    return prc;
+  });
 }
 
 // Dedicated off-worker replication handler so MasterReplicator::Poll() and
@@ -244,7 +254,13 @@ class Worker {
         dispatcher_(dispatcher),
         slave_replicator_(slave_replicator),
         master_replicator_(master_replicator),
-        repl_worker_(repl_worker) {}
+        repl_worker_(repl_worker)
+#if defined(__APPLE__)
+        ,
+        coalesce_enabled_(config != nullptr && config->enable_coalesce && config->worker_count > 1)
+#endif
+  {
+  }
 
   bool Valid() const { return fd_notifier_.valid(); }
 
@@ -283,7 +299,7 @@ class Worker {
 
     ThreadWorker worker(worker_id_);
 #if defined(__APPLE__)
-    if (config_ != nullptr && config_->enable_coalesce && config_->worker_count > 1) {
+    if (coalesce_enabled_) {
       worker.run_loop(false);
       co::co_eventloop(&Worker::OnLoopTick, this);
       return;
@@ -296,8 +312,12 @@ class Worker {
 #if defined(__APPLE__)
   struct ActiveConnectionGuard {
     std::size_t* counter;
-    explicit ActiveConnectionGuard(std::size_t* c) : counter(c) { ++(*counter); }
-    ~ActiveConnectionGuard() { --(*counter); }
+    explicit ActiveConnectionGuard(std::size_t* c) : counter(c) {
+      if (counter != nullptr) ++(*counter);
+    }
+    ~ActiveConnectionGuard() {
+      if (counter != nullptr) --(*counter);
+    }
     ActiveConnectionGuard(const ActiveConnectionGuard&) = delete;
     ActiveConnectionGuard& operator=(const ActiveConnectionGuard&) = delete;
   };
@@ -358,36 +378,15 @@ class Worker {
   }
 
   static bool WriteAll(int fd, FdWatcher* watcher, std::string_view bytes) {
-    std::size_t written = 0;
-    int timeouts = 0;
-    while (written < bytes.size()) {
-      const ssize_t ret = RawWrite(fd, bytes.data() + written, bytes.size() - written);
-      if (ret > 0) {
-        written += static_cast<std::size_t>(ret);
-        timeouts = 0;
-        continue;
+    return WriteAllWith(fd, bytes, [fd, watcher](short* fatal_revents) {
+      short revents = 0;
+      const int prc = watcher->waitWrite(fd, 1000, &revents);
+      if (prc > 0) {
+        *fatal_revents = static_cast<short>(static_cast<unsigned short>(revents) &
+                                            static_cast<unsigned short>(POLLERR | POLLNVAL));
       }
-      if (ret < 0 && errno == EINTR) continue;
-      if (ret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-        short revents = 0;
-        const int prc = watcher->waitWrite(fd, 1000, &revents);
-        if (prc < 0) {
-          if (errno == EINTR) continue;
-          return false;
-        }
-        if (prc == 0) {
-          if (++timeouts >= kWritePollMaxTimeouts) return false;
-          continue;
-        }
-        if ((static_cast<unsigned short>(revents) &
-             static_cast<unsigned short>(POLLERR | POLLNVAL)) != 0) {
-          return false;
-        }
-        continue;
-      }
-      return false;
-    }
-    return true;
+      return prc;
+    });
   }
 
   static void TrimScratch(std::vector<std::string_view>* args, std::string* out) {
@@ -437,7 +436,7 @@ class Worker {
         if (fast.kind == protocol::FastCommandKind::kGet) {
           flush_ok_runs();
 #if defined(__APPLE__)
-          ++tick_commands_;
+          if (coalesce_enabled_) ++tick_commands_;
 #endif
           get_keys[get_count++] = fast.key;
           if (get_count == kMaxFastGetBatch) flush_gets();
@@ -446,7 +445,7 @@ class Worker {
         if (fast.kind == protocol::FastCommandKind::kSet) {
           flush_gets();
 #if defined(__APPLE__)
-          ++tick_commands_;
+          if (coalesce_enabled_) ++tick_commands_;
 #endif
           engine_->SetPlainString(fast.key, fast.value, batch_now_us);
           ++pending_ok_runs;
@@ -455,10 +454,10 @@ class Worker {
 
         flush_gets();
         flush_ok_runs();
-        if (!codec->NextCommandViewsFn(args, accept)) break;
+        if (!codec->NextCommandViews(args, accept)) break;
         if (args->empty()) continue;
 #if defined(__APPLE__)
-        ++tick_commands_;
+        if (coalesce_enabled_) ++tick_commands_;
 #endif
         if (repl_master && IsCacheReplCommand(*args)) {
           auto frame = repl::DecodeFrame(*args);
@@ -474,20 +473,19 @@ class Worker {
           repl_worker_->Enqueue(repl_fd, std::move(*frame), std::move(pending));
           return false;
         }
-        dispatcher_->ExecuteDirect(*args, *engine_, batch_now_us, out);
+        dispatcher_->Execute(*args, *engine_, batch_now_us, out);
       }
       flush_gets();
       flush_ok_runs();
     } else {
       const std::uint64_t batch_now_us = common::NowMicros();
-      while (codec->NextCommandViewsFn(args, accept)) {
+      while (codec->NextCommandViews(args, accept)) {
         if (args->empty()) continue;
 #if defined(__APPLE__)
-        ++tick_commands_;
+        if (coalesce_enabled_) ++tick_commands_;
 #endif
         if (slave_replicator_ != nullptr) {
-          slave_replicator_->ExecuteReadViewsDirect(*args, batch_now_us, config_->replica_reads,
-                                                    out);
+          slave_replicator_->ExecuteReadViews(*args, batch_now_us, config_->replica_reads, out);
         } else {
           protocol::AppendErrorFast("TRYAGAIN replica is unavailable", out);
         }
@@ -497,7 +495,7 @@ class Worker {
       codec->Compact();
       return true;
     }
-    protocol::PackResponse(protocol::Response::Error("ERR " + codec->ProtocolError()), out);
+    protocol::AppendErrorFast("ERR " + codec->ProtocolError(), out);
     WriteAll(task->fd, watcher, *out);
     return false;
   }
@@ -520,7 +518,7 @@ class Worker {
           repl_listener ? kReplicationMaxArrayElements : kClientMaxArrayElements);
       FdWatcher watcher;
 #if defined(__APPLE__)
-      ActiveConnectionGuard active_guard(&active_connections_);
+      ActiveConnectionGuard active_guard(coalesce_enabled_ ? &active_connections_ : nullptr);
 #endif
       bool wait_before_read = false;
       for (;;) {
@@ -538,7 +536,7 @@ class Worker {
         std::size_t read_cap = 0;
         if (!codec.PrepareReadBuffer(kReadChunkBytes, &read_ptr, &read_cap)) {
           out.clear();
-          protocol::PackResponse(protocol::Response::Error("ERR " + codec.ProtocolError()), &out);
+          protocol::AppendErrorFast("ERR " + codec.ProtocolError(), &out);
           WriteAll(task->fd, &watcher, out);
           CloseTask(task, &watcher);
           break;
@@ -546,7 +544,7 @@ class Worker {
         const ssize_t ret = RawRead(task->fd, read_ptr, read_cap);
         if (ret > 0) {
 #if defined(__APPLE__)
-          ++tick_io_events_;
+          if (coalesce_enabled_) ++tick_io_events_;
 #endif
           const bool filled = static_cast<std::size_t>(ret) == read_cap;
           codec.CommitReadBytes(static_cast<std::size_t>(ret));
@@ -636,6 +634,7 @@ class Worker {
   repl::MasterReplicator* master_replicator_;
   ReplicationWorker* repl_worker_;
 #if defined(__APPLE__)
+  bool coalesce_enabled_ = false;
   std::size_t active_connections_ = 0;
   std::uint32_t tick_io_events_ = 0;
   std::uint32_t tick_commands_ = 0;

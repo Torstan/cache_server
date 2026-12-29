@@ -26,7 +26,7 @@ cache::ObjectMap MapWithValues() {
   map = map.Set(cache::PackedString("set"), cache::RedisObject::MakeSet(set));
 
   cache::ZSetValue zset;
-  zset = zset.Set(cache::PackedString("zmember"), 1.5);
+  zset = zset.SetView("zmember", 1.5);
   map = map.Set(cache::PackedString("zset"), cache::RedisObject::MakeZSet(zset));
   return map;
 }
@@ -54,7 +54,7 @@ CACHE_TEST(SnapshotCodecRoundTripsAllObjectTypes) {
 
   const cache::RedisObject* zset = decoded->Find(cache::PackedString("zset"));
   test::Require(zset != nullptr, "zset key decoded");
-  const double* score = zset->ZSet()->Find(cache::PackedString("zmember"));
+  const double* score = zset->ZSet()->FindAs("zmember");
   test::Require(score != nullptr && *score == 1.5, "zset score decoded");
 }
 
@@ -154,18 +154,18 @@ CACHE_TEST(SnapshotV1CanonicalizesUnsortedDuplicateCollectionsAtEitherSize) {
 
 CACHE_TEST(SnapshotPreservesScientificNotationZSetScores) {
   cache::ZSetValue zset;
-  zset = zset.Set("big", 1.5e20);
-  zset = zset.Set("small", 1.5e-10);
-  zset = zset.Set("huge", 1.25e100);
+  zset = zset.SetView("big", 1.5e20);
+  zset = zset.SetView("small", 1.5e-10);
+  zset = zset.SetView("huge", 1.25e100);
   cache::ObjectMap map;
   map = map.Set("z", cache::RedisObject::MakeZSet(zset));
   const auto decoded = repl::DecodeSnapshotPayload(repl::EncodeSnapshotPayload(map));
   test::Require(decoded.has_value(), "scientific scores decode");
   const auto* obj = decoded->Find("z");
   test::Require(obj != nullptr && obj->ZSet() != nullptr, "zset present");
-  test::Require(*obj->ZSet()->Find("big") == 1.5e20, "1.5e20 preserved");
-  test::Require(*obj->ZSet()->Find("small") == 1.5e-10, "1.5e-10 preserved");
-  test::Require(*obj->ZSet()->Find("huge") == 1.25e100, "1.25e100 preserved");
+  test::Require(*obj->ZSet()->FindAs("big") == 1.5e20, "1.5e20 preserved");
+  test::Require(*obj->ZSet()->FindAs("small") == 1.5e-10, "1.5e-10 preserved");
+  test::Require(*obj->ZSet()->FindAs("huge") == 1.25e100, "1.25e100 preserved");
 }
 
 CACHE_TEST(SnapshotCodecDecodesMoreThanOneMillionElements) {

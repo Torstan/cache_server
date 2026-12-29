@@ -9,13 +9,19 @@ namespace {
 constexpr std::uint64_t kMicrosPerSecond = 1'000'000ULL;
 constexpr std::uint64_t kMicrosPerMillisecond = 1000ULL;
 
-protocol::Response RemainingTtl(const cache::CacheEngine& engine, std::string_view key,
-                                std::uint64_t now_us, std::uint64_t unit_us) {
+void RemainingTtl(const cache::CacheEngine& engine, std::string_view key, std::uint64_t now_us,
+                  std::uint64_t unit_us, std::string* out) {
   const auto meta = engine.LookupMeta(key, now_us);
-  if (!meta.exists) return protocol::Response::Integer(-2);
-  if (meta.deadline_us == 0) return protocol::Response::Integer(-1);
-  return protocol::Response::Integer(
-      static_cast<std::int64_t>((meta.deadline_us - now_us) / unit_us));
+  if (!meta.exists) {
+    protocol::AppendIntegerFast(-2, out);
+    return;
+  }
+  if (meta.deadline_us == 0) {
+    protocol::AppendIntegerFast(-1, out);
+    return;
+  }
+  protocol::AppendIntegerFast(static_cast<std::int64_t>((meta.deadline_us - now_us) / unit_us),
+                              out);
 }
 
 const char* TypeName(cache::RedisObjectType type) {
@@ -34,38 +40,24 @@ const char* TypeName(cache::RedisObjectType type) {
 
 }  // namespace
 
-protocol::Response ExecExists(CommandArgsView args, cache::CacheEngine& engine,
-                              std::uint64_t now_us) {
-  return protocol::Response::Integer(
-      engine.CountLiveKeys(args.data() + 1, args.size() - 1, now_us));
-}
-
-void ExecExistsDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
-                      std::string* out) {
+void ExecExists(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                std::string* out) {
   protocol::AppendIntegerFast(engine.CountLiveKeys(args.data() + 1, args.size() - 1, now_us), out);
 }
 
-protocol::Response ExecType(CommandArgsView args, cache::CacheEngine& engine,
-                            std::uint64_t now_us) {
+void ExecType(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+              std::string* out) {
   const auto meta = engine.LookupMeta(args[1], now_us);
-  return protocol::Response::SimpleString(meta.exists ? TypeName(meta.type) : "none");
+  protocol::AppendSimpleStringFast(meta.exists ? TypeName(meta.type) : "none", out);
 }
 
-protocol::Response ExecPTtl(CommandArgsView args, cache::CacheEngine& engine,
-                            std::uint64_t now_us) {
-  return RemainingTtl(engine, args[1], now_us, kMicrosPerMillisecond);
+void ExecPTtl(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+              std::string* out) {
+  RemainingTtl(engine, args[1], now_us, kMicrosPerMillisecond, out);
 }
 
-protocol::Response ExecDel(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us) {
-  std::int64_t deleted = 0;
-  for (std::size_t i = 1; i < args.size(); ++i) {
-    if (engine.Del(args[i], now_us).changed) ++deleted;
-  }
-  return protocol::Response::Integer(deleted);
-}
-
-void ExecDelDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
-                   std::string* out) {
+void ExecDel(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+             std::string* out) {
   std::int64_t deleted = 0;
   for (std::size_t i = 1; i < args.size(); ++i) {
     if (engine.Del(args[i], now_us).changed) ++deleted;
@@ -73,17 +65,19 @@ void ExecDelDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64
   protocol::AppendIntegerFast(deleted, out);
 }
 
-protocol::Response ExecExpire(CommandArgsView args, cache::CacheEngine& engine,
-                              std::uint64_t now_us) {
+void ExecExpire(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                std::string* out) {
   std::int64_t seconds = 0;
   if (!common::ParseInt64(args[2], &seconds)) {
-    return protocol::Response::Error(kIntegerError);
+    protocol::AppendErrorFast(kIntegerError, out);
+    return;
   }
-  return protocol::Response::Integer(engine.Expire(args[1], seconds, now_us) ? 1 : 0);
+  protocol::AppendIntegerFast(engine.Expire(args[1], seconds, now_us) ? 1 : 0, out);
 }
 
-protocol::Response ExecTtl(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us) {
-  return RemainingTtl(engine, args[1], now_us, kMicrosPerSecond);
+void ExecTtl(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+             std::string* out) {
+  RemainingTtl(engine, args[1], now_us, kMicrosPerSecond, out);
 }
 
 }  // namespace command

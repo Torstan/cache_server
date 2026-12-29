@@ -173,7 +173,7 @@
             <path class="arrow" d="M336 175v48"/>
             <text class="edge" x="348" y="207">已解码参数</text>
             <path class="return" d="M203 223v-48"/>
-            <text class="edge technical" x="214" y="207">Response</text>
+            <text class="edge" x="214" y="207">直写 RESP2</text>
             <path class="arrow" d="M336 282v61"/>
             <text class="edge" x="350" y="316">按键或槽读写</text>
 
@@ -244,8 +244,8 @@
           <ol class="flow">
             <li><strong>接收连接</strong><small><code>AcceptRoutine</code> 接收连接，设置非阻塞与 <code>TCP_NODELAY</code>（Linux 可配 <code>TCP_QUICKACK</code>/<code>SO_BUSY_POLL</code>），经 <code>FdNotifier</code> 轮询唤醒工作线程。</small></li>
             <li><strong>分配协程</strong><small>工作线程预热 64 KiB 协程池并优先复用空闲 <code>ConnectionRoutine</code>，打满时由结束连接直接接手排队 fd；<code>CACHE.REPL HELLO</code> 在 <code>detach</code> 后转交独立 <code>ReplicationWorker</code>。</small></li>
-            <li><strong>拆出命令</strong><small><code>RawRead</code> 零拷贝直读入 <code>RespCodec</code>，固定形态 <code>GET</code>/纯 <code>SET</code> 走内联快路径，其余经零分配函数指针 <code>NextCommandViewsFn</code> 拆出视图数组。</small></li>
-            <li class="active"><strong>执行并直写响应</strong><small>主节点连续 <code>GET</code> 聚批走无锁 EBR 预取 <code>GetBatchVisit</code>，纯 <code>SET</code> 直达 <code>SetPlainString</code>，26 条热命令走 <code>ExecuteDirect</code> 零 <code>Response</code> 树直写输出缓冲。</small></li>
+            <li><strong>拆出命令</strong><small><code>RawRead</code> 零拷贝直读入 <code>RespCodec</code>，固定形态 <code>GET</code>/纯 <code>SET</code> 走内联快路径，其余经零分配函数指针 <code>NextCommandViews</code> 拆出视图数组。</small></li>
+            <li class="active"><strong>执行并直写响应</strong><small>主节点连续 <code>GET</code> 聚批走无锁 EBR 预取 <code>GetBatchVisit</code>，纯 <code>SET</code> 直达 <code>SetPlainString</code>，全部 47 条命令经 <code>Execute</code> 零拷贝直写输出缓冲。</small></li>
             <li><strong>回写字节</strong><small>快速编码原语与栈缓冲数字/浮点格式化直接写入复用输出缓冲（连续 <code>SET</code> 合并批量 <code>+OK\r\n</code>），<code>WriteAll</code> 沿同一连接回写。</small></li>
           </ol>
         </div>
@@ -267,7 +267,6 @@
         <a href="src/command/command_dispatcher.cpp">命令分派</a>
         <a href="src/command/scan_cmd.cpp">SCAN 游标</a>
         <a href="src/repl/slave_replicator.cpp">副本读检查</a>
-        <a href="tests/integration_resp_test.cpp">RESP 集成用例</a>
         <a href="tests/server_io_test.py">网络 I/O 回归用例</a>
         <a href="DECISIONS.md#d002-网络层改用持久-fdwatcher去-hook-原始读写fdnotifier-与零拷贝-resp-视图路径">D002 网络与协议热路径决策</a>
       </p>
@@ -479,7 +478,7 @@
       <div class="notes">
         <div>
           <h3>读写锁隔离副本应用与并发读</h3>
-          <p><code>SlaveReplicator</code> 使用 <code>std::shared_mutex</code>：副本客户端只读请求共享加锁并直写响应（<code>ExecuteReadViewsDirect</code>），复制帧应用独占加锁并忽略已应用的增量序号。解码槽快照时，从有序且无重复的 RESP 条目直接构建集合。无序或重复输入按成员排序，同一成员取最后一个值。快照保留尚未物理删除的过期对象，后续日志按主节点写入时刻重放并恢复原绝对截止时刻，副本读按本地当前时刻过滤。</p>
+          <p><code>SlaveReplicator</code> 使用 <code>std::shared_mutex</code>：副本客户端只读请求共享加锁并直写响应（<code>ExecuteReadViews</code>），复制帧应用独占加锁并忽略已应用的增量序号。解码槽快照时，从有序且无重复的 RESP 条目直接构建集合。无序或重复输入按成员排序，同一成员取最后一个值。快照保留尚未物理删除的过期对象，后续日志按主节点写入时刻重放并恢复原绝对截止时刻，副本读按本地当前时刻过滤。</p>
         </div>
         <div>
           <h3>保留窗口与链路中断</h3>

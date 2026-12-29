@@ -1,12 +1,10 @@
 #pragma once
 
-#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
-#include "protocol/response.h"
 #include "redis/resp.h"
 
 namespace protocol {
@@ -26,11 +24,9 @@ struct FastCommand {
 };
 
 // Unpacks one top-level RESP array of bulk strings into zero-copy views backed
-// by `input`. Optional `accept` runs once the first element arrives, before
-// sizing `out` to the full array.
-BulkArrayResult UnpackBulkArray(
-    std::string_view input, std::vector<std::string_view>* out, redis::RespLimits limits,
-    const std::function<bool(std::string_view, std::size_t)>& accept = {});
+// by `input`.
+BulkArrayResult UnpackBulkArray(std::string_view input, std::vector<std::string_view>* out,
+                                redis::RespLimits limits);
 
 class RespCodec {
  public:
@@ -59,11 +55,10 @@ class RespCodec {
   // NextCommandViews() with identical error semantics.
   FastCommand TryNextFastCommand();
   // Parses one command into zero-copy views backed by the codec's internal stream.
+  // Optional `accept` runs once the first element arrives, before sizing `args_out`.
   // Views remain valid until the next AppendBytes(), PrepareReadBuffer(),
   // or Compact() call.
-  bool NextCommandViews(std::vector<std::string_view>* args_out,
-                        const std::function<bool(std::string_view, std::size_t)>& accept = {});
-  bool NextCommandViewsFn(std::vector<std::string_view>* args_out, AcceptFn accept = nullptr);
+  bool NextCommandViews(std::vector<std::string_view>* args_out, AcceptFn accept = nullptr);
   void Compact();
   bool HasProtocolError() const { return protocol_error_; }
   const std::string& ProtocolError() const { return protocol_error_text_; }
@@ -90,6 +85,5 @@ void AppendBulkStringFast(std::string_view value, std::string* out);
 void AppendNullBulkFast(std::string* out);
 void AppendErrorFast(std::string_view value, std::string* out);
 void AppendOkRun(std::size_t count, std::string* out);
-void PackResponse(const Response& response, std::string* out);
 
 }  // namespace protocol

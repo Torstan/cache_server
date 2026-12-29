@@ -35,12 +35,6 @@ void HashSlot::Bind(std::atomic<const SlotRoot*>* external_root, EbrDomain* ebr,
   any_expiring_ = any_expiring;
 }
 
-ObjectMap HashSlot::SnapshotMap() const {
-  EbrGuard guard(Domain());
-  const SlotRoot* root = root_ptr_->load(std::memory_order_acquire);
-  return compact_slot::ToObjectMap(root);
-}
-
 void HashSlot::PublishRootUnlocked(const SlotRoot* next_root) {
   const SlotRoot* old_root = root_ptr_->load(std::memory_order_relaxed);
   root_ptr_->store(next_root, std::memory_order_seq_cst);
@@ -87,6 +81,14 @@ void HashSlot::RefreshMinDeadlineUnlocked() noexcept {
   min_deadline_us_.store(min_dl, std::memory_order_release);
 }
 
+std::uint64_t HashSlot::FinalizeCommitUnlocked(UniqueSlotRoot next_root, std::uint64_t next_seq,
+                                               std::uint64_t deadline_us) {
+  RecordDeadlineUnlocked(deadline_us);
+  slot_seq_ = next_seq;
+  PublishRootUnlocked(next_root.release());
+  return next_seq;
+}
+
 std::uint64_t HashSlot::CommitRootUnlocked(UniqueSlotRoot next_root, std::uint64_t next_seq,
                                            BinlogRecord record, std::uint64_t now_us,
                                            std::uint64_t deadline_us) {
@@ -94,13 +96,10 @@ std::uint64_t HashSlot::CommitRootUnlocked(UniqueSlotRoot next_root, std::uint64
     record.seq = next_seq;
     record.written_at_us = now_us;
     record.deadline_us = deadline_us;
-    binlog_buffer_.Append(std::move(record));
+    binlog_buffer_.Append(record);
     retained_log_bytes_.store(binlog_buffer_.RetainedBytes(), std::memory_order_release);
   }
-  RecordDeadlineUnlocked(deadline_us);
-  slot_seq_ = next_seq;
-  PublishRootUnlocked(next_root.release());
-  return next_seq;
+  return FinalizeCommitUnlocked(std::move(next_root), next_seq, deadline_us);
 }
 
 std::uint64_t HashSlot::CommitRootWithViewsUnlocked(UniqueSlotRoot next_root,
@@ -112,10 +111,7 @@ std::uint64_t HashSlot::CommitRootWithViewsUnlocked(UniqueSlotRoot next_root,
     binlog_buffer_.AppendViews(next_seq, now_us, deadline_us, log_views, argc);
     retained_log_bytes_.store(binlog_buffer_.RetainedBytes(), std::memory_order_release);
   }
-  RecordDeadlineUnlocked(deadline_us);
-  slot_seq_ = next_seq;
-  PublishRootUnlocked(next_root.release());
-  return next_seq;
+  return FinalizeCommitUnlocked(std::move(next_root), next_seq, deadline_us);
 }
 
 WriteResult HashSlot::SetPlainString(std::string_view key, std::string_view value,
@@ -127,14 +123,8 @@ WriteResult HashSlot::SetPlainString(std::string_view key, std::string_view valu
   UniqueSlotRoot next_root;
 
   if (current == nullptr || current->IsCompact()) {
-    if (current != nullptr) {
-      const std::size_t idx = compact_slot::FindIndex(current, key, fp);
-      if (idx != compact_slot::kNotFoundIdx) {
-        const std::uint64_t dl =
-            current->HasDeadlines() ? compact_slot::Deadlines(current)[idx] : 0;
-        had_existing = (dl == 0 || now_us < dl);
-      }
-    }
+    had_existing = current != nullptr && compact_slot::FindLiveIndex(current, key, fp, now_us) !=
+                                             compact_slot::kNotFoundIdx;
     next_root.reset(compact_slot::TryUpsert(current, next_seq, key, value, 0, fp));
     if (next_root == nullptr) {
       ObjectMap promoted =
@@ -155,14 +145,6 @@ WriteResult HashSlot::SetPlainString(std::string_view key, std::string_view valu
   return WriteResult{true, !had_existing, seq};
 }
 
-void HashSlot::ForEachLiveObject(
-    std::uint64_t now_us,
-    const std::function<void(const PackedString&, const RedisObject&)>& visitor) const {
-  SnapshotMap().ForEach([&](const PackedString& key, const RedisObject& object) {
-    if (!object.IsExpired(now_us)) visitor(key, object);
-  });
-}
-
 WriteResult HashSlot::Del(std::string_view key, std::uint64_t now_us) {
   std::lock_guard<std::mutex> write_lock(write_mutex_);
   const SlotRoot* current = root_ptr_->load(std::memory_order_relaxed);
@@ -172,12 +154,8 @@ WriteResult HashSlot::Del(std::string_view key, std::uint64_t now_us) {
   UniqueSlotRoot next_root;
   if (current->IsCompact()) {
     const std::uint8_t fp = compact_slot::FingerprintForKey(key);
-    const std::size_t idx = compact_slot::FindIndex(current, key, fp);
+    const std::size_t idx = compact_slot::FindLiveIndex(current, key, fp, now_us);
     if (idx == compact_slot::kNotFoundIdx) return WriteResult{false, false, slot_seq_};
-    if (current->HasDeadlines()) {
-      const std::uint64_t dl = compact_slot::Deadlines(current)[idx];
-      if (dl != 0 && now_us >= dl) return WriteResult{false, false, slot_seq_};
-    }
     next_root.reset(compact_slot::EraseAt(current, next_seq, idx));
   } else {
     const auto* tree = static_cast<const TreeSlotRoot*>(current);

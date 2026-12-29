@@ -9,48 +9,35 @@
 #include "cache/cache_engine.h"
 #include "command/command_dispatcher.h"
 #include "common/hash.h"
-#include "protocol/response.h"
+#include "resp_test_utils.h"
 #include "test_harness.h"
 
 namespace {
 
-protocol::Response Exec(command::CommandDispatcher& dispatcher, cache::CacheEngine& engine,
-                        std::uint64_t now_us, std::initializer_list<std::string_view> args) {
-  std::vector<std::string> owned;
-  owned.reserve(args.size());
-  for (std::string_view arg : args) {
-    owned.emplace_back(arg);
-  }
-  return dispatcher.Execute(owned, engine, now_us);
+using test::Exec;
+
+void RequireArray(const test::Response& response, std::string_view message) {
+  test::Require(response.type == test::ResponseType::kArray, message);
 }
 
-protocol::Response Exec(command::CommandDispatcher& dispatcher, cache::CacheEngine& engine,
-                        std::uint64_t now_us, const std::vector<std::string>& args) {
-  return dispatcher.Execute(args, engine, now_us);
-}
-
-void RequireArray(const protocol::Response& response, std::string_view message) {
-  test::Require(response.type == protocol::ResponseType::kArray, message);
-}
-
-std::vector<std::string> ScanKeys(const protocol::Response& response) {
+std::vector<std::string> ScanKeys(const test::Response& response) {
   RequireArray(response, "SCAN returns array");
   test::Require(response.elements.size() == 2, "SCAN returns cursor and keys");
-  test::Require(response.elements[0].type == protocol::ResponseType::kBulkString,
+  test::Require(response.elements[0].type == test::ResponseType::kBulkString,
                 "SCAN cursor is bulk string");
   RequireArray(response.elements[1], "SCAN keys are array");
   std::vector<std::string> keys;
-  for (const protocol::Response& key : response.elements[1].elements) {
-    test::Require(key.type == protocol::ResponseType::kBulkString, "SCAN key is bulk string");
+  for (const test::Response& key : response.elements[1].elements) {
+    test::Require(key.type == test::ResponseType::kBulkString, "SCAN key is bulk string");
     keys.push_back(key.text);
   }
   return keys;
 }
 
-std::string ScanCursor(const protocol::Response& response) {
+std::string ScanCursor(const test::Response& response) {
   RequireArray(response, "SCAN returns array");
   test::Require(response.elements.size() == 2, "SCAN returns two elements");
-  test::Require(response.elements[0].type == protocol::ResponseType::kBulkString,
+  test::Require(response.elements[0].type == test::ResponseType::kBulkString,
                 "SCAN cursor is bulk string");
   return response.elements[0].text;
 }
@@ -59,9 +46,9 @@ bool Contains(const std::vector<std::string>& values, std::string_view value) {
   return std::find(values.begin(), values.end(), value) != values.end();
 }
 
-void RequireErrorText(const protocol::Response& response, std::string_view expected,
+void RequireErrorText(const test::Response& response, std::string_view expected,
                       std::string_view message) {
-  test::Require(response.type == protocol::ResponseType::kError, message);
+  test::Require(response.type == test::ResponseType::kError, message);
   test::RequireEqual(response.text, expected, message);
 }
 
@@ -177,19 +164,19 @@ CACHE_TEST(ScanSkipsExpiredKeysAndRejectsInvalidSyntax) {
   test::Require(Contains(keys, "live"), "SCAN includes live key");
   test::Require(!Contains(keys, "expired"), "SCAN skips expired key");
 
-  test::Require(Exec(dispatcher, engine, now_us, {"SCAN"}).type == protocol::ResponseType::kError,
+  test::Require(Exec(dispatcher, engine, now_us, {"SCAN"}).type == test::ResponseType::kError,
                 "SCAN requires cursor");
   RequireErrorText(Exec(dispatcher, engine, now_us, {"SCAN", "bad"}),
                    "ERR value is not an integer or out of range",
                    "SCAN rejects non-integer cursor with Redis integer error");
   test::Require(Exec(dispatcher, engine, now_us, {"SCAN", "0", "COUNT", "bad"}).type ==
-                    protocol::ResponseType::kError,
+                    test::ResponseType::kError,
                 "SCAN rejects non-integer count");
   test::Require(Exec(dispatcher, engine, now_us, {"SCAN", "0", "UNKNOWN", "x"}).type ==
-                    protocol::ResponseType::kError,
+                    test::ResponseType::kError,
                 "SCAN rejects unknown option");
   test::Require(Exec(dispatcher, engine, now_us, {"SCAN", "0", "TYPE", "list"}).type ==
-                    protocol::ResponseType::kError,
+                    test::ResponseType::kError,
                 "SCAN rejects unsupported TYPE filter");
 }
 

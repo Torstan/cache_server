@@ -16,6 +16,7 @@
 #include "protocol/resp_codec.h"
 #include "repl/repl_frame.h"
 #include "repl/snapshot_codec.h"
+#include "resp_test_utils.h"
 
 namespace {
 
@@ -216,20 +217,23 @@ void FuzzCommands(const uint8_t* data, size_t size) {
       touched_keys.push_back(args[1]);
     }
 
-    const auto resp = dispatcher.Execute(args, engine, now_us);
+    std::vector<std::string_view> arg_views;
+    arg_views.reserve(args.size());
+    for (const auto& a : args) arg_views.emplace_back(a);
     packed.clear();
-    protocol::PackResponse(resp, &packed);
-    if (packed.empty()) FailContract("PackResponse produced empty output");
+    dispatcher.Execute(arg_views, engine, now_us, &packed);
+    if (packed.empty()) FailContract("Execute produced empty output");
+    const auto resp = test::DecodeResp(packed);
 
     // Check universal black-box postconditions.
     if (args.size() == 3 && std::string_view(args[0]) == "SET" &&
-        resp.type == protocol::ResponseType::kSimpleString && resp.text == "OK") {
-      const auto g = dispatcher.Execute(std::vector<std::string>{"GET", args[1]}, engine, now_us);
-      if (g.type != protocol::ResponseType::kBulkString || g.text != args[2]) {
+        resp.type == test::ResponseType::kSimpleString && resp.text == "OK") {
+      const auto g = test::Exec(dispatcher, engine, now_us, {"GET", args[1]});
+      if (g.type != test::ResponseType::kBulkString || g.text != args[2]) {
         FailContract("Plain SET OK not immediately readable by GET at same timestamp");
       }
     }
-    if (std::string_view(args[0]) == "ZRANGE" && resp.type == protocol::ResponseType::kArray) {
+    if (std::string_view(args[0]) == "ZRANGE" && resp.type == test::ResponseType::kArray) {
       bool with_scores = false;
       for (size_t i = 4; i < args.size(); ++i) {
         if (common::ToUpperAscii(args[i]) == "WITHSCORES") with_scores = true;

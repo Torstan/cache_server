@@ -7,6 +7,7 @@
 #include "command/command_util.h"
 #include "common/glob_match.h"
 #include "common/parse_utils.h"
+#include "protocol/resp_codec.h"
 
 namespace command {
 namespace {
@@ -60,32 +61,33 @@ const char* ParseOptions(CommandArgsView args, cache::CacheEngine& engine, ScanO
 
 }  // namespace
 
-protocol::Response ExecScan(CommandArgsView args, cache::CacheEngine& engine,
-                            std::uint64_t now_us) {
-  return ExecuteScan(args, engine, now_us, {});
+void ExecScan(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+              std::string* out) {
+  ExecuteScan(args, engine, now_us, {}, out);
 }
 
-protocol::Response ExecuteScan(CommandArgsView args, cache::CacheEngine& engine,
-                               std::uint64_t now_us,
-                               const std::function<bool(std::size_t)>& can_read) {
+void ExecuteScan(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                 const std::function<bool(std::size_t)>& can_read, std::string* out) {
   ScanOptions options;
   if (const char* error = ParseOptions(args, engine, &options)) {
-    return protocol::Response::Error(error);
+    protocol::AppendErrorFast(error, out);
+    return;
   }
 
-  std::vector<protocol::Response> keys;
+  std::vector<std::string> keys;
   std::size_t scanned_keys = 0;
   std::size_t slot = options.cursor;
   while (slot < engine.SlotCount()) {
     if (can_read && !can_read(slot)) {
-      return protocol::Response::Error("TRYAGAIN slot is syncing");
+      protocol::AppendErrorFast("TRYAGAIN slot is syncing", out);
+      return;
     }
-    engine.ForEachLiveObjectInSlot(
-        slot, now_us, [&](const cache::PackedString& key, const cache::RedisObject& object) {
+    engine.ForEachLiveKeyTypeInSlot(
+        slot, now_us, [&](std::string_view key, cache::RedisObjectType type) {
           ++scanned_keys;
-          if ((!options.type || object.Type() == *options.type) &&
-              (!options.match || common::GlobMatch(*options.match, key.View()))) {
-            keys.push_back(protocol::Response::BulkString(key.View()));
+          if ((!options.type || type == *options.type) &&
+              (!options.match || common::GlobMatch(*options.match, key))) {
+            keys.emplace_back(key);
           }
         });
     ++slot;
@@ -93,11 +95,15 @@ protocol::Response ExecuteScan(CommandArgsView args, cache::CacheEngine& engine,
   }
 
   const std::size_t next_cursor = slot >= engine.SlotCount() ? 0 : slot;
-  std::vector<protocol::Response> result;
-  result.reserve(2);
-  result.push_back(protocol::Response::BulkString(std::to_string(next_cursor)));
-  result.push_back(protocol::Response::Array(std::move(keys)));
-  return protocol::Response::Array(std::move(result));
+  protocol::AppendArrayHeaderFast(2, out);
+  char cursor_buf[32];
+  protocol::AppendBulkStringFast(common::FormatInt64ToBuffer(static_cast<std::int64_t>(next_cursor),
+                                                             cursor_buf, sizeof(cursor_buf)),
+                                 out);
+  protocol::AppendArrayHeaderFast(keys.size(), out);
+  for (const std::string& key : keys) {
+    protocol::AppendBulkStringFast(key, out);
+  }
 }
 
 }  // namespace command
