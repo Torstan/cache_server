@@ -106,11 +106,6 @@ std::string_view FormatDoubleToBuffer(double value, char* buf, std::size_t cap) 
   return FormatNonIntegerDouble(value, buf, cap);
 }
 
-std::string FormatDouble(double value) {
-  char buf[64];
-  return std::string(FormatDoubleToBuffer(value, buf, sizeof(buf)));
-}
-
 std::string ToUpperAscii(std::string_view text) {
   std::string result;
   result.reserve(text.size());

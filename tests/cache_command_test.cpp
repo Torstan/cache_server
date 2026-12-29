@@ -17,16 +17,10 @@
 
 namespace {
 
-void RequireType(const test::Response& response, test::ResponseType expected,
-                 std::string_view message) {
-  test::Require(response.type == expected, message);
-}
-
-void RequireInteger(const test::Response& response, std::int64_t expected,
-                    std::string_view message) {
-  RequireType(response, test::ResponseType::kInteger, message);
-  test::Require(response.integer == expected, message);
-}
+using test::Exec;
+using test::RequireInteger;
+using test::RequireSimpleString;
+using test::RequireType;
 
 void RequireBulk(const test::Response& response, std::string_view expected,
                  std::string_view message) {
@@ -36,12 +30,6 @@ void RequireBulk(const test::Response& response, std::string_view expected,
 
 void RequireNullBulk(const test::Response& response, std::string_view message) {
   RequireType(response, test::ResponseType::kNullBulkString, message);
-}
-
-void RequireSimpleString(const test::Response& response, std::string_view expected,
-                         std::string_view message) {
-  RequireType(response, test::ResponseType::kSimpleString, message);
-  test::RequireEqual(response.text, expected, message);
 }
 
 void RequireErrorContaining(const test::Response& response, std::string_view expected,
@@ -89,11 +77,6 @@ bool SlotHasLogCommand(cache::CacheEngine& engine, std::string_view key, std::st
   return std::any_of(records.begin(), records.end(), [&](const cache::BinlogRecord& record) {
     return !record.args.empty() && record.args[0] == command;
   });
-}
-
-test::Response Exec(const command::CommandDispatcher& dispatcher, cache::CacheEngine& engine,
-                    std::uint64_t now_us, std::initializer_list<std::string_view> args) {
-  return test::Exec(dispatcher, engine, now_us, args);
 }
 
 }  // namespace
@@ -1048,4 +1031,18 @@ CACHE_TEST(IndexedZSetMaintainsScoreBTreeParityAcrossChurnAndSnapshot) {
   test::Require(dup_z.ScoreIndex().Rank(600.0, "m5", false).has_value(), "m5 has final score 600");
   test::Require(dup_z.ScoreIndex().Rank(2.0, "mnew", false).has_value(), "mnew has final score 2");
   test::Require(dup_z.ScoreIndex().Rank(6.0, "m6", false).has_value(), "m6 restored to 6");
+
+  // Exercise ZRANGE BYLEX on a >128-member ZSet (heap path, REV+LIMIT, and empty match).
+  for (int i = 0; i < 150; ++i) {
+    const std::string num = std::to_string(i);
+    const std::string name = "lex:" + std::string(3 - num.size(), '0') + num;
+    RequireInteger(run({"ZADD", "lexbig", "0", name}), 1, "seed large BYLEX zset");
+  }
+  RequireArrayTexts(run({"ZRANGE", "lexbig", "[lex:010", "[lex:013", "BYLEX"}),
+                    {"lex:010", "lex:011", "lex:012", "lex:013"}, "large ZSet BYLEX forward");
+  RequireArrayTexts(
+      run({"ZRANGE", "lexbig", "[lex:015", "[lex:010", "BYLEX", "REV", "LIMIT", "1", "3"}),
+      {"lex:014", "lex:013", "lex:012"}, "large ZSet BYLEX REV LIMIT");
+  RequireArrayTexts(run({"ZRANGE", "lexbig", "[zzz", "[zzzz", "BYLEX"}), {},
+                    "large ZSet BYLEX empty match");
 }

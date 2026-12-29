@@ -10,7 +10,6 @@
 
 #include "common/parse_utils.h"
 #include "protocol/resp_codec.h"
-#include "redis/resp.h"
 #include "repl/repl_frame.h"
 
 namespace repl {
@@ -64,48 +63,50 @@ std::string EncodeSnapshotPayload(const cache::ObjectMap& map) {
   });
 
   std::string out;
-  redis::PackArrayHeader(elements, &out);
-  redis::PackBulkString(kMagic, &out);
+  protocol::AppendArrayHeaderFast(elements, &out);
+  protocol::AppendBulkStringFast(kMagic, &out);
   PackUintBulk(object_count, &out);
   map.ForEach([&](const cache::PackedString& key, const cache::RedisObject& object) {
-    redis::PackBulkString(key.View(), &out);
+    protocol::AppendBulkStringFast(key.View(), &out);
     PackUintBulk(object.DeadlineUs(), &out);
     switch (object.Type()) {
       case cache::RedisObjectType::kString:
-        redis::PackBulkString("string", &out);
-        redis::PackBulkString("1", &out);
-        redis::PackBulkString(object.StringValue()->View(), &out);
+        protocol::AppendBulkStringFast("string", &out);
+        protocol::AppendBulkStringFast("1", &out);
+        protocol::AppendBulkStringFast(object.StringValue()->View(), &out);
         break;
       case cache::RedisObjectType::kHash: {
         const auto* hash = object.Hash();
-        redis::PackBulkString("hash", &out);
+        protocol::AppendBulkStringFast("hash", &out);
         PackUintBulk(hash->Size() * 2, &out);
         PackOrdered<cache::HashValue, std::pair<std::string_view, std::string_view>>(
             *hash, [](std::string_view f, std::string_view v) { return std::pair{f, v}; },
             [&](const auto& item) {
-              redis::PackBulkString(item.first, &out);
-              redis::PackBulkString(item.second, &out);
+              protocol::AppendBulkStringFast(item.first, &out);
+              protocol::AppendBulkStringFast(item.second, &out);
             });
         break;
       }
       case cache::RedisObjectType::kSet: {
         const auto* set = object.Set();
-        redis::PackBulkString("set", &out);
+        protocol::AppendBulkStringFast("set", &out);
         PackUintBulk(set->Size(), &out);
         PackOrdered<cache::SetValue, std::string_view>(
             *set, [](std::string_view m) { return m; },
-            [&](std::string_view m) { redis::PackBulkString(m, &out); });
+            [&](std::string_view m) { protocol::AppendBulkStringFast(m, &out); });
         break;
       }
       case cache::RedisObjectType::kZSet: {
         const auto* zset = object.ZSet();
-        redis::PackBulkString("zset", &out);
+        protocol::AppendBulkStringFast("zset", &out);
         PackUintBulk(zset->Size() * 2, &out);
+        char score_buf[64];
         PackOrdered<cache::ZSetValue, std::pair<std::string_view, double>>(
             *zset, [](std::string_view m, double s) { return std::pair{m, s}; },
             [&](const auto& item) {
-              redis::PackBulkString(item.first, &out);
-              redis::PackBulkString(common::FormatDouble(item.second), &out);
+              protocol::AppendBulkStringFast(item.first, &out);
+              protocol::AppendBulkStringFast(
+                  common::FormatDoubleToBuffer(item.second, score_buf, sizeof(score_buf)), &out);
             });
         break;
       }

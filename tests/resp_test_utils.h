@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <initializer_list>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -12,6 +13,7 @@
 #include "command/command_dispatcher.h"
 #include "redis/resp.h"
 #include "repl/slave_replicator.h"
+#include "test_harness.h"
 
 namespace test {
 
@@ -119,6 +121,30 @@ inline Response ReadReplica(repl::SlaveReplicator& replica,
                             std::initializer_list<std::string_view> args,
                             std::uint64_t now_us = 1'000'000, bool enabled = true) {
   return ReadReplica(replica, std::vector<std::string_view>(args), now_us, enabled);
+}
+
+inline std::optional<cache::RedisObject> GetObject(const cache::CacheEngine& engine,
+                                                   std::string_view key, std::uint64_t now_us) {
+  const auto snap = engine.SlotForKey(key).Snapshot();
+  const cache::RedisObject* found = snap.map.FindAs(key);
+  if (found == nullptr || found->IsExpired(now_us)) return std::nullopt;
+  return *found;
+}
+
+inline void RequireType(const Response& response, ResponseType expected, std::string_view message) {
+  Require(response.type == expected, message);
+}
+
+inline void RequireInteger(const Response& response, std::int64_t expected,
+                           std::string_view message) {
+  RequireType(response, ResponseType::kInteger, message);
+  Require(response.integer == expected, message);
+}
+
+inline void RequireSimpleString(const Response& response, std::string_view expected,
+                                std::string_view message) {
+  RequireType(response, ResponseType::kSimpleString, message);
+  RequireEqual(response.text, expected, message);
 }
 
 }  // namespace test

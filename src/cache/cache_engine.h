@@ -4,7 +4,6 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -112,26 +111,6 @@ class CacheEngine {
     return live;
   }
 
-  std::optional<RedisObject> Get(std::string_view key, std::uint64_t now_us) const {
-    EbrGuard guard(ebr_);
-    const std::uint64_t h = common::Fnva64(key);
-    const SlotRoot* root = hot_roots_[static_cast<std::size_t>(h % common::kSlotCount)].load(
-        std::memory_order_acquire);
-    if (root == nullptr) return std::nullopt;
-    if (root->IsCompact()) {
-      const std::size_t idx =
-          compact_slot::FindLiveIndex(root, key, compact_slot::Fingerprint(h), now_us);
-      if (idx == compact_slot::kNotFoundIdx) return std::nullopt;
-      const auto entry = compact_slot::EntryAt(root, idx);
-      RedisObject obj = RedisObject::MakeString(entry.value);
-      if (entry.deadline_us != 0) obj = std::move(obj).WithDeadline(entry.deadline_us);
-      return obj;
-    }
-    const RedisObject* found = static_cast<const TreeSlotRoot*>(root)->map.FindAs(key);
-    if (found == nullptr || found->IsExpired(now_us)) return std::nullopt;
-    return *found;
-  }
-
   // Pipelined lock-free batch string lookup. Enters EBR once per batch and
   // prefetches the L2-resident hot_roots_ array and SlotRoot headers across a
   // 32-key window to overlap memory latency before probing slots in order.
@@ -210,9 +189,9 @@ class CacheEngine {
     }
   }
 
-  WriteResult SetPlainString(std::string_view key, std::string_view value, std::uint64_t now_us) {
+  void SetPlainString(std::string_view key, std::string_view value, std::uint64_t now_us) {
     const std::uint64_t h = common::Fnva64(key);
-    return slots_[static_cast<std::size_t>(h % common::kSlotCount)].SetPlainString(
+    slots_[static_cast<std::size_t>(h % common::kSlotCount)].SetPlainString(
         key, value, now_us, compact_slot::Fingerprint(h));
   }
   template <typename Visitor>

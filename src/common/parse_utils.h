@@ -13,7 +13,6 @@ bool ParseRedisDouble(std::string_view text, double* out);
 // Zero-allocation formatting into caller-owned stack buffer (recommended >= 32 B).
 std::string_view FormatInt64ToBuffer(std::int64_t value, char* buf, std::size_t cap) noexcept;
 std::string_view FormatDoubleToBuffer(double value, char* buf, std::size_t cap) noexcept;
-std::string FormatDouble(double value);
 std::string ToUpperAscii(std::string_view text);
 
 // Case-insensitive comparison of `text` against an uppercase ASCII literal.

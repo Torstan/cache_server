@@ -24,7 +24,6 @@ struct ServerConfig {
   std::uint16_t master_port = 0;
   std::string replica_id;
   std::size_t binlog_budget_bytes = 64 * 1024 * 1024;
-  bool enable_coalesce = false;
   int busy_poll_us = 0;
   bool pin_cores = false;
 };

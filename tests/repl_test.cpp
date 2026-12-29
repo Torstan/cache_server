@@ -67,7 +67,7 @@ std::vector<std::string> FindKeysForSlotsBelow(std::size_t max_slot) {
 
 void RequireString(cache::CacheEngine& engine, std::string_view key, std::uint64_t now_us,
                    std::string_view expected) {
-  auto obj = engine.Get(key, now_us);
+  auto obj = test::GetObject(engine, key, now_us);
   test::Require(obj.has_value(), "string key exists");
   test::Require(obj->Type() == cache::RedisObjectType::kString, "object is string");
   const cache::PackedString* value = obj->StringValue();
@@ -207,10 +207,11 @@ CACHE_TEST(SlaveRequestsSnapshotForOutOfOrderLogs) {
 
   const std::size_t slot = common::SlotForKey("k");
   repl::ReplicatorTestAccess::ApplyLog(slave, slot, seq2, 1000);
-  test::Require(!engine.Get("k", 1000).has_value(), "seq2 waits for seq1");
+  test::Require(!test::GetObject(engine, "k", 1000).has_value(), "seq2 waits for seq1");
 
   repl::ReplicatorTestAccess::ApplyLog(slave, slot, seq1, 1000);
-  test::Require(!engine.Get("k", 1000), "gap requires a snapshot before further replay");
+  test::Require(!test::GetObject(engine, "k", 1000),
+                "gap requires a snapshot before further replay");
   test::Require(slave.Positions()[slot].second == std::numeric_limits<std::uint64_t>::max(),
                 "next poll explicitly requests resynchronization");
 }
@@ -226,7 +227,8 @@ CACHE_TEST(SlaveApplyDoesNotAdvanceSeqForMalformedLog) {
 
   test::Require(repl::ReplicatorTestAccess::AppliedSeq(slave, slot) == 0,
                 "malformed log does not advance seq");
-  test::Require(!engine.Get("k", 1000).has_value(), "malformed log does not mutate data");
+  test::Require(!test::GetObject(engine, "k", 1000).has_value(),
+                "malformed log does not mutate data");
 }
 
 CACHE_TEST(SlaveApplyUsesRecordedCommandName) {
@@ -272,7 +274,7 @@ CACHE_TEST(SlaveApplyAdvancesSeqForSuccessfulNoOpWriteCommand) {
 
   test::Require(repl::ReplicatorTestAccess::AppliedSeq(slave, slot) == 2,
                 "successful write command advances seq even when response is 0");
-  auto obj = engine.Get("s", now_us);
+  auto obj = test::GetObject(engine, "s", now_us);
   test::Require(obj.has_value(), "set key exists");
   test::Require(obj->Type() == cache::RedisObjectType::kSet, "set type is preserved");
   const cache::SetValue* set = obj->Set();
@@ -297,7 +299,7 @@ CACHE_TEST(SlaveApplyDecodedDelFrame) {
 
   slave.EnqueueFrame(*decoded);
 
-  test::Require(!engine.Get("k", now_us).has_value(), "decoded DEL frame applies");
+  test::Require(!test::GetObject(engine, "k", now_us).has_value(), "decoded DEL frame applies");
 }
 
 CACHE_TEST(SlaveApplyRejectsDecodedReadFrame) {
@@ -342,7 +344,8 @@ CACHE_TEST(SlaveApplyRejectsFrameSlotKeyMismatch) {
 
   test::Require(repl::ReplicatorTestAccess::AppliedSeq(slave, frame_slot) == 0,
                 "mismatched frame slot does not advance");
-  test::Require(!engine.Get(key, now_us).has_value(), "mismatched frame slot does not mutate key");
+  test::Require(!test::GetObject(engine, key, now_us).has_value(),
+                "mismatched frame slot does not mutate key");
 }
 
 CACHE_TEST(ReplEndToEndCommandAgnostic) {
@@ -367,7 +370,7 @@ CACHE_TEST(ReplEndToEndCommandAgnostic) {
 
   replicator.EnqueueFrame(*decoded);
 
-  auto result = slave_engine.Get("key1", now_us);
+  auto result = test::GetObject(slave_engine, "key1", now_us);
   test::Require(result.has_value(), "key replicated");
   test::Require(result->Type() == cache::RedisObjectType::kString, "type preserved");
   const cache::PackedString* value = result->StringValue();
@@ -386,7 +389,7 @@ CACHE_TEST(SlaveApplyViaCommandDispatcher) {
   test::Require(repl::ReplicatorTestAccess::ApplyRecord(slave, record, 1000000),
                 "dispatcher replay succeeds");
 
-  auto result = engine.Get("key1", 1000000);
+  auto result = test::GetObject(engine, "key1", 1000000);
   test::Require(result.has_value(), "key exists");
   test::Require(result->Type() == cache::RedisObjectType::kString, "is string");
   const cache::PackedString* value = result->StringValue();
@@ -422,7 +425,8 @@ CACHE_TEST(SlaveApplyViaCommandDispatcherRejectsUnknownCommand) {
 
   test::Require(!repl::ReplicatorTestAccess::ApplyRecord(slave, record, 1000),
                 "dispatcher errors are rejected");
-  test::Require(!engine.Get("k", 1000).has_value(), "unknown command does not mutate data");
+  test::Require(!test::GetObject(engine, "k", 1000).has_value(),
+                "unknown command does not mutate data");
 }
 
 CACHE_TEST(SlaveApplyAllCommandTypesViaDispatcher) {
@@ -443,35 +447,35 @@ CACHE_TEST(SlaveApplyAllCommandTypesViaDispatcher) {
 
   // SET
   apply({"SET", "str_key", "str_val"});
-  auto str_obj = engine.Get("str_key", now_us);
+  auto str_obj = test::GetObject(engine, "str_key", now_us);
   test::Require(str_obj.has_value(), "SET creates key");
   test::Require(str_obj->Type() == cache::RedisObjectType::kString, "SET creates string");
 
   // HSET
   apply({"HSET", "hash_key", "field1", "val1"});
-  auto hash_obj = engine.Get("hash_key", now_us);
+  auto hash_obj = test::GetObject(engine, "hash_key", now_us);
   test::Require(hash_obj.has_value(), "HSET creates key");
   test::Require(hash_obj->Type() == cache::RedisObjectType::kHash, "HSET creates hash");
 
   // SADD
   apply({"SADD", "set_key", "member1"});
-  auto set_obj = engine.Get("set_key", now_us);
+  auto set_obj = test::GetObject(engine, "set_key", now_us);
   test::Require(set_obj.has_value(), "SADD creates key");
   test::Require(set_obj->Type() == cache::RedisObjectType::kSet, "SADD creates set");
 
   // ZADD
   apply({"ZADD", "zset_key", "1.5", "member1"});
-  auto zset_obj = engine.Get("zset_key", now_us);
+  auto zset_obj = test::GetObject(engine, "zset_key", now_us);
   test::Require(zset_obj.has_value(), "ZADD creates key");
   test::Require(zset_obj->Type() == cache::RedisObjectType::kZSet, "ZADD creates zset");
 
   // DEL
   apply({"DEL", "str_key"});
-  test::Require(!engine.Get("str_key", now_us).has_value(), "DEL removes key");
+  test::Require(!test::GetObject(engine, "str_key", now_us).has_value(), "DEL removes key");
 
   // EXPIRE
   apply({"EXPIRE", "hash_key", "300"}, 300000000);
-  auto expired_hash = engine.Get("hash_key", now_us);
+  auto expired_hash = test::GetObject(engine, "hash_key", now_us);
   test::Require(expired_hash.has_value() && expired_hash->DeadlineUs() == now_us + 300000000,
                 "EXPIRE sets TTL");
 }
@@ -513,7 +517,7 @@ CACHE_TEST(SlaveApplyReplaysGenericCommandTypes) {
   };
 
   apply({"HSET", "h", "f", "v"});
-  auto hash = engine.Get("h", now_us);
+  auto hash = test::GetObject(engine, "h", now_us);
   test::Require(hash.has_value(), "hash key exists");
   test::Require(hash->Type() == cache::RedisObjectType::kHash, "hash type replays");
   const cache::HashValue* hash_map = hash->Hash();
@@ -523,7 +527,7 @@ CACHE_TEST(SlaveApplyReplaysGenericCommandTypes) {
   test::RequireEqual(*hash_value, "v", "hash field value");
 
   apply({"SADD", "s", "m"});
-  auto set = engine.Get("s", now_us);
+  auto set = test::GetObject(engine, "s", now_us);
   test::Require(set.has_value(), "set key exists");
   test::Require(set->Type() == cache::RedisObjectType::kSet, "set type replays");
   const cache::SetValue* set_value = set->Set();
@@ -531,7 +535,7 @@ CACHE_TEST(SlaveApplyReplaysGenericCommandTypes) {
   test::Require(set_value->Contains(cache::PackedString("m")), "set member exists");
 
   apply({"ZADD", "z", "1.5", "m"});
-  auto zset = engine.Get("z", now_us);
+  auto zset = test::GetObject(engine, "z", now_us);
   test::Require(zset.has_value(), "zset key exists");
   test::Require(zset->Type() == cache::RedisObjectType::kZSet, "zset type replays");
   const cache::ZSetValue* zset_value = zset->ZSet();
@@ -541,7 +545,7 @@ CACHE_TEST(SlaveApplyReplaysGenericCommandTypes) {
 
   apply({"SET", "gone", "v"});
   apply({"DEL", "gone"});
-  test::Require(!engine.Get("gone", now_us).has_value(), "DEL replays");
+  test::Require(!test::GetObject(engine, "gone", now_us).has_value(), "DEL replays");
 }
 
 CACHE_TEST(ReplFrameRoundTripsHelloWithSlotPositions) {
@@ -629,7 +633,7 @@ CACHE_TEST(SlaveRejectsOldSessionFrames) {
   record.args = {"SET", "k", "v"};
   slave.EnqueueFrame(repl::Frame::Log("old", common::SlotForKey("k"), std::move(record)));
 
-  test::Require(!engine.Get("k", 1000).has_value(), "old session log ignored");
+  test::Require(!test::GetObject(engine, "k", 1000).has_value(), "old session log ignored");
   test::Require(repl::ReplicatorTestAccess::AppliedSeq(slave, common::SlotForKey("k")) == 0,
                 "old session does not advance seq");
 }

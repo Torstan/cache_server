@@ -6,7 +6,6 @@
 
 #include "common/parse_utils.h"
 #include "protocol/resp_codec.h"
-#include "redis/resp.h"
 
 namespace repl {
 namespace {
@@ -56,7 +55,7 @@ void PackUintBulk(std::uint64_t value, std::string* out) {
   char buf[32];
   auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), value);
   (void)ec;
-  redis::PackBulkString(std::string_view(buf, static_cast<std::size_t>(ptr - buf)), out);
+  protocol::AppendBulkStringFast(std::string_view(buf, static_cast<std::size_t>(ptr - buf)), out);
 }
 
 Frame Frame::Hello(std::string replica_id, std::uint64_t proto_version,
@@ -110,43 +109,43 @@ Frame Frame::Done(std::string session, std::vector<std::pair<std::size_t, std::u
 std::string EncodeFrame(const Frame& frame) {
   std::string out;
   auto header = [&](std::size_t count, std::string_view subcmd) {
-    redis::PackArrayHeader(count, &out);
-    redis::PackBulkString("CACHE.REPL", &out);
-    redis::PackBulkString(subcmd, &out);
+    protocol::AppendArrayHeaderFast(count, &out);
+    protocol::AppendBulkStringFast("CACHE.REPL", &out);
+    protocol::AppendBulkStringFast(subcmd, &out);
   };
   switch (frame.subcmd) {
     case Subcmd::kHello:
       header(6 + frame.slot_positions.size() * 2, "HELLO");
-      redis::PackBulkString(frame.replica_id, &out);
+      protocol::AppendBulkStringFast(frame.replica_id, &out);
       PackUintBulk(frame.proto_version, &out);
-      redis::PackBulkString(frame.session_id, &out);
+      protocol::AppendBulkStringFast(frame.session_id, &out);
       PackPositions(frame.slot_positions, &out);
       break;
     case Subcmd::kSnapshot:
       header(6, "SNAPSHOT");
-      redis::PackBulkString(frame.session_id, &out);
+      protocol::AppendBulkStringFast(frame.session_id, &out);
       PackUintBulk(frame.slot_id, &out);
       PackUintBulk(frame.base_seq, &out);
-      redis::PackBulkString(frame.snapshot_payload, &out);
+      protocol::AppendBulkStringFast(frame.snapshot_payload, &out);
       break;
     case Subcmd::kLog:
       header(8 + frame.record.args.size(), "LOG");
-      redis::PackBulkString(frame.session_id, &out);
+      protocol::AppendBulkStringFast(frame.session_id, &out);
       PackUintBulk(frame.slot_id, &out);
       PackUintBulk(frame.record.seq, &out);
       PackUintBulk(frame.record.written_at_us, &out);
       PackUintBulk(frame.record.deadline_us, &out);
       PackUintBulk(frame.record.args.size(), &out);
-      for (const auto& arg : frame.record.args) redis::PackBulkString(arg, &out);
+      for (const auto& arg : frame.record.args) protocol::AppendBulkStringFast(arg, &out);
       break;
     case Subcmd::kBegin:
       header(4, "BEGIN");
-      redis::PackBulkString(frame.session_id, &out);
-      redis::PackBulkString(frame.reset ? "1" : "0", &out);
+      protocol::AppendBulkStringFast(frame.session_id, &out);
+      protocol::AppendBulkStringFast(frame.reset ? "1" : "0", &out);
       break;
     case Subcmd::kDone:
       header(4 + frame.slot_positions.size() * 2, "DONE");
-      redis::PackBulkString(frame.session_id, &out);
+      protocol::AppendBulkStringFast(frame.session_id, &out);
       PackPositions(frame.slot_positions, &out);
       break;
   }

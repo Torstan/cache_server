@@ -13,23 +13,9 @@
 namespace {
 
 using test::Exec;
-
-void RequireType(const test::Response& response, test::ResponseType expected,
-                 std::string_view message) {
-  test::Require(response.type == expected, message);
-}
-
-void RequireInteger(const test::Response& response, std::int64_t expected,
-                    std::string_view message) {
-  RequireType(response, test::ResponseType::kInteger, message);
-  test::Require(response.integer == expected, message);
-}
-
-void RequireSimpleString(const test::Response& response, std::string_view expected,
-                         std::string_view message) {
-  RequireType(response, test::ResponseType::kSimpleString, message);
-  test::RequireEqual(response.text, expected, message);
-}
+using test::RequireInteger;
+using test::RequireSimpleString;
+using test::RequireType;
 
 }  // namespace
 

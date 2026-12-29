@@ -128,7 +128,7 @@ CACHE_TEST(CacheEngineInstallsReplicaSnapshotBySlot) {
 
   engine.InstallSlotReplicaSnapshot(slot_id, std::move(snapshot_map), 9);
 
-  auto fresh = engine.Get("fresh", 1000);
+  auto fresh = test::GetObject(engine, "fresh", 1000);
   test::Require(fresh.has_value(), "engine snapshot value exists");
   test::RequireEqual(fresh.value().StringValue()->ToString(), "from-engine",
                      "engine snapshot value");
@@ -287,6 +287,47 @@ CACHE_TEST(BinlogBufferReleasesBackingMemoryWhenEmptied) {
                 "final ack empties buffer cleanly");
 }
 
+CACHE_TEST(BinlogBufferAppendViewsCompactsAndPreservesRecords) {
+  cache::BinlogBuffer buffer;
+  constexpr std::size_t kTotal = 4096;
+  std::size_t expected_bytes = 0;
+  for (std::size_t i = 1; i <= kTotal; ++i) {
+    const std::string val = "val-" + std::to_string(i);
+    const std::string_view views[3] = {"SET", "hotkey", val};
+    buffer.AppendViews(i, 1000 + i, i % 2 == 0 ? 5000 + i : 0, views, 3);
+    cache::BinlogRecord sample;
+    sample.args = {"SET", "hotkey", val};
+    expected_bytes += cache::EstimateBinlogRecordBytes(sample);
+  }
+  test::Require(buffer.MinSeq() == 1 && buffer.MaxSeq() == kTotal, "seq range matches batch");
+  test::Require(buffer.RetainedBytes() == expected_bytes, "retained bytes match batch estimate");
+
+  // Partial ack past halfway triggers CompactIfNeeded() and shifts remaining offsets cleanly.
+  const std::size_t ack_seq = 2500;
+  const std::size_t removed = buffer.AckThroughAndCountBytes(ack_seq);
+  test::Require(removed > 0 && buffer.RetainedBytes() == expected_bytes - removed,
+                "partial ack subtracts exact removed bytes");
+  test::Require(buffer.MinSeq() == ack_seq + 1 && buffer.MaxSeq() == kTotal,
+                "post-compaction seq bounds preserved");
+
+  const auto remaining = buffer.CopyAfter(ack_seq, kTotal);
+  test::Require(remaining.size() == kTotal - ack_seq, "all unacked records survive compaction");
+  for (std::size_t idx = 0; idx < remaining.size(); ++idx) {
+    const std::uint64_t seq = ack_seq + 1 + idx;
+    test::Require(remaining[idx].seq == seq && remaining[idx].written_at_us == 1000 + seq &&
+                      remaining[idx].deadline_us == (seq % 2 == 0 ? 5000 + seq : 0),
+                  "record metadata survives compaction");
+    test::Require(remaining[idx].args.size() == 3 && remaining[idx].args[0] == "SET" &&
+                      remaining[idx].args[1] == "hotkey" &&
+                      remaining[idx].args[2] == "val-" + std::to_string(seq),
+                  "record payload views survive compaction");
+  }
+
+  test::Require(buffer.AckThroughAndCountBytes(kTotal) == expected_bytes - removed,
+                "final ack drains all remaining bytes");
+  test::Require(buffer.Empty() && buffer.RetainedBytes() == 0, "final ack empties buffer");
+}
+
 CACHE_TEST(LargeHashTrieHandlesConcurrentReadsWritesAndSnapshots) {
   cache::CacheEngine engine;
   engine.DisableBinlog();
@@ -398,7 +439,7 @@ CACHE_TEST(SetPlainStringAndSingleKeyBatchVisitPreserveSemantics) {
           got.empty(),
       "GetBatchVisit treats expired string as kNotFound");
   engine.SetPlainString("k_small", "fresh", t0);
-  const auto refreshed = engine.Get("k_small", t0);
+  const auto refreshed = test::GetObject(engine, "k_small", t0);
   test::Require(refreshed.has_value() && refreshed->DeadlineUs() == 0,
                 "SetPlainString clears existing TTL");
 
@@ -649,8 +690,10 @@ CACHE_TEST(CompactSlotRootHandlesLifecyclePromotionAndSeqPreservation) {
   constexpr std::uint64_t t0 = 1'000'000;
 
   // Single string write stays compact.
-  auto w1 = slot.SetPlainString("k1", "value-larger-than-14-bytes", t0);
-  test::Require(w1.changed && w1.created && w1.seq == 1, "first compact string write");
+  slot.SetPlainString("k1", "value-larger-than-14-bytes", t0);
+  test::Require(slot.PublishedSeq() == 1, "first compact string write advances seq");
+  test::RequireEqual(fixture.Get("k1", t0)->StringValue()->ToString(), "value-larger-than-14-bytes",
+                     "first compact string write stores value");
   test::Require(fixture.root.load()->IsCompact(), "single-key string slot uses CompactSlotRoot");
   test::Require(!fixture.root.load()->HasDeadlines(), "no deadlines keeps compact header tight");
 

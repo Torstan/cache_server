@@ -19,6 +19,15 @@ std::uint32_t ReadUint32(const char* ptr) noexcept {
   return value;
 }
 
+template <typename Vec>
+void ReserveGeometric(Vec* vec, std::size_t extra, std::size_t min_cap) {
+  const std::size_t cap = vec->capacity();
+  if (extra <= cap - vec->size()) return;
+  const std::size_t needed = vec->size() + extra;
+  const std::size_t doubled = cap <= std::numeric_limits<std::size_t>::max() / 2 ? cap * 2 : needed;
+  vec->reserve(std::max<std::size_t>({needed, doubled, min_cap}));
+}
+
 std::size_t EstimateBinlogViewsBytes(const std::string_view* args, std::size_t argc) noexcept {
   std::size_t bytes = sizeof(BinlogRecord);
   for (std::size_t i = 0; i < argc; ++i) {
@@ -58,14 +67,8 @@ void BinlogBuffer::AppendViews(std::uint64_t seq, std::uint64_t written_at_us,
   for (std::size_t i = 0; i < argc; ++i) {
     payload_bytes += args[i].size();
   }
-  index_.reserve(index_.size() + 1);
-  if (arena_.capacity() - arena_.size() < payload_bytes) {
-    const std::size_t needed = arena_.size() + payload_bytes;
-    const std::size_t doubled = arena_.capacity() <= std::numeric_limits<std::size_t>::max() / 2
-                                    ? arena_.capacity() * 2
-                                    : needed;
-    arena_.reserve(std::max<std::size_t>({needed, doubled, 128}));
-  }
+  ReserveGeometric(&index_, 1, 1);
+  ReserveGeometric(&arena_, payload_bytes, 128);
   for (std::size_t i = 0; i < argc; ++i) {
     AppendUint32(&arena_, static_cast<std::uint32_t>(args[i].size()));
     if (!args[i].empty()) {

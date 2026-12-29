@@ -21,7 +21,7 @@ using ZEntryView = cache::ScoreBTree::EntryView;
 
 constexpr const char* kInvalidFloatError = "ERR value is not a valid float";
 constexpr const char* kInvalidIncrementError = "ERR increment would produce NaN or Infinity";
-constexpr std::size_t kStackTopKLimit = 64;
+constexpr std::size_t kStackScoreRangeLimit = 64;
 
 struct LexBound {
   enum class Kind : std::uint8_t { kNegInf, kPosInf, kValue };
@@ -309,31 +309,6 @@ void EmitRank(cache::CacheEngine& engine, std::uint64_t now_us, std::string_view
              });
 }
 
-// Zero-allocation top-k collector on a bounded stack max-heap (k <= 64).
-template <typename Filter, typename Comp>
-std::size_t CollectTopK(const cache::ZSetValue& zset, std::size_t k, ZEntryView* heap,
-                        Filter&& accept, Comp cmp) {
-  std::size_t size = 0;
-  zset.ForEachView([&](std::string_view m, double s) {
-    if (!accept(m, s)) return;
-    const ZEntryView entry{s, m};
-    if (size < k) {
-      heap[size++] = entry;
-      if (size == k) std::make_heap(heap, heap + k, cmp);
-    } else if (cmp(entry, heap[0])) {
-      std::pop_heap(heap, heap + k, cmp);
-      heap[k - 1] = entry;
-      std::push_heap(heap, heap + k, cmp);
-    }
-  });
-  if (size == k) {
-    std::sort_heap(heap, heap + k, cmp);
-  } else if (size > 1) {
-    std::sort(heap, heap + size, cmp);
-  }
-  return size;
-}
-
 void EmitEntrySlice(const ZEntryView* entries, std::size_t begin, std::size_t end, bool with_scores,
                     std::string* out) {
   const std::size_t count = end > begin ? (end - begin) : 0;
@@ -346,6 +321,43 @@ void EmitEntrySlice(const ZEntryView* entries, std::size_t begin, std::size_t en
           common::FormatDoubleToBuffer(entries[i].score, score_buf, sizeof(score_buf)), out);
     }
   }
+}
+
+template <typename Comp>
+void EmitSortedSlice(ZEntryView* entries, std::size_t size, std::size_t begin, std::size_t end,
+                     bool with_scores, Comp cmp, std::string* out) {
+  if (begin >= end) {
+    protocol::AppendArrayHeaderFast(0, out);
+    return;
+  }
+  if (end < size) {
+    std::partial_sort(entries, entries + end, entries + size, cmp);
+  } else {
+    std::sort(entries, entries + size, cmp);
+  }
+  EmitEntrySlice(entries, begin, end, with_scores, out);
+}
+
+template <typename Filter, typename Comp>
+void CollectAndEmitFiltered(const cache::ZSetValue& zset, const ZRangeOptions& options,
+                            Filter&& accept, Comp cmp, std::string* out) {
+  ZEntryView stack_buf[cache::IndexedZSet::kIndexThreshold];
+  std::vector<ZEntryView> heap_buf;
+  const bool use_stack = zset.Size() <= cache::IndexedZSet::kIndexThreshold;
+  std::size_t n = 0;
+  zset.ForEachView([&](std::string_view m, double s) {
+    if (!accept(m, s)) return;
+    if (use_stack) {
+      stack_buf[n++] = {s, m};
+    } else {
+      heap_buf.push_back({s, m});
+      ++n;
+    }
+  });
+  const auto [begin, end] = options.has_limit ? ClampLimitRange(n, options.offset, options.count)
+                                              : std::pair<std::size_t, std::size_t>{0, n};
+  EmitSortedSlice(use_stack ? stack_buf : heap_buf.data(), n, begin, end, options.with_scores, cmp,
+                  out);
 }
 
 }  // namespace
@@ -432,7 +444,6 @@ void ExecZAdd(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t no
         }
 
         std::vector<std::pair<std::string_view, double>> updates;
-        std::optional<cache::ZSetValue> single_next;
         for (std::size_t i = 0; i < inputs.size();) {
           const std::string_view member = inputs[i].member;
           const double* original =
@@ -454,20 +465,14 @@ void ExecZAdd(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t no
           } while (i < inputs.size() && inputs[i].member == member);
 
           if (score == original) continue;
-          if (inputs.size() == 1)
-            single_next = current->SetView(member, *score);
-          else
-            updates.emplace_back(member, *score);
+          updates.emplace_back(member, *score);
         }
 
         if (added_count == 0 && changed_count == 0) return {false, std::nullopt};
         cache::ZSetValue next =
-            single_next
-                ? std::move(*single_next)
-                : (updates.size() == 1 ? current->SetView(updates[0].first, updates[0].second)
-                                       : current->SetBatchViews(updates.size(), [&](std::size_t i) {
-                                           return updates[i];
-                                         }));
+            updates.size() == 1
+                ? current->SetView(updates[0].first, updates[0].second)
+                : current->SetBatchViews(updates.size(), [&](std::size_t i) { return updates[i]; });
         return {true,
                 WithOptionalDeadline(cache::RedisObject::MakeZSet(std::move(next)), deadline_us)};
       },
@@ -609,23 +614,10 @@ void ExecZRange(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t 
             return;
           }
           const auto cmp = options.rev ? ByScoreRev : ByScore;
-          if (end <= kStackTopKLimit) {
-            ZEntryView heap[kStackTopKLimit];
-            const std::size_t n =
-                CollectTopK(*zset, end, heap, [](std::string_view, double) { return true; }, cmp);
-            EmitEntrySlice(heap, begin, std::min(end, n), options.with_scores, out);
-            return;
-          }
-          std::vector<ZEntryView> entries;
-          entries.reserve(zset->Size());
-          zset->ForEachView([&](std::string_view m, double s) { entries.push_back({s, m}); });
-          if (end < entries.size()) {
-            std::partial_sort(entries.begin(), entries.begin() + static_cast<std::ptrdiff_t>(end),
-                              entries.end(), cmp);
-          } else {
-            std::sort(entries.begin(), entries.end(), cmp);
-          }
-          EmitEntrySlice(entries.data(), begin, end, options.with_scores, out);
+          ZEntryView entries[cache::IndexedZSet::kIndexThreshold];
+          std::size_t n = 0;
+          zset->ForEachView([&](std::string_view m, double s) { entries[n++] = {s, m}; });
+          EmitSortedSlice(entries, n, begin, end, options.with_scores, cmp, out);
           return;
         }
 
@@ -639,69 +631,34 @@ void ExecZRange(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t 
           const bool bounded = options.has_limit && options.count > 0;
           const std::size_t max_take = bounded ? static_cast<std::size_t>(options.count)
                                                : std::numeric_limits<std::size_t>::max();
-          if (bounded && max_take <= kStackTopKLimit) {
-            ZEntryView buf[kStackTopKLimit];
-            std::size_t seen = 0;
-            std::size_t n = 0;
-            zset->ScoreIndex().VisitByScore(score_lower, score_upper, options.rev,
-                                            [&](std::string_view m, double s) {
-                                              if (seen++ < skip) return true;
-                                              buf[n++] = ZEntryView{s, m};
-                                              return n < max_take;
-                                            });
-            EmitEntrySlice(buf, 0, n, options.with_scores, out);
-            return;
-          }
-          std::vector<ZEntryView> buf;
+          ZEntryView stack_buf[kStackScoreRangeLimit];
+          std::vector<ZEntryView> heap_buf;
+          const bool use_stack = bounded && max_take <= kStackScoreRangeLimit;
           std::size_t seen = 0;
+          std::size_t count = 0;
           zset->ScoreIndex().VisitByScore(score_lower, score_upper, options.rev,
                                           [&](std::string_view m, double s) {
                                             if (seen++ < skip) return true;
-                                            buf.push_back(ZEntryView{s, m});
-                                            return buf.size() < max_take;
+                                            if (use_stack) {
+                                              stack_buf[count++] = ZEntryView{s, m};
+                                            } else {
+                                              heap_buf.push_back(ZEntryView{s, m});
+                                              ++count;
+                                            }
+                                            return count < max_take;
                                           });
-          EmitEntrySlice(buf.data(), 0, buf.size(), options.with_scores, out);
+          EmitEntrySlice(use_stack ? stack_buf : heap_buf.data(), 0, count, options.with_scores,
+                         out);
           return;
         }
 
-        const bool small_top_k =
-            options.has_limit && options.count > 0 &&
-            options.offset <= static_cast<std::int64_t>(kStackTopKLimit) &&
-            options.count <= static_cast<std::int64_t>(kStackTopKLimit) - options.offset;
         const auto cmp = options.mode == RangeMode::kScore ? (options.rev ? ByScoreRev : ByScore)
                                                            : (options.rev ? ByMemberRev : ByMember);
         auto accept = [&](std::string_view m, double s) {
           return options.mode == RangeMode::kScore ? ScoreInRange(s, score_lower, score_upper)
                                                    : LexInRange(m, lex_lower, lex_upper);
         };
-
-        if (small_top_k) {
-          const std::size_t begin = static_cast<std::size_t>(options.offset);
-          const std::size_t end = static_cast<std::size_t>(options.offset + options.count);
-          ZEntryView heap[kStackTopKLimit];
-          const std::size_t n = CollectTopK(*zset, end, heap, accept, cmp);
-          EmitEntrySlice(heap, std::min(begin, n), std::min(end, n), options.with_scores, out);
-          return;
-        }
-
-        std::vector<ZEntryView> entries;
-        zset->ForEachView([&](std::string_view m, double s) {
-          if (accept(m, s)) entries.push_back({s, m});
-        });
-        const auto [begin, end] =
-            options.has_limit ? ClampLimitRange(entries.size(), options.offset, options.count)
-                              : std::pair<std::size_t, std::size_t>{0, entries.size()};
-        if (begin >= end) {
-          protocol::AppendArrayHeaderFast(0, out);
-          return;
-        }
-        if (end < entries.size()) {
-          std::partial_sort(entries.begin(), entries.begin() + static_cast<std::ptrdiff_t>(end),
-                            entries.end(), cmp);
-        } else {
-          std::sort(entries.begin(), entries.end(), cmp);
-        }
-        EmitEntrySlice(entries.data(), begin, end, options.with_scores, out);
+        CollectAndEmitFiltered(*zset, options, accept, cmp, out);
       });
 }
 

@@ -114,17 +114,14 @@ std::uint64_t HashSlot::CommitRootWithViewsUnlocked(UniqueSlotRoot next_root,
   return FinalizeCommitUnlocked(std::move(next_root), next_seq, deadline_us);
 }
 
-WriteResult HashSlot::SetPlainString(std::string_view key, std::string_view value,
-                                     std::uint64_t now_us, std::uint8_t fp) {
+void HashSlot::SetPlainString(std::string_view key, std::string_view value, std::uint64_t now_us,
+                              std::uint8_t fp) {
   std::lock_guard<std::mutex> write_lock(write_mutex_);
   const SlotRoot* current = root_ptr_->load(std::memory_order_relaxed);
   const std::uint64_t next_seq = slot_seq_ + 1;
-  bool had_existing = false;
   UniqueSlotRoot next_root;
 
   if (current == nullptr || current->IsCompact()) {
-    had_existing = current != nullptr && compact_slot::FindLiveIndex(current, key, fp, now_us) !=
-                                             compact_slot::kNotFoundIdx;
     next_root.reset(compact_slot::TryUpsert(current, next_seq, key, value, 0, fp));
     if (next_root == nullptr) {
       ObjectMap promoted =
@@ -133,16 +130,12 @@ WriteResult HashSlot::SetPlainString(std::string_view key, std::string_view valu
     }
   } else {
     const auto* tree = static_cast<const TreeSlotRoot*>(current);
-    const RedisObject* found = tree->map.FindAs(key);
-    had_existing = found != nullptr && !found->IsExpired(now_us);
     ObjectMap next_map = tree->map.SetAs(key, RedisObject::MakeString(value));
     next_root.reset(new TreeSlotRoot(std::move(next_map), next_seq));
   }
 
   const std::string_view views[3] = {"SET", key, value};
-  const std::uint64_t seq =
-      CommitRootWithViewsUnlocked(std::move(next_root), next_seq, views, 3, now_us, 0);
-  return WriteResult{true, !had_existing, seq};
+  (void)CommitRootWithViewsUnlocked(std::move(next_root), next_seq, views, 3, now_us, 0);
 }
 
 WriteResult HashSlot::Del(std::string_view key, std::uint64_t now_us) {

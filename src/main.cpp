@@ -64,19 +64,12 @@ int main(int argc, char** argv) {
       config.binlog_budget_bytes = static_cast<std::size_t>(bytes);
     } else if (arg.rfind("--replica-id=", 0) == 0) {
       config.replica_id = std::string(arg.substr(13));
-    } else if (arg == "--coalesce") {
-      config.enable_coalesce = true;
-    } else if (arg == "--no-coalesce") {
-      config.enable_coalesce = false;
     } else if (arg == "--pin-cores") {
       config.pin_cores = true;
     } else if (arg.rfind("--busy-poll-us=", 0) == 0) {
       std::int64_t us = 0;
       if (!common::ParseInt64(arg.substr(15), &us) || us < 0 || us > 10'000) return 2;
       config.busy_poll_us = static_cast<int>(us);
-    } else if (arg == "--low-latency") {
-      config.enable_coalesce = false;
-      config.pin_cores = true;
     }
   }
 

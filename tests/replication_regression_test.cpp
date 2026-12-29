@@ -11,15 +11,11 @@
 #include "test_harness.h"
 
 namespace {
+using test::ReadReplica;
+
 test::Response Run(command::CommandDispatcher& dispatcher, cache::CacheEngine& engine,
                    std::initializer_list<std::string_view> args, std::uint64_t now = 1'000'000) {
   return test::Exec(dispatcher, engine, now, args);
-}
-
-test::Response ReadReplica(repl::SlaveReplicator& replica,
-                           std::initializer_list<std::string_view> args,
-                           std::uint64_t now = 1'000'000, bool enabled = true) {
-  return test::ReadReplica(replica, args, now, enabled);
 }
 
 CACHE_TEST(ReplicationWirePreservesPrimaryTimeAndDeadline) {
@@ -66,7 +62,7 @@ CACHE_TEST(HdelLastFieldCommitsOnce) {
   Run(dispatcher, engine, {"HSET", "h", "f", "v"});
   auto response = Run(dispatcher, engine, {"HDEL", "h", "f"});
   test::Require(response.integer == 1, "one field removed");
-  test::Require(!engine.Get("h", 1'000'000), "empty hash deleted");
+  test::Require(!test::GetObject(engine, "h", 1'000'000), "empty hash deleted");
   test::Require(engine.SlotForKey("h").Snapshot().published_seq == 2,
                 "removal and deletion are a single atomic write");
 }
@@ -80,7 +76,8 @@ CACHE_TEST(DelayedReplicaReplayDoesNotRestartTtl) {
   for (const auto& record : source.SlotById(slot).CopyLogsAfter(0, 10)) {
     repl::ReplicatorTestAccess::ApplyLog(replica, slot, record, 3'000'000);
   }
-  test::Require(!target.Get("ttl", 3'000'000), "replica must not resurrect expired data");
+  test::Require(!test::GetObject(target, "ttl", 3'000'000),
+                "replica must not resurrect expired data");
 }
 
 CACHE_TEST(BudgetPressureActuallyReclaimsLogs) {
@@ -248,7 +245,8 @@ CACHE_TEST(SnapshotPreservesObjectsNeededByAnInFlightExpiryExtension) {
     test::Require(replica.EnqueueFrame(frame), "replica applies post-snapshot expiry log");
   }
   test::Require(saw_expire_log, "expiry extension after snapshot replicates incrementally");
-  test::Require(source.Get("ttl", 3'000'000).has_value(), "primary extended the deadline");
+  test::Require(test::GetObject(source, "ttl", 3'000'000).has_value(),
+                "primary extended the deadline");
   test::RequireEqual(ReadReplica(replica, {"GET", "ttl"}, 3'000'000).text, "v",
                      "snapshot must preserve prerequisites for later committed logs");
 }

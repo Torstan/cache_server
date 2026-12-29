@@ -72,10 +72,10 @@ class alignas(64) HashSlot {
     return StringLookupStatus::kFound;
   }
 
-  WriteResult SetPlainString(std::string_view key, std::string_view value, std::uint64_t now_us,
-                             std::uint8_t fp);
-  WriteResult SetPlainString(std::string_view key, std::string_view value, std::uint64_t now_us) {
-    return SetPlainString(key, value, now_us, compact_slot::FingerprintForKey(key));
+  void SetPlainString(std::string_view key, std::string_view value, std::uint64_t now_us,
+                      std::uint8_t fp);
+  void SetPlainString(std::string_view key, std::string_view value, std::uint64_t now_us) {
+    SetPlainString(key, value, now_us, compact_slot::FingerprintForKey(key));
   }
 
   // Visits every non-expired key and its object type without materializing an

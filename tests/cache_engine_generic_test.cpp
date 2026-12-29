@@ -8,6 +8,7 @@
 #include "cache/binlog.h"
 #include "cache/cache_engine.h"
 #include "cache/redis_object.h"
+#include "resp_test_utils.h"
 #include "test_harness.h"
 
 namespace {
@@ -36,7 +37,7 @@ CACHE_TEST(GenericSetAndGet) {
   test::Require(r.changed, "set changed");
   test::Require(r.created, "created");
 
-  auto obj = engine.Get("k", now);
+  auto obj = test::GetObject(engine, "k", now);
   test::Require(obj.has_value(), "get found");
   const cache::PackedString* value = obj.value().StringValue();
   test::Require(value != nullptr, "string pointer exists");
@@ -45,7 +46,7 @@ CACHE_TEST(GenericSetAndGet) {
 
 CACHE_TEST(GenericGetMissing) {
   cache::CacheEngine engine;
-  auto obj = engine.Get("missing", 1'000'000);
+  auto obj = test::GetObject(engine, "missing", 1'000'000);
   test::Require(!obj.has_value(), "get missing returns nullopt");
 }
 
@@ -62,7 +63,7 @@ CACHE_TEST(GenericUpdateCreates) {
       []() { return MakeRecord({"SET", "k", "new"}); }, now);
 
   test::Require(r.created, "created");
-  auto obj = engine.Get("k", now);
+  auto obj = test::GetObject(engine, "k", now);
   test::Require(obj.has_value(), "created key found");
   const cache::PackedString* value = obj.value().StringValue();
   test::Require(value != nullptr, "string pointer exists");
@@ -83,7 +84,7 @@ CACHE_TEST(GenericUpdateModifies) {
       []() { return MakeRecord({"SET", "k", "new"}); }, now);
 
   test::Require(!r.created, "not created");
-  auto obj = engine.Get("k", now);
+  auto obj = test::GetObject(engine, "k", now);
   test::Require(obj.has_value(), "modified key found");
   const cache::PackedString* value = obj.value().StringValue();
   test::Require(value != nullptr, "string pointer exists");
@@ -115,7 +116,7 @@ CACHE_TEST(GenericMutateDeletesExistingKey) {
       []() { return MakeRecord({"CUSTOMDEL", "k"}); }, now);
 
   test::Require(result.changed, "MutateKey delete changes key");
-  test::Require(!engine.Get("k", now).has_value(), "MutateKey deletes key");
+  test::Require(!test::GetObject(engine, "k", now).has_value(), "MutateKey deletes key");
 }
 
 CACHE_TEST(GenericMutateNoOpDoesNotAppendLog) {
