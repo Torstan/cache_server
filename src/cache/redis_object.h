@@ -9,6 +9,7 @@
 #include <variant>
 
 #include "cache/binlog.h"
+#include "cache/zset_value.h"
 #include "immutable_container/immutable_hash_trie.h"
 #include "immutable_container/imt_map.h"
 #include "immutable_container/imt_set.h"
@@ -31,7 +32,6 @@ struct WriteResult {
 
 using HashCollectionPolicy = immutable_container::HashTriePolicy<128, 4096, 3, 32, 2048>;
 using SetCollectionPolicy = immutable_container::HashTriePolicy<128, 4096, 3, 32, 2048>;
-using ZSetCollectionPolicy = immutable_container::HashTriePolicy<128, 4096, 3, 32, 2048>;
 
 template <typename Value, typename Policy>
 using CollectionBackend = immutable_container::AdaptiveImmutableHash<Value, AtomicRefCount, Policy>;
@@ -40,8 +40,7 @@ using HashValue = ImtMap<PackedString, PackedString, PackedStringLess, AtomicRef
                          CollectionBackend<PackedString, HashCollectionPolicy>>;
 using SetValue = ImtSet<PackedString, PackedStringLess, AtomicRefCount,
                         CollectionBackend<immutable_container::UnitValue, SetCollectionPolicy>>;
-using ZSetValue = ImtMap<PackedString, double, PackedStringLess, AtomicRefCount,
-                         CollectionBackend<double, ZSetCollectionPolicy>>;
+using ZSetValue = IndexedZSet;
 
 enum class RedisObjectType : std::uint8_t { kString, kHash, kSet, kZSet };
 

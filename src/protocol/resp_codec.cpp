@@ -49,40 +49,18 @@ void ReserveGeometric(std::string* out, std::size_t extra) {
 }
 
 void AppendPrefixedLineFast(char prefix, std::string_view value, std::string* out) {
-  if (value.size() <= 120) {
-    char buf[128];
-    buf[0] = prefix;
-    if (!value.empty()) std::memcpy(buf + 1, value.data(), value.size());
-    buf[1 + value.size()] = '\r';
-    buf[2 + value.size()] = '\n';
-    out->append(buf, value.size() + 3);
-    return;
+  const std::size_t extra = value.size() + 3;
+  ReserveGeometric(out, extra);
+  const std::size_t old_size = out->size();
+  out->resize(old_size + extra);
+  char* dst = out->data() + old_size;
+  *dst++ = prefix;
+  if (!value.empty()) {
+    std::memcpy(dst, value.data(), value.size());
+    dst += value.size();
   }
-  ReserveGeometric(out, value.size() + 3);
-  out->push_back(prefix);
-  out->append(value);
-  out->append("\r\n", 2);
-}
-
-void AppendSimpleStringFast(std::string_view value, std::string* out) {
-  AppendPrefixedLineFast('+', value, out);
-}
-
-void AppendIntegerFast(std::int64_t value, std::string* out) {
-  char buf[32];
-  char* end = buf + sizeof(buf);
-  char* cur = end;
-  *--cur = '\n';
-  *--cur = '\r';
-  std::uint64_t mag = static_cast<std::uint64_t>(value);
-  if (value < 0) mag = std::uint64_t{0} - mag;
-  do {
-    *--cur = static_cast<char>('0' + (mag % 10));
-    mag /= 10;
-  } while (mag != 0);
-  if (value < 0) *--cur = '-';
-  *--cur = ':';
-  out->append(cur, static_cast<std::size_t>(end - cur));
+  *dst++ = '\r';
+  *dst = '\n';
 }
 
 redis::RespStatus ReadCrlfLine(std::string_view input, std::size_t start,
@@ -143,9 +121,9 @@ redis::RespStatus ParseBulkElement(std::string_view input, std::size_t pos,
   return redis::RespStatus::kOk;
 }
 
-BulkArrayResult ParseFlatBulkArray(
-    std::string_view input, std::vector<std::string_view>* out, redis::RespLimits limits,
-    const std::function<bool(std::string_view, std::size_t)>& accept) {
+template <typename Accept>
+BulkArrayResult ParseFlatBulkArray(std::string_view input, std::vector<std::string_view>* out,
+                                   redis::RespLimits limits, const Accept& accept) {
   out->clear();
   if (input.empty()) return {redis::RespStatus::kNeedMore, 0, ""};
   if (input[0] != '*') {
@@ -335,6 +313,21 @@ bool RespCodec::NextCommandViews(std::vector<std::string_view>* args_out,
   return true;
 }
 
+bool RespCodec::NextCommandViewsFn(std::vector<std::string_view>* args_out, AcceptFn accept) {
+  args_out->clear();
+  if (protocol_error_) return false;
+  const std::string_view unread(stream_.get() + read_offset_, stream_size_ - read_offset_);
+  const BulkArrayResult res = ParseFlatBulkArray(unread, args_out, limits_, accept);
+  if (res.status == redis::RespStatus::kNeedMore) return false;
+  if (res.status != redis::RespStatus::kOk) {
+    protocol_error_ = true;
+    protocol_error_text_ = res.error;
+    return false;
+  }
+  read_offset_ += res.consumed;
+  return true;
+}
+
 void RespCodec::Compact() {
   if (read_offset_ >= stream_size_) {
     stream_size_ = 0;
@@ -351,11 +344,55 @@ void RespCodec::Compact() {
   }
 }
 
+void AppendSimpleStringFast(std::string_view value, std::string* out) {
+  AppendPrefixedLineFast('+', value, out);
+}
+
+void AppendIntegerFast(std::int64_t value, std::string* out) {
+  char buf[32];
+  char* end = buf + sizeof(buf);
+  char* cur = end;
+  *--cur = '\n';
+  *--cur = '\r';
+  std::uint64_t mag = static_cast<std::uint64_t>(value);
+  if (value < 0) mag = std::uint64_t{0} - mag;
+  do {
+    *--cur = static_cast<char>('0' + (mag % 10));
+    mag /= 10;
+  } while (mag != 0);
+  if (value < 0) *--cur = '-';
+  *--cur = ':';
+  const std::size_t len = static_cast<std::size_t>(end - cur);
+  ReserveGeometric(out, len);
+  out->append(cur, len);
+}
+
+void AppendArrayHeaderFast(std::size_t count, std::string* out) {
+  char buf[32];
+  char* end = buf + sizeof(buf);
+  char* cur = end;
+  *--cur = '\n';
+  *--cur = '\r';
+  std::size_t n = count;
+  do {
+    *--cur = static_cast<char>('0' + (n % 10));
+    n /= 10;
+  } while (n != 0);
+  *--cur = '*';
+  const std::size_t len = static_cast<std::size_t>(end - cur);
+  ReserveGeometric(out, len);
+  out->append(cur, len);
+}
+
 void AppendBulkStringFast(std::string_view value, std::string* out) {
   const std::size_t len = value.size();
   if (len < 100) {
-    char buf[128];
-    char* w = buf;
+    const std::size_t hl = len >= 10 ? 5 : 4;
+    const std::size_t extra = hl + len + 2;
+    ReserveGeometric(out, extra);
+    const std::size_t old_size = out->size();
+    out->resize(old_size + extra);
+    char* w = out->data() + old_size;
     *w++ = '$';
     if (len >= 10) *w++ = static_cast<char>('0' + (len / 10));
     *w++ = static_cast<char>('0' + (len % 10));
@@ -366,8 +403,7 @@ void AppendBulkStringFast(std::string_view value, std::string* out) {
       w += len;
     }
     *w++ = '\r';
-    *w++ = '\n';
-    out->append(buf, static_cast<std::size_t>(w - buf));
+    *w = '\n';
     return;
   }
   char hdr[24];
@@ -383,13 +419,23 @@ void AppendBulkStringFast(std::string_view value, std::string* out) {
   for (int i = d - 1; i >= 0; --i) hdr[hl++] = digits[i];
   hdr[hl++] = '\r';
   hdr[hl++] = '\n';
-  ReserveGeometric(out, static_cast<std::size_t>(hl) + len + 2);
-  out->append(hdr, static_cast<std::size_t>(hl));
-  out->append(value);
-  out->append("\r\n", 2);
+  const std::size_t extra = static_cast<std::size_t>(hl) + len + 2;
+  ReserveGeometric(out, extra);
+  const std::size_t old_size = out->size();
+  out->resize(old_size + extra);
+  char* w = out->data() + old_size;
+  std::memcpy(w, hdr, static_cast<std::size_t>(hl));
+  w += hl;
+  std::memcpy(w, value.data(), len);
+  w += len;
+  *w++ = '\r';
+  *w = '\n';
 }
 
-void AppendNullBulkFast(std::string* out) { out->append("$-1\r\n", 5); }
+void AppendNullBulkFast(std::string* out) {
+  ReserveGeometric(out, 5);
+  out->append("$-1\r\n", 5);
+}
 
 void AppendErrorFast(std::string_view value, std::string* out) {
   AppendPrefixedLineFast('-', value, out);

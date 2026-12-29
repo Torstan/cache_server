@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -25,7 +26,14 @@ struct SlotSnapshot {
 
 enum class StringLookupStatus : std::uint8_t { kFound, kNotFound, kWrongType };
 
-class HashSlot {
+struct SlotRootDeleter {
+  void operator()(const SlotRoot* ptr) const noexcept {
+    DeleteSlotRoot(const_cast<SlotRoot*>(ptr));
+  }
+};
+using UniqueSlotRoot = std::unique_ptr<const SlotRoot, SlotRootDeleter>;
+
+class alignas(64) HashSlot {
  public:
   HashSlot();
   ~HashSlot();
@@ -35,15 +43,31 @@ class HashSlot {
   HashSlot(HashSlot&&) = delete;
   HashSlot& operator=(HashSlot&&) = delete;
 
-  // Binds this cold slot to an external hot root pointer and shared EBR domain
-  // owned by CacheEngine. Must be called before use.
-  void Bind(std::atomic<const SlotRoot*>* external_root, EbrDomain* ebr) noexcept;
+  // Binds this cold slot to an external hot root pointer, shared EBR domain,
+  // and optional engine-wide expiring-key hint. Must be called before use.
+  void Bind(std::atomic<const SlotRoot*>* external_root, EbrDomain* ebr,
+            std::atomic<bool>* any_expiring = nullptr) noexcept;
 
   template <typename Fn>
   static StringLookupStatus VisitStringInRoot(const SlotRoot* root, std::string_view key,
-                                              std::uint64_t now_us, Fn&& fn) {
+                                              std::uint8_t fp, std::uint64_t now_us, Fn&& fn) {
     if (root == nullptr) return StringLookupStatus::kNotFound;
-    const RedisObject* found = root->map.FindAs(key);
+    if (root->IsCompact()) {
+      const std::size_t idx = compact_slot::FindIndex(root, key, fp);
+      if (idx == compact_slot::kNotFoundIdx) return StringLookupStatus::kNotFound;
+      if (root->HasDeadlines()) {
+        const std::uint64_t dl = compact_slot::Deadlines(root)[idx];
+        if (dl != 0 && now_us >= dl) return StringLookupStatus::kNotFound;
+      }
+      const std::uint16_t* offs = compact_slot::Offsets(root);
+      const char* arena = compact_slot::Arena(root);
+      const std::uint16_t v0 = offs[2 * idx + 1];
+      const std::uint16_t v1 = offs[2 * idx + 2];
+      fn(std::string_view(arena + v0, static_cast<std::size_t>(v1 - v0)));
+      return StringLookupStatus::kFound;
+    }
+    const auto* tree = static_cast<const TreeSlotRoot*>(root);
+    const RedisObject* found = tree->map.FindAs(key);
     if (found == nullptr || found->IsExpired(now_us)) return StringLookupStatus::kNotFound;
     const PackedString* str = found->StringValue();
     if (str == nullptr) {
@@ -53,7 +77,12 @@ class HashSlot {
     return StringLookupStatus::kFound;
   }
 
-  WriteResult SetPlainString(std::string_view key, std::string_view value, std::uint64_t now_us);
+  WriteResult SetPlainString(std::string_view key, std::string_view value, std::uint64_t now_us,
+                             std::uint8_t fp);
+  WriteResult SetPlainString(std::string_view key, std::string_view value, std::uint64_t now_us) {
+    return SetPlainString(key, value, now_us, compact_slot::FingerprintForKey(key));
+  }
+
   // Visitor references are valid only for the duration of each callback.
   void ForEachLiveObject(
       std::uint64_t now_us,
@@ -64,7 +93,61 @@ class HashSlot {
                         std::uint64_t now_us) {
     std::lock_guard<std::mutex> write_lock(write_mutex_);
     const SlotRoot* current = root_ptr_->load(std::memory_order_relaxed);
-    const RedisObject* found = current != nullptr ? current->map.FindAs(key) : nullptr;
+    if (current == nullptr || current->IsCompact()) {
+      const std::uint8_t fp = compact_slot::FingerprintForKey(key);
+      const std::size_t idx = current != nullptr ? compact_slot::FindIndex(current, key, fp)
+                                                 : compact_slot::kNotFoundIdx;
+      std::optional<RedisObject> existing_obj;
+      const RedisObject* live = nullptr;
+      if (idx != compact_slot::kNotFoundIdx) {
+        const auto entry = compact_slot::EntryAt(current, idx);
+        if (entry.deadline_us == 0 || now_us < entry.deadline_us) {
+          existing_obj = RedisObject::MakeString(entry.value);
+          if (entry.deadline_us != 0) {
+            existing_obj = std::move(*existing_obj).WithDeadline(entry.deadline_us);
+          }
+          live = &*existing_obj;
+        }
+      }
+      const bool had_existing = live != nullptr;
+      MutationResult mutation = mutator(live);
+      if (!mutation.changed) {
+        return WriteResult{false, false, slot_seq_};
+      }
+
+      const std::uint64_t next_seq = slot_seq_ + 1;
+      const auto deadline_us = mutation.object ? mutation.object->DeadlineUs() : 0;
+      UniqueSlotRoot next_root;
+      if (!mutation.object.has_value()) {
+        if (!had_existing || idx == compact_slot::kNotFoundIdx) {
+          return WriteResult{false, false, slot_seq_};
+        }
+        next_root.reset(compact_slot::EraseAt(current, next_seq, idx));
+      } else if (const PackedString* str = mutation.object->StringValue(); str != nullptr) {
+        next_root.reset(
+            compact_slot::TryUpsert(current, next_seq, key, str->View(), deadline_us, fp));
+        if (next_root == nullptr) {
+          ObjectMap promoted =
+              compact_slot::ToObjectMap(current).SetAs(key, std::move(*mutation.object));
+          next_root.reset(new TreeSlotRoot(std::move(promoted), next_seq));
+        }
+      } else {
+        ObjectMap promoted =
+            compact_slot::ToObjectMap(current).SetAs(key, std::move(*mutation.object));
+        next_root.reset(new TreeSlotRoot(std::move(promoted), next_seq));
+      }
+
+      BinlogRecord record;
+      if (log_writes_) {
+        record = mutation.record ? std::move(*mutation.record) : build_record();
+      }
+      const std::uint64_t committed = CommitRootUnlocked(std::move(next_root), next_seq,
+                                                         std::move(record), now_us, deadline_us);
+      return WriteResult{true, !had_existing && mutation.object.has_value(), committed};
+    }
+
+    const auto* tree = static_cast<const TreeSlotRoot*>(current);
+    const RedisObject* found = tree->map.FindAs(key);
     const RedisObject* live = (found != nullptr && !found->IsExpired(now_us)) ? found : nullptr;
     const bool had_existing = live != nullptr;
 
@@ -76,10 +159,9 @@ class HashSlot {
     const auto deadline_us = mutation.object ? mutation.object->DeadlineUs() : 0;
     ObjectMap next_map;
     if (mutation.object.has_value()) {
-      next_map = current != nullptr ? current->map.SetAs(key, std::move(*mutation.object))
-                                    : ObjectMap{}.SetAs(key, std::move(*mutation.object));
+      next_map = tree->map.SetAs(key, std::move(*mutation.object));
     } else {
-      auto erased = (had_existing && current != nullptr) ? current->map.EraseAs(key) : std::nullopt;
+      auto erased = had_existing ? tree->map.EraseAs(key) : std::nullopt;
       if (!erased) return WriteResult{false, false, slot_seq_};
       next_map = std::move(*erased);
     }
@@ -88,9 +170,16 @@ class HashSlot {
     if (log_writes_) {
       record = mutation.record ? std::move(*mutation.record) : build_record();
     }
-    const std::uint64_t next_seq =
-        CommitUnlocked(std::move(next_map), std::move(record), now_us, deadline_us);
-    return WriteResult{true, !had_existing && mutation.object.has_value(), next_seq};
+    const std::uint64_t next_seq = slot_seq_ + 1;
+    UniqueSlotRoot next_root(new TreeSlotRoot(std::move(next_map), next_seq));
+    const std::uint64_t committed =
+        CommitRootUnlocked(std::move(next_root), next_seq, std::move(record), now_us, deadline_us);
+    return WriteResult{true, !had_existing && mutation.object.has_value(), committed};
+  }
+
+  bool HasExpiringKeys(std::uint64_t now_us) const noexcept {
+    const std::uint64_t min_dl = min_deadline_us_.load(std::memory_order_acquire);
+    return min_dl != 0 && now_us >= min_dl;
   }
 
   WriteResult Del(std::string_view key, std::uint64_t now_us);
@@ -114,15 +203,24 @@ class HashSlot {
   EbrDomain& Domain() const noexcept { return *ebr_; }
   ObjectMap SnapshotMap() const;
   void PublishRootUnlocked(const SlotRoot* next_root);
-  std::uint64_t CommitUnlocked(ObjectMap next_map, BinlogRecord record, std::uint64_t now_us,
-                               std::uint64_t deadline_us);
+  std::uint64_t CommitRootUnlocked(UniqueSlotRoot next_root, std::uint64_t next_seq,
+                                   BinlogRecord record, std::uint64_t now_us,
+                                   std::uint64_t deadline_us);
+  std::uint64_t CommitRootWithViewsUnlocked(UniqueSlotRoot next_root, std::uint64_t next_seq,
+                                            const std::string_view* log_views, std::size_t argc,
+                                            std::uint64_t now_us, std::uint64_t deadline_us);
+  void RecordDeadlineUnlocked(std::uint64_t deadline_us) noexcept;
+  void RefreshMinDeadlineUnlocked() noexcept;
 
   mutable std::mutex write_mutex_;
   BinlogBuffer binlog_buffer_;
   std::uint64_t slot_seq_ = 0;
-  bool log_writes_ = true;
   std::atomic<const SlotRoot*>* root_ptr_ = nullptr;
   EbrDomain* ebr_ = nullptr;
+  std::atomic<bool>* any_expiring_ = nullptr;
+  std::atomic<std::uint64_t> min_deadline_us_{0};
+  std::atomic<std::size_t> retained_log_bytes_{0};
+  bool log_writes_ = true;
 };
 
 }  // namespace cache

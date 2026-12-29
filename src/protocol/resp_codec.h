@@ -34,6 +34,8 @@ BulkArrayResult UnpackBulkArray(
 
 class RespCodec {
  public:
+  using AcceptFn = bool (*)(std::string_view, std::size_t);
+
   explicit RespCodec(std::size_t max_stream_bytes = 64 * 1024 * 1024,
                      std::size_t max_bulk_bytes = 64 * 1024 * 1024,
                      std::size_t max_array_elements = 1024);
@@ -61,6 +63,7 @@ class RespCodec {
   // or Compact() call.
   bool NextCommandViews(std::vector<std::string_view>* args_out,
                         const std::function<bool(std::string_view, std::size_t)>& accept = {});
+  bool NextCommandViewsFn(std::vector<std::string_view>* args_out, AcceptFn accept = nullptr);
   void Compact();
   bool HasProtocolError() const { return protocol_error_; }
   const std::string& ProtocolError() const { return protocol_error_text_; }
@@ -80,6 +83,9 @@ class RespCodec {
   std::string protocol_error_text_;
 };
 
+void AppendSimpleStringFast(std::string_view value, std::string* out);
+void AppendIntegerFast(std::int64_t value, std::string* out);
+void AppendArrayHeaderFast(std::size_t count, std::string* out);
 void AppendBulkStringFast(std::string_view value, std::string* out);
 void AppendNullBulkFast(std::string* out);
 void AppendErrorFast(std::string_view value, std::string* out);

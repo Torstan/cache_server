@@ -9,25 +9,25 @@ namespace repl {
 struct ReplicatorTestAccess {
   static void ApplyLog(SlaveReplicator& slave, std::size_t slot, const cache::BinlogRecord& record,
                        std::uint64_t now) {
-    std::lock_guard<std::mutex> lock(slave.mutex_);
+    std::unique_lock<std::shared_mutex> lock(slave.mutex_);
     slave.ApplyLog(slot, record, now);
   }
   static bool ApplyRecord(SlaveReplicator& slave, const cache::BinlogRecord& record,
                           std::uint64_t now) {
-    std::lock_guard<std::mutex> lock(slave.mutex_);
+    std::unique_lock<std::shared_mutex> lock(slave.mutex_);
     return record.args.size() >= 2 &&
            slave.ApplyRecord(record, now, common::SlotForKey(record.args[1]));
   }
   static std::uint64_t AppliedSeq(const SlaveReplicator& slave, std::size_t slot) {
-    std::lock_guard<std::mutex> lock(slave.mutex_);
+    std::shared_lock<std::shared_mutex> lock(slave.mutex_);
     return slot < slave.slots_.size() ? slave.slots_[slot].applied_seq : 0;
   }
   static void StartSession(SlaveReplicator& slave, std::string session) {
-    std::lock_guard<std::mutex> lock(slave.mutex_);
+    std::unique_lock<std::shared_mutex> lock(slave.mutex_);
     slave.session_id_ = std::move(session);
   }
   static SlaveReplicator::SlotState State(const SlaveReplicator& slave, std::size_t slot) {
-    std::lock_guard<std::mutex> lock(slave.mutex_);
+    std::shared_lock<std::shared_mutex> lock(slave.mutex_);
     return slot < slave.slots_.size() ? slave.slots_[slot].state
                                       : SlaveReplicator::SlotState::kOffline;
   }

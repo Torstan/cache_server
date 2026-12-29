@@ -228,14 +228,14 @@ CACHE_TEST(BinlogBufferReleasesBackingMemoryWhenEmptied) {
   for (auto& buffer : buffers) {
     cache::BinlogRecord record;
     record.seq = 1;
-    record.args = {"SET", "k", "v"};
+    record.args = {"SET", "k", std::string(2048, 'x')};
     buffer.Append(std::move(record));
   }
 
 #if defined(__APPLE__) && !defined(CACHE_HAS_SANITIZER_ALLOCATOR)
   const std::size_t after_append = live_heap_bytes();
-  test::Require(after_append >= baseline + 8 * 1024 * 1024,
-                "deque blocks are allocated across touched buffers");
+  test::Require(after_append >= baseline + 6 * 1024 * 1024,
+                "flat binlog arenas are allocated across touched buffers");
 #endif
 
   for (auto& buffer : buffers) {
@@ -486,14 +486,14 @@ CACHE_TEST(EbrDomainReclaimsRetiredItemsAcrossThreadsAndLifecycle) {
       std::this_thread::yield();
     }
     domain.TryReclaim();
-    test::Require(destroyed.load(std::memory_order_relaxed) == 26,
-                  "background TryReclaim drains orphans while live writer keeps its own buckets");
+    test::Require(destroyed.load(std::memory_order_relaxed) == 34,
+                  "background TryReclaim drains orphans and live idle writer rings");
     trigger_reclaim.store(true, std::memory_order_release);
     while (!writer_reclaimed.load(std::memory_order_acquire)) {
       std::this_thread::yield();
     }
     test::Require(destroyed.load(std::memory_order_relaxed) == 34,
-                  "owning thread TryReclaim drains all locally retired items while idle");
+                  "owning thread TryReclaim is an idempotent no-op once background drained ring");
     stop_writer.store(true, std::memory_order_release);
     idle_writer.join();
 
@@ -643,4 +643,62 @@ CACHE_TEST(CacheEngineConcurrentLockFreeReadsWritesAndSnapshots) {
 
   test::Require(!failed.load(std::memory_order_relaxed),
                 "concurrent lock-free reads, batch visits, writes, and snapshots stay consistent");
+}
+
+CACHE_TEST(CompactSlotRootHandlesLifecyclePromotionAndSeqPreservation) {
+  BoundSlotFixture fixture;
+  cache::HashSlot& slot = fixture.slot;
+  constexpr std::uint64_t t0 = 1'000'000;
+
+  // Single string write stays compact.
+  auto w1 = slot.SetPlainString("k1", "value-larger-than-14-bytes", t0);
+  test::Require(w1.changed && w1.created && w1.seq == 1, "first compact string write");
+  test::Require(fixture.root.load()->IsCompact(), "single-key string slot uses CompactSlotRoot");
+  test::Require(!fixture.root.load()->HasDeadlines(), "no deadlines keeps compact header tight");
+
+  // Expire sets deadline on compact slot and updates HasExpiringKeys.
+  test::Require(slot.Expire("k1", 2, t0), "expire updates compact slot");
+  test::Require(fixture.root.load()->IsCompact() && fixture.root.load()->HasDeadlines(),
+                "compact slot tracks deadlines inline");
+  test::Require(!slot.HasExpiringKeys(t0 + 1'000'000), "not yet expiring");
+  test::Require(slot.HasExpiringKeys(t0 + 2'000'000), "expiring at deadline");
+
+  // Delete last key preserves published_seq via empty CompactSlotRoot.
+  auto d1 = slot.Del("k1", t0);
+  test::Require(d1.changed && d1.seq == 3, "delete removes key and increments seq");
+  test::Require(slot.PublishedSeq() == 3, "published_seq preserved after deleting last key");
+  test::Require(fixture.root.load() != nullptr && fixture.root.load()->IsCompact(),
+                "empty slot with seq > 0 remains compact");
+  test::Require(!fixture.Get("k1", t0).has_value(), "deleted key is gone");
+
+  // Oversized string (> 4096 B) promotes cleanly to TreeSlotRoot without losing prior keys.
+  slot.SetPlainString("small", "tiny", t0);
+  const std::string huge(5000, 'H');
+  slot.SetPlainString("huge", huge, t0);
+  test::Require(!fixture.root.load()->IsCompact(), "oversized value promotes to TreeSlotRoot");
+  test::RequireEqual(fixture.Get("small", t0)->StringValue()->ToString(), "tiny",
+                     "existing key preserved on promotion");
+  test::RequireEqual(fixture.Get("huge", t0)->StringValue()->ToString(), huge,
+                     "oversized value readable after promotion");
+
+  // Replica snapshot of pure strings installs directly as CompactSlotRoot.
+  cache::ObjectMap snap_map;
+  snap_map = snap_map.Set(cache::PackedString("r1"), cache::RedisObject::MakeString("rv1"));
+  snap_map = snap_map.Set(cache::PackedString("r2"),
+                          cache::RedisObject::MakeString("rv2").WithDeadline(t0 + 5'000'000));
+  slot.InstallReplicaSnapshot(snap_map, 99);
+  test::Require(fixture.root.load()->IsCompact() && fixture.root.load()->HasDeadlines(),
+                "replica string snapshot installs compactly");
+  test::Require(slot.PublishedSeq() == 99, "replica snapshot seq preserved");
+  slot.MarkReplicaAppliedSeq(105);
+  test::Require(fixture.root.load()->IsCompact() && slot.PublishedSeq() == 105,
+                "MarkReplicaAppliedSeq clones compact slot cleanly");
+  slot.SetReplicaDeadline("r1", t0 + 3'000'000);
+  test::Require(fixture.Get("r1", t0)->DeadlineUs() == t0 + 3'000'000,
+                "SetReplicaDeadline updates compact slot deadline");
+  test::Require(slot.DeleteExpired(10, t0 + 4'000'000) == 1,
+                "DeleteExpired deletes expired key directly from compact slot");
+  test::Require(!fixture.Get("r1", t0 + 4'000'000).has_value() &&
+                    fixture.Get("r2", t0 + 4'000'000).has_value(),
+                "non-expired sibling key remains live after compact expiry");
 }

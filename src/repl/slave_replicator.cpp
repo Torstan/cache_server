@@ -6,6 +6,7 @@
 #include "common/hash.h"
 #include "common/parse_utils.h"
 #include "common/time.h"
+#include "protocol/resp_codec.h"
 #include "repl/snapshot_codec.h"
 
 namespace repl {
@@ -16,14 +17,18 @@ SlaveReplicator::SlaveReplicator(cache::CacheEngine* engine)
 }
 
 bool SlaveReplicator::EnqueueFrame(const Frame& frame) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::unique_lock<std::shared_mutex> lock(mutex_);
   if (!engine_) return false;
   if (frame.subcmd == Subcmd::kBegin) {
     if (frame.session_id.empty() || (!frame.reset && frame.session_id != session_id_)) return false;
     if (frame.reset) {
       for (std::size_t slot = 0; slot < slots_.size(); ++slot) {
-        slots_[slot] = {};
-        engine_->InstallSlotReplicaSnapshot(slot, {}, 0);
+        auto& st = slots_[slot];
+        if (st.state != SlotState::kOffline || st.applied_seq != 0 || st.need_snapshot ||
+            engine_->SlotById(slot).PublishedSeq() != 0) {
+          st = {};
+          engine_->InstallSlotReplicaSnapshot(slot, {}, 0);
+        }
       }
     }
     session_id_ = frame.session_id;
@@ -71,7 +76,7 @@ bool SlaveReplicator::ApplyRecord(const cache::BinlogRecord& record, std::uint64
       !dispatcher_.IsWriteCommand(record.args[0]))
     return false;
   // The primary emits one DEL per key; replay must never write another slot.
-  if (common::ToUpperAscii(record.args[0]) == "DEL") {
+  if (common::EqualsIgnoreCaseAscii(record.args[0], "DEL")) {
     if (record.args.size() != 2) return false;
     // DEL also represents primary expiry. Remove the stored object even when
     // its deadline has elapsed; ordinary client DEL only sees live objects.
@@ -109,7 +114,7 @@ bool SlaveReplicator::ApplySnapshot(const Frame& frame) {
 
 protocol::Response SlaveReplicator::ExecuteReadViews(const std::vector<std::string_view>& args,
                                                      std::uint64_t now, bool enabled) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::shared_lock<std::shared_mutex> lock(mutex_);
   if (!engine_) return protocol::Response::Error("TRYAGAIN replica is unavailable");
   if (!enabled) {
     if (!args.empty() && dispatcher_.IsWriteCommand(args[0])) {
@@ -122,12 +127,35 @@ protocol::Response SlaveReplicator::ExecuteReadViews(const std::vector<std::stri
   });
 }
 
+void SlaveReplicator::ExecuteReadViewsDirect(const std::vector<std::string_view>& args,
+                                             std::uint64_t now, bool enabled, std::string* out) {
+  std::shared_lock<std::shared_mutex> lock(mutex_);
+  if (!engine_) {
+    protocol::AppendErrorFast("TRYAGAIN replica is unavailable", out);
+    return;
+  }
+  if (!enabled) {
+    if (!args.empty() && dispatcher_.IsWriteCommand(args[0])) {
+      protocol::AppendErrorFast("READONLY replica does not accept writes", out);
+      return;
+    }
+    protocol::AppendErrorFast("READONLY replica reads are disabled", out);
+    return;
+  }
+  dispatcher_.ExecuteReadOnlyDirect(
+      args, *engine_, now,
+      [&](std::size_t slot) {
+        return slot < slots_.size() && slots_[slot].state == SlotState::kOnline;
+      },
+      out);
+}
+
 std::string SlaveReplicator::CurrentSessionId() const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::shared_lock<std::shared_mutex> lock(mutex_);
   return session_id_;
 }
 std::vector<std::pair<std::size_t, std::uint64_t>> SlaveReplicator::Positions() const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::shared_lock<std::shared_mutex> lock(mutex_);
   std::vector<std::pair<std::size_t, std::uint64_t>> positions;
   positions.reserve(slots_.size());
   for (std::size_t i = 0; i < slots_.size(); ++i) {

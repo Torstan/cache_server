@@ -13,6 +13,62 @@ namespace command {
 
 using CommandArgsView = const std::vector<std::string_view>&;
 using CommandHandler = protocol::Response (*)(CommandArgsView, cache::CacheEngine&, std::uint64_t);
+using DirectCommandHandler = void (*)(CommandArgsView, cache::CacheEngine&, std::uint64_t,
+                                      std::string*);
+
+// Direct zero-copy RESP2 serializers for hot-path commands.
+void ExecGetDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                   std::string* out);
+void ExecMGetDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                    std::string* out);
+void ExecSetDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                   std::string* out);
+void ExecIncrDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                    std::string* out);
+void ExecDecrDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                    std::string* out);
+void ExecIncrByDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                      std::string* out);
+void ExecDecrByDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                      std::string* out);
+void ExecHGetDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                    std::string* out);
+void ExecHMGetDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                     std::string* out);
+void ExecHGetAllDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                       std::string* out);
+void ExecHSetDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                    std::string* out);
+void ExecHMSetDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                     std::string* out);
+void ExecHExistsDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                       std::string* out);
+void ExecHLenDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                    std::string* out);
+void ExecHStrLenDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                       std::string* out);
+void ExecHIncrByDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                       std::string* out);
+void ExecSIsMemberDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                         std::string* out);
+void ExecSCardDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                     std::string* out);
+void ExecSAddDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                    std::string* out);
+void ExecZScoreDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                      std::string* out);
+void ExecZCardDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                     std::string* out);
+void ExecZAddDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                    std::string* out);
+void ExecZIncrByDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                       std::string* out);
+void ExecZRangeDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                      std::string* out);
+void ExecExistsDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                      std::string* out);
+void ExecDelDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                   std::string* out);
 
 // String commands
 protocol::Response ExecSet(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us);

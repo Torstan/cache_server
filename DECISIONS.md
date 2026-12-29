@@ -40,6 +40,8 @@
 
 **Phase 2 独立复核**：独立只读审查者（[Phase 2 Independent Reviewer](conversation://910d56d6-f709-489d-8825-4252fa05c0ee)）核对了 `AdaptiveCoalescer` 边界与溢出安全、完整 tick 周期防自锁、`ActiveConnectionGuard` 生命周期、非 Apple 编译隔离、`libco` `co_eventloop` 协作及文档同步，结论 **Approve**（0 Critical / 0 P1 / 0 P2，已顺手采纳参数命名与注释打磨建议）。
 
+2026-12-29 默认策略修订：为面向低延迟交易场景默认消除人工微秒级批合并睡眠，macOS `AdaptiveCoalescer` 调整为默认关闭，需高并发饱和吞吐时通过 `--coalesce` 显式启用，详见 [D007](#d007-低延迟尾时延隔离零拷贝直写紧凑槽根平坦日志与有序集合索引)。
+
 ## D003 大集合晋升改用 8 路持久化 Hash-Trie 与紧凑叶，叠加槽层透明查找与延迟日志
 
 2026-12-10 已采纳（Phase 1 与 Phase 2 均已实施；部分替代 [D001](#d001-小集合使用单块字节存储超限后晋升为-avl) 超限后的 AVL 表示）。适用范围为每个 HASH、SET 和 ZSET 的大集合存储以及 [HashSlot](src/cache/hash_slot.h) / [ObjectMap](src/cache/redis_object.h) 读写热路径。
@@ -125,3 +127,35 @@
    - **`make spec-diff-redis`（[diff_redis.py](tests/formal/diff_redis.py)）**：以官方 Docker Redis（默认 `redis:7.0-alpine`）作为外部黑盒 Oracle，通过标准 RESP2 TCP 对边界探针、晋升集合与有状态随机命令流做全量响应差分。首轮即独立检出 3 处生产语义缺陷（`ParseInt64` 误接受 `"-0"`/前导零、`ZADD`/`ZINCRBY` 拒绝 `+/-inf` 及非规格化浮点 `1e-320`、`SCAN ... COUNT 0` 未报语法错误），现均已修复并纳入回归测试。
 
 **回退与复核条件**：`spec/lean/` 与 `tests/formal/` 完全独立于生产代码，移除对应目录与 [Makefile](Makefile)/[CMakeLists.txt](CMakeLists.txt) 可选条目即可零影响回退。若未来修改 `CACHE.REPL` 协议状态机、快照收敛条件或 `EbrDomain` 原子内存序，应同步更新对应规范/模型并重跑 `make spec-proof`、`make spec-genmc` 与 `make spec-chaos`；若新增或改动公开 Redis 命令语义，应重跑 `make spec-fuzz` 与 `make spec-diff-redis`。
+
+## D007 低延迟尾时延隔离、零拷贝直写、紧凑槽根、平坦日志与有序集合索引
+
+2026-12-29 已采纳。适用范围为 [EbrDomain](src/cache/ebr.h)、[SlotRoot](src/cache/slot_root.h)、[BinlogBuffer](src/cache/binlog.h)、[IndexedZSet](src/cache/zset_value.h)、[HashSlot](src/cache/hash_slot.h) / [CacheEngine](src/cache/cache_engine.h)、[CommandDispatcher](src/command/command_dispatcher.cpp) 与 26 条热命令直写处理器、[RespCodec](src/protocol/resp_codec.cpp)、[parse_utils](src/common/parse_utils.cpp)、[Server](src/net/server.cpp)、[SlaveReplicator](src/repl/slave_replicator.cpp)、[ExpireSweeper](src/expire/expire_sweeper.cpp) 与 [main.cpp](src/main.cpp)。
+
+面向股票交易等极低延迟调用方场景，在保持现有无锁读 + 不可变槽根 + 异步主从复制架构与跨平台兼容（Linux x86_64/ARM64、macOS ARM64）的前提下，基于复用 `proxy-benchmark` 1 ns HDR 直方图的 13 场景基线与 macOS `sample` 剖析定位出五类主要延迟/抖动根因：(1) macOS `AdaptiveCoalescer` 人工 `nanosleep`、工作线程 `ReapFdsRoutine` 1 s 定时回收与同步 `CACHE.REPL` 快照发送在工作线程引入微秒到毫秒级抖动；(2) `ExpireSweeper` 扫描零 TTL 槽、`MasterReplicator::Maintain` 锁扫日志及 `EbrDomain` 在业务线程执行析构与 `SYS_membarrier` 争抢热槽/业务线程；(3) 除 `GET`/`SET` 外的 24 条高频命令（含 `GET`/`SET` 共 26 条直写入口）仍构造临时 `Response` 树与 `std::ostringstream`/`std::locale::classic()` 浮点格式化，`MGET` 逐键独立进入 EBR 与查找；(4) 外层纯字符串小槽沿 `SlotRoot → ObjectMap → AVL Node → PackedString` 多级指针追逐，且 `BinlogBuffer` 每写分配独立 `BinlogRecord` 与多个 `std::string`；(5) 大型有序集合（>128 成员）缺少按分索引，`ZRANGE`/`ZRANK`/`ZCOUNT` 退化为 $O(N \log N)$ 全量扫描与排序。
+
+分四阶段实施以下改造：
+
+1. **尾延迟隔离与线程/事件循环优化（Stage 1）**：
+   - `EbrDomain` 改用每线程缓存行隔离（Apple Silicon `128 B` / 其他平台 `64 B`）的无锁 4096 槽 SPSC 退休环，`Retire()` 仅 O(1) 写入本地环，零堆分配、零析构与零 `SYS_membarrier`；移除工作线程 1 s 定时回收，改由主节点后台线程每 2 ms 调用 `ReclaimStep()` 无锁扫环 + `has_orphans_` 并在所有锁外统一执行析构。
+   - 新增每槽原子 `min_deadline_us_` + 引擎级 `any_expiring_keys_` 与原子 `retained_log_bytes_`，使无过期键时的 `ExpireSweeper` 及空日志槽的 `MasterReplicator` 查询/确认零锁跳过；`CACHE.REPL HELLO` 在 `watcher.detach()` 后转交独立 `ReplicationWorker` 后台线程执行 `Poll` 与快照发送；`SlaveReplicator` 切换 `std::shared_mutex` 支持副本并发只读。
+   - macOS `AdaptiveCoalescer` 默认关闭（保留 `--coalesce` 显式开启）；工作线程预热 64 KiB（Sanitizer 下 256 KiB）libco 协程池；新增 `--low-latency`、`--coalesce`/`--no-coalesce`、`--pin-cores`（Linux `pthread_setaffinity_np`）、`--busy-poll-us=N`（Linux `SO_BUSY_POLL` + `TCP_QUICKACK`）。
+   - **实测淘汰项**：macOS 下 `--busy-poll-us=50` 因 XNU kqueue 内核锁争用导致 `L1 p50 +56.6%` 与 `L2 p9999` 飙升，故默认保持 `0` 且不纳入 `--low-latency`；macOS `THREAD_AFFINITY_POLICY` 在 Apple Silicon 已弃用且在 `--low-latency` 5 轮对比中伴随 `L3`/`L4`/`L5` 频发 `p9999` 尖刺（去掉后 5 轮中位显著收敛，仅留个别桌面 OS 调度偶发尖刺），故移除该调用，macOS 仅保留 `QOS_CLASS_USER_INTERACTIVE` P 核倾向。
+2. **零拷贝直写、零分配解析格式化与槽对齐（Stage 2）**：
+   - `alignas(64) HashSlot` 消除相邻冷槽写锁伪共享；`parse_utils` 新增栈缓冲 `ParseRedisDouble` 与基于 `std::to_chars`/`snprintf` 的 `FormatInt64ToBuffer`/`FormatDoubleToBuffer`（彻底消除 `std::ostringstream` 与全局 `locale` 锁）；`RespCodec` 新增 `NextCommandViewsFn` 函数指针接口消除每读 `std::function` 包装，并开放快速直接编码原语。
+   - `CacheEngine` 新增零拷贝 `VisitString`/`VisitCollection`/`LookupMeta`/`CountLiveKeys`；`CommandDispatcher` 新增 `ExecuteDirect`/`ExecuteReadOnlyDirect` 覆盖 26 条热命令（`MGET` 复用 32 键分块预取 `GetBatchVisit`、`ZADD` 单成员零分配快路径、`ZRANGE` 栈上 Top-K 堆 `k <= 64` + `partial_sort`）。
+3. **紧凑小槽根与平坦打包日志（Stage 3）**：
+   - `SlotRoot` 统一为 `16 B` 无虚表头部，分为 `CompactSlotRoot`（≤32 条纯字符串且 ≤4096 B，单次连续分配含 1 B `Fnva64 >> 56` 键指纹、`uint16` 偏移、可选内联过期表与键值连续区）与 `TreeSlotRoot`（包装不可变 `ObjectMap`，含集合或超限时自动晋升，删空保留 `published_seq > 0`），使常规小槽 `SET` 降为单次分配、`GET` 仅访问 1–2 个缓存行。
+   - `BinlogBuffer` 改用连续打包 `arena_` + `index_` 索引数组并提供 `AppendViews()`（`SetPlainString`/`Del`/`DeleteExpired` 零 `BinlogRecord`/`std::string` 分配），保持字节估算口径与空态释放契约不变。
+4. **有序集合持久化 B+Tree 分数索引（Stage 4）**：
+   - 新增 [IndexedZSet](src/cache/zset_value.h)（`8 B` 单 `SharedPtr` 句柄，保持 `sizeof(RedisObject) == 32`），成员数 `> 128` 时自动维护持久化 16 路 `ScoreBTree`（单次平坦分配叶子 `kLeafMax=32`、内联 `BranchNode`、`string_view max_member` 由不可变子树保障生命周期、删除时自动合并过稀叶子），将 `ZRANGE`（rank/score/REV/LIMIT）降至 $O(\log N + k)$、`ZRANK`/`ZREVRANK`/`ZCOUNT` 降至 $O(\log N)$。
+
+**实测对照**（Apple M5 Max, macOS 25.5 arm64, Release, `CACHE_SERVER_USE_JEMALLOC=OFF`, 5 轮严格同参交替 A/B `baseline` vs `optimized`，全部 12 个开环场景 `failed = 0, dropped = 0`，单位 `ns`）：
+- **流水线与多键读**（穿透 macOS ~13.5–14.5 µs 回环 TCP RTT 下限）：`L13_get_d16_200k` `p50 47,871 → 14,399 (-69.9%)`、`p99 118,271 → 68,095 (-42.4%)`；`L5_mget8_d1_20k` `p50 17,279 → 13,439 (-22.2%)`、`p99 27,391 → 23,807 (-13.1%)`。
+- **有序集合与大哈希**：`L9_zrange10_2k_d1_5k` `p50 52,735 → 18,943 (-64.1%)`、`p99 68,095 → 43,263 (-36.5%)`、`p9999 127,999 → 95,743 (-25.2%)`；`L7_hset_10k_d1_20k` `p50 15,167 → 14,143 (-6.8%)`、`p999 47,615 → 41,471 (-12.9%)`；`L8_zscore_2k_d1_40k` `p999 59,391 → 45,823 (-22.9%)`、`p9999 741,375 → 95,231 (-87.2%)`。
+- **单请求读/写与尾时延**：`L2_get_d1_40k` `p9999 901,119 → 105,471 (-88.3%)`、`max -86.2%`；`L3_set_d1_40k_nobinlog` `p999 61,951 → 48,127 (-22.3%)`、`p9999 749,567 → 105,983 (-85.9%)`；`L4_set_d1_40k_binlog64m` `p99 26,751 → 24,319 (-9.1%)`、`p999 -12.8%`、`max -17.6%`；`L12_hot_set_d1_20k` `p999 -15.1%`、`p9999 -10.5%`。
+- **已知取舍与环境边界**：`L10_zadd_2k_d1_20k` 在 2,000 成员有序集合改分写入时需增量维护 `ScoreBTree`，`p50` 增加 `+1.28 µs`（`13,951 → 15,231, +9.2%`），同时 `p9999` 下降 `-89.6%`（`1,318,911 → 137,215`）；`L11_get_d1_sat_4w` 默认关闭批合并后 `p99..max` 全面下降 `-18.1% ~ -24.3%`，代价为饱和态完成量 `-8.5%`（`6.22M → 5.69M`）及 `p50 +14.1%`（需极限饱和 QPS 可启用 `--coalesce`）；个别受限于桌面 OS 调度的轻载极值分位存在小幅波动（如 `L1 p9999 +19.1%`、`L6 p999 +9.1%`、`L12 max +19.6%`）。Linux 专属路径（`SO_BUSY_POLL`、`TCP_QUICKACK`、`pthread_setaffinity_np`、`SYS_membarrier`）已加条件编译保护但尚未在 Linux 宿主机实测；`thirdparty/jemalloc` 尚未预构建。
+
+**验证与回退条件**：全量 `ctest`（13/13）、`lint.sh`（38/38）、ASan/UBSan/TSan（单测 + `repl_expire_chaos_test`）、`make spec-fuzz`（171,207 runs，0 崩溃/0 内存错误）、`make spec-diff-redis`（3,136 条命令与官方 `redis:7.0-alpine` 100% 一致）及 `make spec-genmc`（RC11 601 / ARMv8 567 完备执行，验证未变更的读/发布内存序模型；新 SPSC 退休环由 TSan 混沌测试覆盖）全部通过。无任何线协议、命令错误语义或 `CACHE.SNAPSHOT.V1` 兼容变更，各阶段改造可独立按模块回退。[紧凑槽根](src/cache/slot_root.h) · [SPSC EBR](src/cache/ebr.h) · [平坦日志](src/cache/binlog.cpp) · [有序集合索引](src/cache/zset_value.h) · [命令直写分派](src/command/command_dispatcher.cpp)
+
+**独立复核**：独立只读审查者（[Independent Low-Latency Reviewer](conversation://b33da184-3f43-470d-b918-fc821124170a)）逐项核查了 `EbrDomain` SPSC 环内存序与生命周期、`CompactSlotRoot` 对齐/过期/序号保留、平坦 `BinlogBuffer`、`IndexedZSet`/`ScoreBTree` 内存布局与 Redis 6.2 语义、`ReplicationWorker` fd 所有权、`SlaveReplicator` 读写锁、`ExecuteDirect` 线协议等价、文档同步及基准数据诚实性，结论 **Approve with minor notes**（0 P0 / 0 P1）。检出的全部 3 项 P2（`ThreadRegistry::~ThreadRegistry()` OOM 路径漏置 `has_orphans_`、文档直写命令数 `26` 与复制图文案、macOS `THREAD_AFFINITY_POLICY` 归因措辞）及 `ReplicationWorker::Enqueue` OOM fd 清理、`ScoreBTree::BuildFromSorted` 避免尾部单子分支均已修复并重跑全量门禁复验。

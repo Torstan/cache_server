@@ -40,46 +40,68 @@ void PickUniqueViews(std::vector<std::string_view>& views, std::size_t count) {
   views.resize(k);
 }
 
-}  // namespace
-
-protocol::Response ExecSAdd(CommandArgsView args, cache::CacheEngine& engine,
-                            std::uint64_t now_us) {
-  std::int64_t added_count = 0;
+struct SAddOutcome {
+  std::int64_t added = 0;
   bool wrong_type = false;
+};
 
+SAddOutcome ExecSAddCore(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us) {
+  SAddOutcome out;
   engine.MutateKey(
       args[1],
       [&](const cache::RedisObject* existing) -> cache::MutationResult {
         std::uint64_t deadline_us = 0;
         const auto* current = CurrentOrEmpty(existing, &cache::RedisObject::Set, &deadline_us);
         if (current == nullptr) {
-          wrong_type = true;
+          out.wrong_type = true;
           return {false, std::nullopt};
         }
         if (args.size() == 3) {
           auto next = current->InsertView(args[2]);
           if (!next) return {false, std::nullopt};
-          added_count = 1;
+          out.added = 1;
           return {true,
                   WithOptionalDeadline(cache::RedisObject::MakeSet(std::move(*next)), deadline_us)};
         }
         const std::size_t before = current->Size();
         auto next =
             current->InsertBatchViews(args.size() - 2, [&](std::size_t i) { return args[2 + i]; });
-        added_count = static_cast<std::int64_t>(next.Size() - before);
-        if (added_count == 0) return {false, std::nullopt};
+        out.added = static_cast<std::int64_t>(next.Size() - before);
+        if (out.added == 0) return {false, std::nullopt};
         return {true,
                 WithOptionalDeadline(cache::RedisObject::MakeSet(std::move(next)), deadline_us)};
       },
       [&]() { return MakeRecord(args); }, now_us);
+  return out;
+}
 
-  return wrong_type ? protocol::Response::Error(kWrongTypeError)
-                    : protocol::Response::Integer(added_count);
+}  // namespace
+
+protocol::Response ExecSAdd(CommandArgsView args, cache::CacheEngine& engine,
+                            std::uint64_t now_us) {
+  const SAddOutcome out = ExecSAddCore(args, engine, now_us);
+  return out.wrong_type ? protocol::Response::Error(kWrongTypeError)
+                        : protocol::Response::Integer(out.added);
+}
+
+void ExecSAddDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                    std::string* out) {
+  const SAddOutcome res = ExecSAddCore(args, engine, now_us);
+  if (res.wrong_type) {
+    protocol::AppendErrorFast(kWrongTypeError, out);
+  } else {
+    protocol::AppendIntegerFast(res.added, out);
+  }
 }
 
 protocol::Response ExecSIsMember(CommandArgsView args, cache::CacheEngine& engine,
                                  std::uint64_t now_us) {
   return CollectionContains(args, engine, now_us, &cache::RedisObject::Set);
+}
+
+void ExecSIsMemberDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                         std::string* out) {
+  CollectionContainsDirect(args, engine, now_us, &cache::RedisObject::Set, out);
 }
 
 protocol::Response ExecSRem(CommandArgsView args, cache::CacheEngine& engine,
@@ -91,6 +113,11 @@ protocol::Response ExecSRem(CommandArgsView args, cache::CacheEngine& engine,
 protocol::Response ExecSCard(CommandArgsView args, cache::CacheEngine& engine,
                              std::uint64_t now_us) {
   return CollectionSize(args, engine, now_us, &cache::RedisObject::Set);
+}
+
+void ExecSCardDirect(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
+                     std::string* out) {
+  CollectionSizeDirect(args, engine, now_us, &cache::RedisObject::Set, out);
 }
 
 protocol::Response ExecSMembers(CommandArgsView args, cache::CacheEngine& engine,

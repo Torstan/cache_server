@@ -1,7 +1,7 @@
 #pragma once
 
 #include <cstdint>
-#include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -21,6 +21,8 @@ class SlaveReplicator {
   bool EnqueueFrame(const Frame& frame);
   protocol::Response ExecuteReadViews(const std::vector<std::string_view>& args,
                                       std::uint64_t now_us, bool reads_enabled);
+  void ExecuteReadViewsDirect(const std::vector<std::string_view>& args, std::uint64_t now_us,
+                              bool reads_enabled, std::string* out);
   std::string CurrentSessionId() const;
   std::vector<std::pair<std::size_t, std::uint64_t>> Positions() const;
 
@@ -37,7 +39,7 @@ class SlaveReplicator {
 
   cache::CacheEngine* engine_;
   command::CommandDispatcher dispatcher_;
-  mutable std::mutex mutex_;
+  mutable std::shared_mutex mutex_;
   std::vector<SlotApplyState> slots_;
   std::string session_id_;
 };

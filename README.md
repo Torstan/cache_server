@@ -59,6 +59,10 @@ redis-cli -p 6399 TTL greeting
 | `--replica-reads` | 关闭 | 允许副本读取已同步的槽 |
 | `--replica-id=<标识>` | `127.0.0.1:<监听端口>` | 为同一主节点上的各副本指定不同标识 |
 | `--binlog-budget=<字节数>` | `67108864`（64 MiB） | 设置主节点复制日志的保留预算 |
+| `--low-latency` | 关闭 | 低延迟预设（禁用批合并并启用 `--pin-cores`） |
+| `--coalesce` / `--no-coalesce` | 默认关闭 | 显式启用或禁用 macOS 多工作线程事件批合并 |
+| `--pin-cores` | 关闭 | 在 Linux 上将各工作线程绑定到独立 CPU 核（`pthread_setaffinity_np`）；macOS 默认已启用 `QOS_CLASS_USER_INTERACTIVE` P 核倾向 |
+| `--busy-poll-us=<微秒>` | `0`（上限 `10000`） | 启用事件循环与 Linux `SO_BUSY_POLL` 忙轮询窗口（macOS 下不建议开启） |
 
 ## 主从复制
 

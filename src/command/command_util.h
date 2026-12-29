@@ -13,6 +13,7 @@
 #include "cache/cache_engine.h"
 #include "cache/redis_object.h"
 #include "common/parse_utils.h"
+#include "protocol/resp_codec.h"
 #include "protocol/response.h"
 
 namespace command {
@@ -49,13 +50,39 @@ inline bool CheckedAddInt64(std::int64_t left, std::int64_t right, std::int64_t*
 template <typename Getter, typename Fn>
 protocol::Response ReadTyped(cache::CacheEngine& engine, std::string_view key, std::uint64_t now_us,
                              Getter getter, Fn&& fn) {
-  const auto obj = engine.Get(key, now_us);
-  if (!obj) return fn(static_cast<decltype(((*obj).*getter)())>(nullptr));
-  const auto* value = ((*obj).*getter)();
-  if (value == nullptr) {
-    return protocol::Response::Error(kWrongTypeError);
-  }
-  return fn(value);
+  return engine.VisitCollection(key, now_us, getter,
+                                [&](const auto* value, bool wrong_type) -> protocol::Response {
+                                  if (wrong_type) return protocol::Response::Error(kWrongTypeError);
+                                  return fn(value);
+                                });
+}
+
+template <typename Getter, typename Fn>
+void VisitTypedDirect(cache::CacheEngine& engine, std::string_view key, std::uint64_t now_us,
+                      Getter getter, std::string* out, Fn&& fn) {
+  engine.VisitCollection(key, now_us, getter, [&](const auto* value, bool wrong_type) {
+    if (wrong_type) {
+      protocol::AppendErrorFast(kWrongTypeError, out);
+      return;
+    }
+    fn(value);
+  });
+}
+
+template <typename Getter>
+void CollectionSizeDirect(const std::vector<std::string_view>& args, cache::CacheEngine& engine,
+                          std::uint64_t now_us, Getter getter, std::string* out) {
+  VisitTypedDirect(engine, args[1], now_us, getter, out, [out](const auto* col) {
+    protocol::AppendIntegerFast(col ? static_cast<std::int64_t>(col->Size()) : 0, out);
+  });
+}
+
+template <typename Getter>
+void CollectionContainsDirect(const std::vector<std::string_view>& args, cache::CacheEngine& engine,
+                              std::uint64_t now_us, Getter getter, std::string* out) {
+  VisitTypedDirect(engine, args[1], now_us, getter, out, [&](const auto* col) {
+    protocol::AppendIntegerFast(col && col->ContainsAs(args[2]) ? 1 : 0, out);
+  });
 }
 
 template <typename Getter>

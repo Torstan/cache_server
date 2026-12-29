@@ -28,11 +28,10 @@ bool ParseNonNegativeSize(std::string_view text, std::size_t* out) {
 }
 
 std::optional<cache::RedisObjectType> ParseTypeFilter(std::string_view text) {
-  const std::string upper = common::ToUpperAscii(text);
-  if (upper == "STRING") return cache::RedisObjectType::kString;
-  if (upper == "HASH") return cache::RedisObjectType::kHash;
-  if (upper == "SET") return cache::RedisObjectType::kSet;
-  if (upper == "ZSET") return cache::RedisObjectType::kZSet;
+  if (common::EqualsIgnoreCaseAscii(text, "STRING")) return cache::RedisObjectType::kString;
+  if (common::EqualsIgnoreCaseAscii(text, "HASH")) return cache::RedisObjectType::kHash;
+  if (common::EqualsIgnoreCaseAscii(text, "SET")) return cache::RedisObjectType::kSet;
+  if (common::EqualsIgnoreCaseAscii(text, "ZSET")) return cache::RedisObjectType::kZSet;
   return std::nullopt;
 }
 
@@ -41,15 +40,15 @@ const char* ParseOptions(CommandArgsView args, cache::CacheEngine& engine, ScanO
   if (options->cursor >= engine.SlotCount()) return "ERR invalid cursor";
 
   for (std::size_t i = 2; i < args.size(); i += 2) {
-    const std::string option = common::ToUpperAscii(args[i]);
-    if (option == "COUNT") {
+    const std::string_view option = args[i];
+    if (common::EqualsIgnoreCaseAscii(option, "COUNT")) {
       if (i + 1 >= args.size() || !ParseNonNegativeSize(args[i + 1], &options->count)) {
         return kIntegerError;
       }
       if (options->count == 0) return kSyntaxError;
-    } else if (option == "MATCH" && i + 1 < args.size()) {
+    } else if (common::EqualsIgnoreCaseAscii(option, "MATCH") && i + 1 < args.size()) {
       options->match = args[i + 1];
-    } else if (option == "TYPE" && i + 1 < args.size()) {
+    } else if (common::EqualsIgnoreCaseAscii(option, "TYPE") && i + 1 < args.size()) {
       options->type = ParseTypeFilter(args[i + 1]);
       if (!options->type) return kSyntaxError;
     } else {

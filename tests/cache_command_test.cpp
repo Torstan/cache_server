@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <limits>
+#include <map>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -10,7 +11,9 @@
 #include "cache/binlog.h"
 #include "cache/cache_engine.h"
 #include "command/command_dispatcher.h"
+#include "protocol/resp_codec.h"
 #include "protocol/response.h"
+#include "repl/snapshot_codec.h"
 #include "test_harness.h"
 
 namespace {
@@ -797,4 +800,252 @@ CACHE_TEST(ZRangeByLexRejectsWithScores) {
   auto res = run({"ZRANGE", "z", "-", "+", "BYLEX", "WITHSCORES"});
   test::Require(res.type == protocol::ResponseType::kError,
                 "ZRANGE BYLEX WITHSCORES returns syntax error");
+}
+
+CACHE_TEST(ExecuteDirectMatchesPackResponseAcrossHotCommands) {
+  cache::CacheEngine e1;
+  cache::CacheEngine e2;
+  command::CommandDispatcher dispatcher;
+  constexpr std::uint64_t t0 = 2'000'000;
+
+  auto check = [&](std::initializer_list<std::string_view> raw, std::uint64_t now_us = t0) {
+    const std::vector<std::string_view> args(raw);
+    std::string packed;
+    protocol::PackResponse(dispatcher.Execute(args, e1, now_us), &packed);
+    std::string direct;
+    dispatcher.ExecuteDirect(args, e2, now_us, &direct);
+    test::RequireEqual(direct, packed,
+                       std::string("direct matches packed for ") + std::string(args[0]));
+  };
+
+  check({"SET", "k1", "value-longer-than-14-bytes"});
+  check({"SET", "k2", "10", "EX", "5"});
+  check({"GET", "k1"});
+  check({"GET", "missing"});
+  check({"INCR", "k2"});
+  check({"INCRBY", "k2", "7"});
+  check({"DECR", "k2"});
+  check({"DECRBY", "k2", "3"});
+  check({"HSET", "h1", "f1", "v1-long-payload-bytes", "f2", "42"});
+  check({"HGET", "h1", "f1"});
+  check({"HGET", "h1", "missing"});
+  check({"HGET", "k1", "f1"});
+  check({"HMGET", "h1", "f1", "missing", "f2"});
+  check({"HLEN", "h1"});
+  check({"HEXISTS", "h1", "f1"});
+  check({"HSTRLEN", "h1", "f1"});
+  check({"HINCRBY", "h1", "f2", "8"});
+  check({"HGETALL", "h1"});
+  check({"MGET", "k1", "missing", "h1", "k2"});
+  check({"MGET", "k1", "k2"}, t0 + 6'000'000);
+  check({"EXISTS", "k1", "missing", "h1", "k2"});
+  check({"SADD", "s1", "a", "b", "c"});
+  check({"SISMEMBER", "s1", "b"});
+  check({"SCARD", "s1"});
+  for (int i = 0; i < 100; ++i) {
+    const std::string score = std::to_string(100.0 + (i % 25) * 0.5);
+    const std::string member = "m:" + std::to_string(i);
+    check({"ZADD", "z1", score, member});
+  }
+  check({"ZADD", "z1", "100.5", "m:1"});
+  check({"ZSCORE", "z1", "m:1"});
+  check({"ZSCORE", "z1", "missing"});
+  check({"ZSCORE", "k1", "m:1"});
+  check({"ZCARD", "z1"});
+  check({"ZINCRBY", "z1", "2.25", "m:1"});
+  check({"ZRANGE", "z1", "0", "9", "WITHSCORES"});
+  check({"ZRANGE", "z1", "0", "9", "REV", "WITHSCORES"});
+  check({"ZRANGE", "z1", "5", "70", "WITHSCORES"});
+  check({"ZRANGE", "z1", "101", "105", "BYSCORE", "LIMIT", "1", "5", "WITHSCORES"});
+  check({"ZRANGE", "z1", "105", "101", "BYSCORE", "REV", "LIMIT", "0", "5", "WITHSCORES"});
+  check({"ZRANGE", "z1", "[m:1", "[m:3", "BYLEX", "LIMIT", "0", "5"});
+  check({"DEL", "k1", "missing"});
+}
+
+CACHE_TEST(IndexedZSetMaintainsScoreBTreeParityAcrossChurnAndSnapshot) {
+  cache::CacheEngine engine;
+  cache::CacheEngine engine_direct;
+  command::CommandDispatcher dispatcher;
+  constexpr std::uint64_t t0 = 5'000'000;
+
+  auto run = [&](const std::vector<std::string>& owned) {
+    std::vector<std::string_view> views;
+    views.reserve(owned.size());
+    for (const auto& s : owned) views.push_back(s);
+    protocol::Response resp = dispatcher.Execute(views, engine, t0);
+    std::string packed;
+    protocol::PackResponse(resp, &packed);
+    std::string direct;
+    dispatcher.ExecuteDirect(views, engine_direct, t0, &direct);
+    test::RequireEqual(direct, packed, "ZSet direct reply matches packed");
+    return resp;
+  };
+
+  std::map<std::string, double> oracle;
+  auto sorted_oracle = [&](bool rev) {
+    std::vector<std::pair<double, std::string>> items;
+    items.reserve(oracle.size());
+    for (const auto& [m, s] : oracle) items.emplace_back(s, m);
+    if (!rev) {
+      std::sort(items.begin(), items.end());
+    } else {
+      std::sort(items.begin(), items.end(), std::greater<>());
+    }
+    return items;
+  };
+
+  // Seed 1200 entries with score ties (plus empty-string member) to cross kIndexThreshold (128).
+  oracle[""] = -100.0;
+  RequireInteger(run({"ZADD", "book", "-100", ""}), 1, "seed empty member");
+  for (int i = 0; i < 1200; ++i) {
+    const double score = static_cast<double>((i * 37) % 101) - 50.0;
+    const std::string member = "ord:" + std::to_string(i);
+    oracle[member] = score;
+    RequireInteger(run({"ZADD", "book", std::to_string(score), member}), 1, "seed book");
+  }
+  // Verify ScoreBTree index is active.
+  bool has_index = false;
+  engine.VisitCollection("book", t0, &cache::RedisObject::ZSet,
+                         [&](const cache::ZSetValue* z, bool wt) {
+                           test::Require(!wt && z != nullptr, "book exists");
+                           has_index = z->HasScoreIndex();
+                         });
+  test::Require(has_index, "1200-entry ZSet builds ScoreBTree index");
+
+  // Mutate 200 scores (single updates, ZINCRBY, and multi-member batch).
+  for (int i = 0; i < 150; ++i) {
+    const std::string member = "ord:" + std::to_string(i * 7 % 1200);
+    const double next = static_cast<double>((i * 19) % 120) - 60.0;
+    oracle[member] = next;
+    run({"ZADD", "book", std::to_string(next), member});
+  }
+  oracle["ord:10"] += 12.5;
+  run({"ZINCRBY", "book", "12.5", "ord:10"});
+  {
+    std::vector<std::string> batch = {"ZADD", "book"};
+    for (int i = 0; i < 20; ++i) {
+      const std::string member = "ord:" + std::to_string(i * 3);
+      const double next = -75.0 + i * 2.0;
+      oracle[member] = next;
+      batch.push_back(std::to_string(next));
+      batch.push_back(member);
+    }
+    run(batch);
+  }
+
+  auto require_vec = [](const protocol::Response& response,
+                        const std::vector<std::string_view>& expected, std::string_view label) {
+    RequireType(response, protocol::ResponseType::kArray, label);
+    test::Require(response.elements.size() == expected.size(), label);
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+      RequireBulk(response.elements[i], expected[i], label);
+    }
+  };
+
+  auto verify_queries = [&](std::string_view label) {
+    const auto fwd = sorted_oracle(false);
+    const auto rev = sorted_oracle(true);
+    // Rank range <= 64 (stack path) and > 64 (heap path), forward & reverse.
+    for (bool is_rev : {false, true}) {
+      const auto& ref = is_rev ? rev : fwd;
+      for (const auto [lo, hi] :
+           std::initializer_list<std::pair<int, int>>{{0, 9}, {10, 25}, {5, 85}}) {
+        std::vector<std::string> cmd = {"ZRANGE", "book", std::to_string(lo), std::to_string(hi)};
+        if (is_rev) cmd.push_back("REV");
+        const auto resp = run(cmd);
+        std::vector<std::string_view> expected;
+        for (int i = lo; i <= hi && static_cast<std::size_t>(i) < ref.size(); ++i) {
+          expected.push_back(ref[static_cast<std::size_t>(i)].second);
+        }
+        require_vec(resp, expected, label);
+      }
+    }
+    // ZRANK / ZREVRANK on boundary & interior members.
+    for (std::size_t pos : {std::size_t{0}, fwd.size() / 2, fwd.size() - 1}) {
+      RequireInteger(run({"ZRANK", "book", fwd[pos].second}), static_cast<std::int64_t>(pos),
+                     label);
+      RequireInteger(run({"ZREVRANK", "book", fwd[pos].second}),
+                     static_cast<std::int64_t>(fwd.size() - 1 - pos), label);
+    }
+    // ZCOUNT and ZRANGE BYSCORE (inclusive, exclusive, REV, LIMIT, negative count, inverted).
+    std::int64_t expected_cnt = 0;
+    std::vector<std::string_view> expected_excl;
+    for (const auto& [s, m] : fwd) {
+      if (s > -10.0 && s <= 10.0) {
+        ++expected_cnt;
+        expected_excl.push_back(m);
+      }
+    }
+    RequireInteger(run({"ZCOUNT", "book", "(-10", "10"}), expected_cnt, label);
+    RequireInteger(run({"ZCOUNT", "book", "10", "-10"}), 0, "inverted ZCOUNT is 0");
+    RequireInteger(run({"ZCOUNT", "book", "(5", "5"}), 0, "exclusive equal ZCOUNT is 0");
+    require_vec(run({"ZRANGE", "book", "(-10", "10", "BYSCORE"}), expected_excl, label);
+    if (expected_excl.size() > 7) {
+      std::vector<std::string_view> slice(expected_excl.begin() + 2, expected_excl.begin() + 7);
+      require_vec(run({"ZRANGE", "book", "(-10", "10", "BYSCORE", "LIMIT", "2", "5"}), slice,
+                  label);
+      std::vector<std::string_view> tail(expected_excl.begin() + 5, expected_excl.end());
+      require_vec(run({"ZRANGE", "book", "(-10", "10", "BYSCORE", "LIMIT", "5", "-1"}), tail,
+                  label);
+    }
+    std::vector<std::string_view> rev_slice;
+    for (const auto& [s, m] : rev) {
+      if (s >= -10.0 && s < 10.0) rev_slice.push_back(m);
+    }
+    if (rev_slice.size() > 6) rev_slice.resize(6);
+    require_vec(run({"ZRANGE", "book", "(10", "-10", "BYSCORE", "REV", "LIMIT", "0", "6"}),
+                rev_slice, label);
+  };
+
+  verify_queries("after initial seed and mutations");
+
+  // Delete 1000 members to stress leaf merges while keeping size=200 > 128 (indexed).
+  for (int i = 0; i < 1000; ++i) {
+    const std::string member = "ord:" + std::to_string(i);
+    oracle.erase(member);
+    RequireInteger(run({"ZREM", "book", member}), 1, "zrem churn");
+  }
+  verify_queries("after heavy deletion leaf merges (size=200)");
+
+  // Snapshot round-trip must preserve index & identical query results.
+  const auto snap = engine.SlotForKey("book").Snapshot();
+  const std::string encoded = repl::EncodeSnapshotPayload(snap.map);
+  const auto decoded = repl::DecodeSnapshotPayload(encoded);
+  test::Require(decoded.has_value(), "snapshot decodes");
+  const cache::RedisObject* restored = decoded->Find(cache::PackedString("book"));
+  test::Require(restored != nullptr && restored->ZSet() != nullptr &&
+                    restored->ZSet()->HasScoreIndex() && restored->ZSet()->Size() == 201,
+                "snapshot restores ScoreBTree index");
+
+  // Delete down to 80 members (<= 128) -> demotes score index cleanly.
+  for (int i = 1000; i < 1120; ++i) {
+    const std::string member = "ord:" + std::to_string(i);
+    oracle.erase(member);
+    RequireInteger(run({"ZREM", "book", member}), 1, "zrem demote");
+  }
+  engine.VisitCollection("book", t0, &cache::RedisObject::ZSet,
+                         [&](const cache::ZSetValue* z, bool wt) {
+                           test::Require(!wt && z != nullptr && !z->HasScoreIndex(),
+                                         "<=128 ZSet drops ScoreBTree index");
+                         });
+  verify_queries("after demotion to <=128");
+
+  // Verify SetBatchViews duplicate-member idempotency directly on IndexedZSet.
+  cache::IndexedZSet dup_z;
+  std::vector<std::pair<std::string, double>> seed_items;
+  seed_items.reserve(140);
+  for (int i = 0; i < 140; ++i) {
+    seed_items.emplace_back("m" + std::to_string(i), static_cast<double>(i));
+  }
+  dup_z = cache::IndexedZSet::FromEntryViews(seed_items.size(), [&](std::size_t i) {
+    return std::pair{std::string_view(seed_items[i].first), seed_items[i].second};
+  });
+  test::Require(dup_z.HasScoreIndex(), "FromEntryViews builds index");
+  const std::pair<std::string_view, double> dup_updates[] = {
+      {"m5", 500.0}, {"m5", 600.0}, {"mnew", 1.0}, {"mnew", 2.0}, {"m6", 99.0}, {"m6", 6.0}};
+  dup_z = dup_z.SetBatchViews(6, [&](std::size_t i) { return dup_updates[i]; });
+  test::Require(dup_z.ScoreIndex().Size() == dup_z.Size(), "duplicate batch keeps index size");
+  test::Require(dup_z.ScoreIndex().Rank(600.0, "m5", false).has_value(), "m5 has final score 600");
+  test::Require(dup_z.ScoreIndex().Rank(2.0, "mnew", false).has_value(), "mnew has final score 2");
+  test::Require(dup_z.ScoreIndex().Rank(6.0, "m6", false).has_value(), "m6 restored to 6");
 }

@@ -21,9 +21,6 @@
 namespace cache {
 namespace {
 
-constexpr std::uint32_t kMembarrierAdvanceInterval = 256;
-constexpr std::uint32_t kFallbackAdvanceInterval = 64;
-constexpr std::size_t kReadySoftCap = 64;
 constexpr std::size_t kThreadCacheSize = 4;
 
 std::atomic<std::uint64_t> g_next_domain_id{1};
@@ -73,48 +70,50 @@ struct EbrDomain::ThreadRegistry {
   std::vector<Registration> entries;
 
   ~ThreadRegistry() noexcept {
-    std::vector<std::vector<RetiredItem>> ready_chunks;
-    {
-      std::lock_guard<std::mutex> reg_lock(RegistryMutex());
-      for (const Registration& reg : entries) {
-        EbrDomain* domain = reg.domain;
-        ThreadSlot& slot = domain->slots_[reg.slot_idx];
-        bool recycled = true;
+    std::lock_guard<std::mutex> reg_lock(RegistryMutex());
+    for (const Registration& reg : entries) {
+      EbrDomain* domain = reg.domain;
+      std::lock_guard<std::mutex> reclaim_lock(domain->reclaim_mutex_);
+      ThreadSlot& slot = domain->slots_[reg.slot_idx];
+      bool recycled = true;
 
-        if (!slot.ready_to_free.empty()) {
-          try {
-            ready_chunks.emplace_back();
-            ready_chunks.back().swap(slot.ready_to_free);
-          } catch (...) {
-            // Leave items in slot.ready_to_free and keep slot unrecycled for ~EbrDomain().
-            recycled = false;
+      std::uint64_t head = slot.consumer.ring_head.load(std::memory_order_relaxed);
+      const std::uint64_t tail = slot.producer.ring_tail.load(std::memory_order_acquire);
+      if (head < tail && slot.reader.ring != nullptr) {
+        try {
+          std::lock_guard<std::mutex> orphan_lock(domain->orphaned_mutex_);
+          while (head < tail) {
+            const StampedRetiredItem& item =
+                slot.reader.ring[static_cast<std::size_t>(head & kRetireRingMask)];
+            if (!domain->orphaned_.empty() && domain->orphaned_.back().epoch == item.epoch) {
+              domain->orphaned_.back().items.push_back(RetiredItem{item.ptr, item.deleter});
+            } else {
+              domain->orphaned_.push_back(
+                  OrphanBucket{item.epoch, {RetiredItem{item.ptr, item.deleter}}});
+            }
+            domain->has_orphans_.store(true, std::memory_order_release);
+            ++head;
           }
+          slot.consumer.ring_head.store(0, std::memory_order_relaxed);
+          slot.producer.ring_tail.store(0, std::memory_order_relaxed);
+          slot.producer.cached_head = 0;
+        } catch (...) {
+          // Leave unflushed items in slot.ring and keep slot unrecycled for ~EbrDomain().
+          slot.consumer.ring_head.store(head, std::memory_order_release);
+          recycled = false;
         }
-
-        for (std::size_t k = 0; k < kEpochRingSize; ++k) {
-          if (slot.local_retired[k].empty()) continue;
-          try {
-            std::lock_guard<std::mutex> orphan_lock(domain->orphaned_mutex_);
-            domain->orphaned_.push_back(
-                OrphanBucket{slot.bucket_epoch[k], std::move(slot.local_retired[k])});
-            slot.local_retired[k].clear();
-          } catch (...) {
-            // Keep slot unrecycled so ~EbrDomain() still drains unflushed items.
-            recycled = false;
-          }
-        }
-
-        slot.depth = 0;
-        slot.retires_since_advance = 0;
-        slot.epoch.store(0, std::memory_order_release);
-        slot.owner = nullptr;
-        if (recycled) slot.in_use = false;
+      } else {
+        slot.consumer.ring_head.store(0, std::memory_order_relaxed);
+        slot.producer.ring_tail.store(0, std::memory_order_relaxed);
+        slot.producer.cached_head = 0;
       }
-      entries.clear();
+
+      slot.reader.depth = 0;
+      slot.reader.epoch.store(0, std::memory_order_release);
+      slot.reader.owner = nullptr;
+      if (recycled) slot.reader.in_use = false;
     }
-    for (auto& chunk : ready_chunks) {
-      DrainItems(chunk);
-    }
+    entries.clear();
   }
 };
 
@@ -138,26 +137,34 @@ EbrDomain::~EbrDomain() {
     const std::size_t limit = high_water_.load(std::memory_order_acquire);
     for (std::size_t i = 0; i < limit; ++i) {
       ThreadSlot& slot = slots_[i];
-      if (slot.owner != nullptr) {
-        auto& entries = slot.owner->entries;
+      if (slot.reader.owner != nullptr) {
+        auto& entries = slot.reader.owner->entries;
         entries.erase(std::remove_if(entries.begin(), entries.end(),
                                      [this](const ThreadRegistry::Registration& reg) {
                                        return reg.domain_id == domain_id_;
                                      }),
                       entries.end());
-        slot.owner = nullptr;
+        slot.reader.owner = nullptr;
       }
-      slot.in_use = false;
+      slot.reader.in_use = false;
     }
   }
 
   const std::size_t limit = high_water_.load(std::memory_order_relaxed);
   for (std::size_t i = 0; i < limit; ++i) {
     ThreadSlot& slot = slots_[i];
-    DrainItems(slot.ready_to_free);
-    for (auto& bucket : slot.local_retired) {
-      DrainItems(bucket);
+    if (slot.reader.ring == nullptr) continue;
+    std::uint64_t head = slot.consumer.ring_head.load(std::memory_order_relaxed);
+    const std::uint64_t tail = slot.producer.ring_tail.load(std::memory_order_acquire);
+    while (head < tail) {
+      const StampedRetiredItem& item =
+          slot.reader.ring[static_cast<std::size_t>(head & kRetireRingMask)];
+      if (item.ptr != nullptr && item.deleter != nullptr) {
+        item.deleter(item.ptr);
+      }
+      ++head;
     }
+    slot.consumer.ring_head.store(head, std::memory_order_relaxed);
   }
   for (auto& orphan : orphaned_) {
     DrainItems(orphan.items);
@@ -193,13 +200,20 @@ EbrDomain::ThreadSlot* EbrDomain::RegisterSlotSlow() noexcept {
       }
       if (found == nullptr) {
         for (std::size_t i = 0; i < kMaxThreads; ++i) {
-          if (!slots_[i].in_use) {
+          if (!slots_[i].reader.in_use) {
+            if (!slots_[i].consumer.ring_storage) {
+              slots_[i].consumer.ring_storage =
+                  std::make_unique<StampedRetiredItem[]>(kRetireRingCapacity);
+              slots_[i].reader.ring = slots_[i].consumer.ring_storage.get();
+            }
             reg.entries.push_back(ThreadRegistry::Registration{this, domain_id_, i});
-            slots_[i].in_use = true;
-            slots_[i].depth = 0;
-            slots_[i].retires_since_advance = 0;
-            slots_[i].owner = &reg;
-            slots_[i].epoch.store(0, std::memory_order_release);
+            slots_[i].reader.in_use = true;
+            slots_[i].reader.depth = 0;
+            slots_[i].producer.cached_head = 0;
+            slots_[i].consumer.ring_head.store(0, std::memory_order_relaxed);
+            slots_[i].producer.ring_tail.store(0, std::memory_order_relaxed);
+            slots_[i].reader.owner = &reg;
+            slots_[i].reader.epoch.store(0, std::memory_order_release);
             std::size_t hw = high_water_.load(std::memory_order_relaxed);
             while (hw < i + 1 &&
                    !high_water_.compare_exchange_weak(hw, i + 1, std::memory_order_release,
@@ -223,99 +237,119 @@ EbrDomain::ThreadSlot* EbrDomain::RegisterSlotSlow() noexcept {
   }
 }
 
-void EbrDomain::HarvestLocalBuckets(ThreadSlot* slot, std::uint64_t cur_epoch) {
-  for (std::size_t k = 0; k < kEpochRingSize; ++k) {
-    auto& bucket = slot->local_retired[k];
-    if (!bucket.empty() && slot->bucket_epoch[k] + 3 <= cur_epoch) {
-      slot->ready_to_free.insert(slot->ready_to_free.end(), bucket.begin(), bucket.end());
-      bucket.clear();
-    }
+void EbrDomain::PushOrphan(void* ptr, DeleterFn deleter, std::uint64_t epoch) {
+  std::lock_guard<std::mutex> orphan_lock(orphaned_mutex_);
+  if (!orphaned_.empty() && orphaned_.back().epoch == epoch) {
+    orphaned_.back().items.push_back(RetiredItem{ptr, deleter});
+  } else {
+    orphaned_.push_back(OrphanBucket{epoch, {RetiredItem{ptr, deleter}}});
   }
+  has_orphans_.store(true, std::memory_order_release);
+}
+
+void EbrDomain::RetireSlow(ThreadSlot* slot, void* ptr, DeleterFn deleter, std::uint64_t epoch) {
+  // Ring is full (burst faster than background reclaimer, or standalone test
+  // without background thread). Try non-blocking reclaim passes to free space;
+  // fall back to orphaned_ if another thread holds reclaim_mutex_ or a reader
+  // pins an old epoch.
+  RunReclaimPasses(3, false);
+  const std::uint64_t tail = slot->producer.ring_tail.load(std::memory_order_relaxed);
+  slot->producer.cached_head = slot->consumer.ring_head.load(std::memory_order_acquire);
+  if (tail - slot->producer.cached_head < kRetireRingCapacity) {
+    slot->reader.ring[static_cast<std::size_t>(tail & kRetireRingMask)] =
+        StampedRetiredItem{ptr, deleter, epoch};
+    slot->producer.ring_tail.store(tail + 1, std::memory_order_release);
+    return;
+  }
+  PushOrphan(ptr, deleter, epoch);
 }
 
 void EbrDomain::Retire(void* ptr, DeleterFn deleter) {
   if (ptr == nullptr || deleter == nullptr) return;
   ThreadSlot* slot = GetOrRegisterSlot();
   const std::uint64_t g = global_epoch_.load(std::memory_order_seq_cst);
-  if (slot == nullptr) {
-    {
-      std::lock_guard<std::mutex> orphan_lock(orphaned_mutex_);
-      if (!orphaned_.empty() && orphaned_.back().epoch == g) {
-        orphaned_.back().items.push_back(RetiredItem{ptr, deleter});
-      } else {
-        orphaned_.push_back(OrphanBucket{g, {RetiredItem{ptr, deleter}}});
-      }
-    }
-    TryAdvanceEpoch(false);
-    DrainOrphanedSafe(global_epoch_.load(std::memory_order_acquire));
+  if (slot == nullptr || slot->reader.ring == nullptr) {
+    PushOrphan(ptr, deleter, g);
+    RunReclaimPasses(1, false);
     return;
   }
 
-  // Trickle-free 1-2 safe items back into this thread's own allocator tcache
-  // so small-object allocations stay L1-hot without burst-freeing contention.
-  if (!slot->ready_to_free.empty()) {
-    const RetiredItem item = slot->ready_to_free.back();
-    slot->ready_to_free.pop_back();
-    item.deleter(item.ptr);
-    if (slot->ready_to_free.size() > kReadySoftCap) {
-      const RetiredItem extra = slot->ready_to_free.back();
-      slot->ready_to_free.pop_back();
-      extra.deleter(extra.ptr);
+  const std::uint64_t tail = slot->producer.ring_tail.load(std::memory_order_relaxed);
+  if (tail - slot->producer.cached_head >= kRetireRingCapacity) {
+    slot->producer.cached_head = slot->consumer.ring_head.load(std::memory_order_acquire);
+    if (tail - slot->producer.cached_head >= kRetireRingCapacity) {
+      RetireSlow(slot, ptr, deleter, g);
+      return;
+    }
+  }
+  slot->reader.ring[static_cast<std::size_t>(tail & kRetireRingMask)] =
+      StampedRetiredItem{ptr, deleter, g};
+  slot->producer.ring_tail.store(tail + 1, std::memory_order_release);
+}
+
+bool EbrDomain::HasPendingFast() const noexcept {
+  if (has_orphans_.load(std::memory_order_acquire)) return true;
+  const std::size_t limit = high_water_.load(std::memory_order_acquire);
+  for (std::size_t i = 0; i < limit; ++i) {
+    const ThreadSlot& slot = slots_[i];
+    const std::uint64_t head = slot.consumer.ring_head.load(std::memory_order_acquire);
+    const std::uint64_t tail = slot.producer.ring_tail.load(std::memory_order_acquire);
+    if (head < tail) return true;
+  }
+  return false;
+}
+
+bool EbrDomain::HasPendingUnlocked() const {
+  const std::size_t limit = high_water_.load(std::memory_order_acquire);
+  for (std::size_t i = 0; i < limit; ++i) {
+    const ThreadSlot& slot = slots_[i];
+    const std::uint64_t head = slot.consumer.ring_head.load(std::memory_order_relaxed);
+    const std::uint64_t tail = slot.producer.ring_tail.load(std::memory_order_acquire);
+    if (head < tail) return true;
+  }
+  std::lock_guard<std::mutex> orphan_lock(orphaned_mutex_);
+  return !orphaned_.empty();
+}
+
+void EbrDomain::CollectSafeUnlocked(std::uint64_t cur_epoch, std::vector<RetiredItem>* out) {
+  const std::size_t limit = high_water_.load(std::memory_order_acquire);
+  for (std::size_t i = 0; i < limit; ++i) {
+    ThreadSlot& slot = slots_[i];
+    const std::uint64_t head = slot.consumer.ring_head.load(std::memory_order_relaxed);
+    const std::uint64_t tail = slot.producer.ring_tail.load(std::memory_order_acquire);
+    if (head == tail || slot.reader.ring == nullptr) continue;
+
+    std::uint64_t consumed = head;
+    while (consumed < tail) {
+      const StampedRetiredItem& item =
+          slot.reader.ring[static_cast<std::size_t>(consumed & kRetireRingMask)];
+      // Epochs within one thread's ring are monotonically non-decreasing.
+      if (item.epoch + 3 > cur_epoch) break;
+      out->push_back(RetiredItem{item.ptr, item.deleter});
+      ++consumed;
+    }
+    if (consumed != head) {
+      slot.consumer.ring_head.store(consumed, std::memory_order_release);
     }
   }
 
-  const std::size_t idx = static_cast<std::size_t>(g & (kEpochRingSize - 1));
-  if (!slot->local_retired[idx].empty() && slot->bucket_epoch[idx] != g) {
-    // Same ring slot from >= 4 epochs ago is guaranteed safe to harvest.
-    HarvestLocalBuckets(slot, g);
-  }
-  slot->bucket_epoch[idx] = g;
-  slot->local_retired[idx].push_back(RetiredItem{ptr, deleter});
-
-  const std::uint32_t interval =
-      use_membarrier_ ? kMembarrierAdvanceInterval : kFallbackAdvanceInterval;
-  if (++slot->retires_since_advance >= interval) {
-    slot->retires_since_advance = 0;
-    TryAdvanceEpoch(false);
-    HarvestLocalBuckets(slot, global_epoch_.load(std::memory_order_acquire));
-  }
-}
-
-void EbrDomain::TryReclaim() {
-  ThreadSlot* slot = GetOrRegisterSlot();
-  const std::uint64_t initial_epoch = global_epoch_.load(std::memory_order_acquire);
-  if (slot != nullptr) HarvestLocalBuckets(slot, initial_epoch);
-  DrainOrphanedSafe(initial_epoch);
-
-  auto has_pending = [&]() {
-    if (slot != nullptr) {
-      for (const auto& bucket : slot->local_retired) {
-        if (!bucket.empty()) return true;
-      }
+  std::lock_guard<std::mutex> orphan_lock(orphaned_mutex_);
+  if (orphaned_.empty()) return;
+  auto it = orphaned_.begin();
+  while (it != orphaned_.end()) {
+    if (it->epoch + 3 <= cur_epoch) {
+      out->insert(out->end(), it->items.begin(), it->items.end());
+      it = orphaned_.erase(it);
+    } else {
+      ++it;
     }
-    std::lock_guard<std::mutex> orphan_lock(orphaned_mutex_);
-    return !orphaned_.empty();
-  };
-
-  for (int attempt = 0; attempt < 3 && has_pending(); ++attempt) {
-    TryAdvanceEpoch(true);
-    const std::uint64_t g = global_epoch_.load(std::memory_order_acquire);
-    if (slot != nullptr) HarvestLocalBuckets(slot, g);
-    DrainOrphanedSafe(g);
   }
-  if (slot != nullptr) {
-    DrainItems(slot->ready_to_free);
+  if (orphaned_.empty()) {
+    has_orphans_.store(false, std::memory_order_release);
   }
 }
 
-void EbrDomain::TryAdvanceEpoch(bool blocking) {
-  std::unique_lock<std::mutex> lock(advance_mutex_, std::defer_lock);
-  if (blocking) {
-    lock.lock();
-  } else if (!lock.try_lock()) {
-    return;
-  }
-
+void EbrDomain::TryAdvanceEpochUnlocked() {
   const std::uint64_t cur = global_epoch_.load(std::memory_order_relaxed);
   if (use_membarrier_) {
     IssueProcessMembarrier();
@@ -330,7 +364,7 @@ void EbrDomain::TryAdvanceEpoch(bool blocking) {
   }
   const std::size_t limit = high_water_.load(std::memory_order_acquire);
   for (std::size_t i = 0; i < limit; ++i) {
-    const std::uint64_t e = slots_[i].epoch.load(load_order);
+    const std::uint64_t e = slots_[i].reader.epoch.load(load_order);
     if ((e & kActiveBit) != 0 && (e & ~kActiveBit) < cur) {
       return;
     }
@@ -339,25 +373,35 @@ void EbrDomain::TryAdvanceEpoch(bool blocking) {
   global_epoch_.store(cur + 1, std::memory_order_seq_cst);
 }
 
-void EbrDomain::DrainOrphanedSafe(std::uint64_t cur_epoch) {
-  std::vector<OrphanBucket> ready;
+void EbrDomain::RunReclaimPasses(int max_advances, bool blocking) {
+  std::vector<RetiredItem> ready;
   {
-    std::lock_guard<std::mutex> orphan_lock(orphaned_mutex_);
-    if (orphaned_.empty()) return;
-    auto it = orphaned_.begin();
-    while (it != orphaned_.end()) {
-      if (it->epoch + 3 <= cur_epoch) {
-        ready.push_back(std::move(*it));
-        it = orphaned_.erase(it);
-      } else {
-        ++it;
-      }
+    std::unique_lock<std::mutex> lock(reclaim_mutex_, std::defer_lock);
+    if (blocking) {
+      lock.lock();
+    } else if (!lock.try_lock()) {
+      return;
+    }
+
+    const std::uint64_t initial_epoch = global_epoch_.load(std::memory_order_acquire);
+    CollectSafeUnlocked(initial_epoch, &ready);
+
+    for (int attempt = 0; attempt < max_advances && HasPendingUnlocked(); ++attempt) {
+      TryAdvanceEpochUnlocked();
+      const std::uint64_t g = global_epoch_.load(std::memory_order_acquire);
+      CollectSafeUnlocked(g, &ready);
     }
   }
-  for (auto& bucket : ready) {
-    DrainItems(bucket.items);
-  }
+  // Execute all destructors outside every EBR lock.
+  DrainItems(ready);
 }
+
+void EbrDomain::ReclaimStep() {
+  if (!HasPendingFast()) return;
+  RunReclaimPasses(1, true);
+}
+
+void EbrDomain::TryReclaim() { RunReclaimPasses(3, true); }
 
 void EbrDomain::DrainItems(std::vector<RetiredItem>& items) noexcept {
   for (const RetiredItem& item : items) {

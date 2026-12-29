@@ -11,7 +11,8 @@ ExpireSweeper::ExpireSweeper(cache::CacheEngine* engine, std::size_t slots_per_t
     : engine_(engine), slots_per_tick_(slots_per_tick) {}
 
 std::size_t ExpireSweeper::SweepOnce(std::uint64_t now_us) {
-  if (engine_ == nullptr || slots_per_tick_ == 0 || engine_->SlotCount() == 0) {
+  if (engine_ == nullptr || slots_per_tick_ == 0 || engine_->SlotCount() == 0 ||
+      !engine_->HasAnyExpiringKeys()) {
     return 0;
   }
 

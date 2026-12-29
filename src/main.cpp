@@ -2,6 +2,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
@@ -63,6 +64,19 @@ int main(int argc, char** argv) {
       config.binlog_budget_bytes = static_cast<std::size_t>(bytes);
     } else if (arg.rfind("--replica-id=", 0) == 0) {
       config.replica_id = std::string(arg.substr(13));
+    } else if (arg == "--coalesce") {
+      config.enable_coalesce = true;
+    } else if (arg == "--no-coalesce") {
+      config.enable_coalesce = false;
+    } else if (arg == "--pin-cores") {
+      config.pin_cores = true;
+    } else if (arg.rfind("--busy-poll-us=", 0) == 0) {
+      std::int64_t us = 0;
+      if (!common::ParseInt64(arg.substr(15), &us) || us < 0 || us > 10'000) return 2;
+      config.busy_poll_us = static_cast<int>(us);
+    } else if (arg == "--low-latency") {
+      config.enable_coalesce = false;
+      config.pin_cores = true;
     }
   }
 
@@ -82,14 +96,16 @@ int main(int argc, char** argv) {
     background = std::thread([&engine, &stopping, master_ptr = master.get()]() {
       expire::ExpireSweeper sweeper(&engine, 1000);
       unsigned ticks = 0;
-      while (!stopping.load()) {
-        sweeper.SweepOnce(common::NowMicros());
-        if (++ticks == 100) {
+      while (!stopping.load(std::memory_order_relaxed)) {
+        engine.ReclaimStep();
+        if (ticks % 5 == 0 && engine.HasAnyExpiringKeys()) {
+          sweeper.SweepOnce(common::NowMicros());
+        }
+        if (++ticks == 500) {
           master_ptr->Maintain();
-          engine.TryReclaim();
           ticks = 0;
         }
-        usleep(10'000);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
       }
     });
   }
