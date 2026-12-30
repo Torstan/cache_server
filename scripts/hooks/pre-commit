@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT=$(git rev-parse --show-toplevel)
+
+# Prevent Git hook environment variables from leaking into child processes/tests.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR \
+  GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+
+# Ensure standard developer toolchains (Homebrew, Lean/elan) are discoverable
+# when committing from GUI/IDE environments with a minimal PATH.
+for extra_dir in /opt/homebrew/bin /usr/local/bin "${HOME}/.elan/bin"; do
+  if [ -d "$extra_dir" ]; then
+    case ":${PATH}:" in
+      *":${extra_dir}:"*) ;;
+      *) PATH="${extra_dir}:${PATH}" ;;
+    esac
+  fi
+done
+export PATH
+
+cd "$REPO_ROOT"
+echo "[pre-commit] Running mandatory full pre-commit gate: make test" >&2
+exec make test

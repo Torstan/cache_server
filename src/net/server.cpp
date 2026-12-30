@@ -14,6 +14,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <exception>
 #if defined(__APPLE__)
 #include <pthread/qos.h>
 #elif defined(__linux__)
@@ -21,7 +22,6 @@
 #include <sched.h>
 #endif
 #include <memory>
-#include <mutex>
 #include <stack>
 #include <string_view>
 #include <thread>
@@ -31,6 +31,7 @@
 #include "co_routine.h"
 #include "command/command_util.h"
 #include "common/parse_utils.h"
+#include "common/safety_annotations.h"
 #include "common/time.h"
 #include "conn_util/endpoint.h"
 #include "conn_util/fd_notifier.h"
@@ -39,39 +40,41 @@
 #include "repl/master_replicator.h"
 #include "repl/repl_frame.h"
 #include "repl/slave_replicator.h"
-#include "thread_worker.h"
 
 namespace net {
 namespace {
 
 using co::co_create;
+using co::co_eventloop;
+using co::co_free;
 using co::co_poll;
 using co::co_resume;
 using co::co_yield_ct;
 using co::Coroutine;
 using co::FdWatcher;
-using co::ThreadWorker;
 
 constexpr std::size_t kPendingFdLimit = 4096;
 constexpr std::size_t kPendingReplLimit = 64;
 constexpr std::size_t kClientMaxArrayElements = 1024;
 constexpr std::size_t kReplicationMaxArrayElements = 1'000'000;
-constexpr std::size_t kMaxRetainedOutBufferBytes = 64 * 1024;
+constexpr std::size_t kMaxRetainedOutBufferBytes = std::size_t{64} * 1024;
 constexpr std::size_t kMaxRetainedArgsCapacity = 256;
-constexpr std::size_t kReadChunkBytes = 32 * 1024;
+constexpr std::size_t kReadChunkBytes = std::size_t{32} * 1024;
 constexpr std::size_t kMaxFastGetBatch = 64;
 constexpr int kWritePollMaxTimeouts = 30;
+constexpr int kReplWritePollTimeoutMs = 200;
+constexpr int kReplWritePollMaxTimeouts = kWritePollMaxTimeouts * (1000 / kReplWritePollTimeoutMs);
 
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
-constexpr std::size_t kWorkerCoroutineStackBytes = 256 * 1024;
+constexpr std::size_t kWorkerCoroutineStackBytes = std::size_t{256} * 1024;
 #elif defined(__has_feature)
 #if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
-constexpr std::size_t kWorkerCoroutineStackBytes = 256 * 1024;
+constexpr std::size_t kWorkerCoroutineStackBytes = std::size_t{256} * 1024;
 #else
-constexpr std::size_t kWorkerCoroutineStackBytes = 64 * 1024;
+constexpr std::size_t kWorkerCoroutineStackBytes = std::size_t{64} * 1024;
 #endif
 #else
-constexpr std::size_t kWorkerCoroutineStackBytes = 64 * 1024;
+constexpr std::size_t kWorkerCoroutineStackBytes = std::size_t{64} * 1024;
 #endif
 
 template <typename Fn>
@@ -125,7 +128,8 @@ bool AcceptMasterCommand(std::string_view name, std::size_t count) {
 }
 
 template <typename WaitWritableFn>
-bool WriteAllWith(int fd, std::string_view bytes, WaitWritableFn&& wait_writable) {
+bool WriteAllWith(int fd, std::string_view bytes, WaitWritableFn&& wait_writable,
+                  int max_timeouts = kWritePollMaxTimeouts) {
   std::size_t written = 0;
   int timeouts = 0;
   while (written < bytes.size()) {
@@ -144,7 +148,7 @@ bool WriteAllWith(int fd, std::string_view bytes, WaitWritableFn&& wait_writable
         return false;
       }
       if (prc == 0) {
-        if (++timeouts >= kWritePollMaxTimeouts) return false;
+        if (++timeouts >= max_timeouts) return false;
         continue;
       }
       if (revents != 0) return false;
@@ -155,19 +159,30 @@ bool WriteAllWith(int fd, std::string_view bytes, WaitWritableFn&& wait_writable
   return true;
 }
 
-bool WriteAllBlockingPoll(int fd, std::string_view bytes) {
-  return WriteAllWith(fd, bytes, [fd](short* fatal_revents) {
-    struct pollfd pfd{};
-    pfd.fd = fd;
-    pfd.events = POLLOUT;
-    const int prc = ::poll(&pfd, 1, 1000);
-    if (prc > 0) {
-      *fatal_revents =
-          static_cast<short>(static_cast<unsigned short>(pfd.revents) &
-                             static_cast<unsigned short>(POLLERR | POLLHUP | POLLNVAL));
-    }
-    return prc;
-  });
+bool WriteAllBlockingPoll(int fd, std::string_view bytes, const std::atomic<bool>* stop = nullptr) {
+  return WriteAllWith(
+      fd, bytes,
+      [fd, stop](short* fatal_revents) {
+        if (stop != nullptr && stop->load(std::memory_order_acquire)) {
+          *fatal_revents = POLLERR;
+          return 1;
+        }
+        struct pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLOUT;
+        const int prc = ::poll(&pfd, 1, kReplWritePollTimeoutMs);
+        if (stop != nullptr && stop->load(std::memory_order_acquire)) {
+          *fatal_revents = POLLERR;
+          return 1;
+        }
+        if (prc > 0) {
+          *fatal_revents =
+              static_cast<short>(static_cast<unsigned short>(pfd.revents) &
+                                 static_cast<unsigned short>(POLLERR | POLLHUP | POLLNVAL));
+        }
+        return prc;
+      },
+      kReplWritePollMaxTimeouts);
 }
 
 // Dedicated off-worker replication handler so MasterReplicator::Poll() and
@@ -176,15 +191,35 @@ class ReplicationWorker {
  public:
   explicit ReplicationWorker(repl::MasterReplicator* master_replicator)
       : master_replicator_(master_replicator) {}
+  ~ReplicationWorker() { Stop(); }
+
+  ReplicationWorker(const ReplicationWorker&) = delete;
+  ReplicationWorker& operator=(const ReplicationWorker&) = delete;
 
   void Start() {
-    std::thread([this]() { Run(); }).detach();
+    thread_ = std::thread([this]() { Run(); });
+  }
+
+  void Stop() {
+    std::deque<Request> drained;
+    {
+      common::MutexLock lock(mutex_);
+      if (stopping_ && !thread_.joinable()) return;
+      stopping_ = true;
+      stop_flag_.store(true, std::memory_order_release);
+      drained.swap(queue_);
+    }
+    for (const Request& req : drained) {
+      if (req.fd >= 0) ::close(req.fd);
+    }
+    cv_.notify_one();
+    if (thread_.joinable()) thread_.join();
   }
 
   void Enqueue(int fd, repl::Frame hello, std::string pending_out) {
     {
-      std::lock_guard<std::mutex> lock(mutex_);
-      if (queue_.size() >= kPendingReplLimit) {
+      common::MutexLock lock(mutex_);
+      if (stopping_ || queue_.size() >= kPendingReplLimit) {
         ::close(fd);
         return;
       }
@@ -209,32 +244,50 @@ class ReplicationWorker {
     for (;;) {
       Request req;
       {
-        std::unique_lock<std::mutex> lock(mutex_);
-        cv_.wait(lock, [this]() { return !queue_.empty(); });
+        common::UniqueMutexLock lock(mutex_);
+        lock.wait(
+            cv_, [this]() CACHE_NO_THREAD_SAFETY_ANALYSIS { return stopping_ || !queue_.empty(); });
+        if (stopping_ && queue_.empty()) return;
         req = std::move(queue_.front());
         queue_.pop_front();
       }
-      if (master_replicator_ != nullptr) {
-        auto frames = master_replicator_->Poll(req.hello, 4096);
-        bool ok = req.pending_out.empty() || WriteAllBlockingPoll(req.fd, req.pending_out);
-        for (const repl::Frame& outbound : frames) {
-          if (!ok) break;
-          ok = WriteAllBlockingPoll(req.fd, repl::EncodeFrame(outbound));
+      try {
+        if (master_replicator_ != nullptr && !stop_flag_.load(std::memory_order_acquire)) {
+          auto frames = master_replicator_->Poll(req.hello, 4096);
+          bool ok =
+              req.pending_out.empty() || WriteAllBlockingPoll(req.fd, req.pending_out, &stop_flag_);
+          for (const repl::Frame& outbound : frames) {
+            if (!ok) break;
+            ok = WriteAllBlockingPoll(req.fd, repl::EncodeFrame(outbound), &stop_flag_);
+          }
         }
+      } catch (const std::exception& ex) {
+        fprintf(stderr, "replication worker request failed: %s\n", ex.what());
       }
       ::close(req.fd);
     }
   }
 
   repl::MasterReplicator* master_replicator_;
-  std::mutex mutex_;
+  common::Mutex mutex_;
   std::condition_variable cv_;
-  std::deque<Request> queue_;
+  std::deque<Request> queue_ CACHE_GUARDED_BY(mutex_);
+  bool stopping_ CACHE_GUARDED_BY(mutex_) = false;
+  std::atomic<bool> stop_flag_{false};
+  std::thread thread_;
 };
 
 struct Task {
   Coroutine* coroutine = nullptr;
+  FdWatcher* active_watcher = nullptr;
   int fd = -1;
+  bool ended = false;
+};
+
+struct ActiveWatcherScope {
+  Task* task;
+  ActiveWatcherScope(Task* t, FdWatcher* w) noexcept : task(t) { task->active_watcher = w; }
+  ~ActiveWatcherScope() noexcept { task->active_watcher = nullptr; }
 };
 
 class Worker {
@@ -249,23 +302,50 @@ class Worker {
         slave_replicator_(slave_replicator),
         repl_worker_(repl_worker) {}
 
+  ~Worker() {
+    RequestStop();
+    Join();
+  }
+
+  Worker(const Worker&) = delete;
+  Worker& operator=(const Worker&) = delete;
+
   bool Valid() const { return fd_notifier_.valid(); }
+
+  void Start(int coroutine_count) {
+    thread_ = std::thread([this, coroutine_count]() { Run(coroutine_count); });
+  }
+
+  void RequestStop() noexcept {
+    stopping_.store(true, std::memory_order_release);
+    (void)fd_notifier_.notify();
+  }
+
+  void Join() {
+    if (thread_.joinable()) thread_.join();
+    DrainAndClosePendingFds();
+  }
 
   void DispatchFd(int fd) {
     {
-      std::lock_guard<std::mutex> lock(mutex_);
-      if (pending_fds_.size() >= kPendingFdLimit) {
+      common::MutexLock lock(mutex_);
+      if (stopping_.load(std::memory_order_acquire) || pending_fds_.size() >= kPendingFdLimit) {
         ::close(fd);
         return;
       }
-      pending_fds_.push_back(fd);
+      try {
+        pending_fds_.push_back(fd);
+      } catch (...) {
+        ::close(fd);
+        throw;
+      }
       has_pending_fds_.store(true, std::memory_order_release);
     }
     (void)fd_notifier_.notify();
   }
 
   void Run(int coroutine_count) {
-    if (!fd_notifier_.valid()) return;
+    if (!fd_notifier_.valid() || !co::ThreadEnv::Init()) return;
     ApplyWorkerThreadHints(worker_id_, config_ != nullptr && config_->pin_cores);
     max_coroutines_ = static_cast<std::size_t>(std::max(1, coroutine_count));
     created_coroutines_ = 0;
@@ -282,16 +362,52 @@ class Worker {
     (void)co::ThreadEnv::SetEventLoopOptions(loop_opts);
 
     Coroutine* reap_coroutine = co_create([this]() { ReapFdsRoutine(); });
-    co_resume(reap_coroutine);
+    if (reap_coroutine != nullptr) {
+      co_resume(reap_coroutine);
+      co_eventloop(&WorkerStopTick, this);
+      if (reap_ended_) co_free(reap_coroutine);
+    }
 
-    ThreadWorker worker(worker_id_);
-    worker.run_loop();
+    for (auto& task : owned_tasks_) {
+      if (task->coroutine != nullptr && task->ended) co_free(task->coroutine);
+    }
+    owned_tasks_.clear();
+    DrainAndClosePendingFds();
   }
 
  private:
+  static int WorkerStopTick(void* arg) { return static_cast<Worker*>(arg)->OnEventLoopTick(); }
+
+  int OnEventLoopTick() {
+    if (!stopping_.load(std::memory_order_acquire)) return 0;
+    if (!reap_ended_ && reap_watcher_ != nullptr) reap_watcher_->cancel();
+    while (!idle_tasks_.empty()) {
+      Task* task = idle_tasks_.top();
+      idle_tasks_.pop();
+      if (!task->ended) co_resume(task->coroutine);
+    }
+    bool all_ended = reap_ended_;
+    for (auto& task : owned_tasks_) {
+      if (!task->ended) {
+        all_ended = false;
+        if (task->active_watcher != nullptr) task->active_watcher->cancel();
+      }
+    }
+    return all_ended ? -1 : 0;
+  }
+
+  void DrainAndClosePendingFds() {
+    common::MutexLock lock(mutex_);
+    while (!pending_fds_.empty()) {
+      ::close(pending_fds_.front());
+      pending_fds_.pop_front();
+    }
+    has_pending_fds_.store(false, std::memory_order_release);
+  }
+
   int TryPopPendingFd() {
     if (!has_pending_fds_.load(std::memory_order_acquire)) return -1;
-    std::lock_guard<std::mutex> lock(mutex_);
+    common::MutexLock lock(mutex_);
     if (pending_fds_.empty()) {
       has_pending_fds_.store(false, std::memory_order_release);
       return -1;
@@ -309,10 +425,18 @@ class Worker {
     task->fd = -1;
   }
 
-  static bool WriteAll(int fd, FdWatcher* watcher, std::string_view bytes) {
-    return WriteAllWith(fd, bytes, [fd, watcher](short* fatal_revents) {
+  bool WriteAll(int fd, FdWatcher* watcher, std::string_view bytes) const {
+    return WriteAllWith(fd, bytes, [this, fd, watcher](short* fatal_revents) {
+      if (stopping_.load(std::memory_order_acquire)) {
+        *fatal_revents = POLLERR;
+        return 1;
+      }
       short revents = 0;
       const int prc = watcher->waitWrite(fd, 1000, &revents);
+      if (stopping_.load(std::memory_order_acquire)) {
+        *fatal_revents = POLLERR;
+        return 1;
+      }
       if (prc > 0) {
         *fatal_revents = static_cast<short>(static_cast<unsigned short>(revents) &
                                             static_cast<unsigned short>(POLLERR | POLLNVAL));
@@ -424,71 +548,86 @@ class Worker {
     std::string out;
     std::vector<std::string_view> args;
     args.reserve(16);
-    for (;;) {
+    while (!stopping_.load(std::memory_order_acquire)) {
       if (task->fd < 0) {
         idle_tasks_.push(task);
         co_yield_ct();
         continue;
       }
 
-      protocol::RespCodec codec(
-          64 * 1024 * 1024, 64 * 1024 * 1024,
-          repl_worker_ != nullptr ? kReplicationMaxArrayElements : kClientMaxArrayElements);
       FdWatcher watcher;
-      bool wait_before_read = false;
-      for (;;) {
-        if (wait_before_read) {
-          const int wrc = watcher.waitRead(task->fd, -1);
-          if (wrc < 0 && errno == EINTR) continue;
-          if (wrc <= 0) {
+      ActiveWatcherScope watcher_scope(task, &watcher);
+      try {
+        protocol::RespCodec codec(
+            std::size_t{64} * 1024 * 1024, std::size_t{64} * 1024 * 1024,
+            repl_worker_ != nullptr ? kReplicationMaxArrayElements : kClientMaxArrayElements);
+        bool wait_before_read = false;
+        while (!stopping_.load(std::memory_order_acquire)) {
+          if (wait_before_read) {
+            const int wrc = watcher.waitRead(task->fd, -1);
+            if (stopping_.load(std::memory_order_acquire)) {
+              CloseTask(task, &watcher);
+              break;
+            }
+            if (wrc < 0 && errno == EINTR) continue;
+            if (wrc <= 0) {
+              CloseTask(task, &watcher);
+              break;
+            }
+            wait_before_read = false;
+          }
+
+          char* read_ptr = nullptr;
+          std::size_t read_cap = 0;
+          if (!codec.PrepareReadBuffer(kReadChunkBytes, &read_ptr, &read_cap)) {
+            out.clear();
+            protocol::AppendErrorFast("ERR " + codec.ProtocolError(), &out);
+            WriteAll(task->fd, &watcher, out);
             CloseTask(task, &watcher);
             break;
           }
-          wait_before_read = false;
-        }
+          const ssize_t ret = RawRead(task->fd, read_ptr, read_cap);
+          if (ret > 0) {
+            const bool filled = static_cast<std::size_t>(ret) == read_cap;
+            codec.CommitReadBytes(static_cast<std::size_t>(ret));
 
-        char* read_ptr = nullptr;
-        std::size_t read_cap = 0;
-        if (!codec.PrepareReadBuffer(kReadChunkBytes, &read_ptr, &read_cap)) {
-          out.clear();
-          protocol::AppendErrorFast("ERR " + codec.ProtocolError(), &out);
-          WriteAll(task->fd, &watcher, out);
+            out.clear();
+            const bool ok = ProcessInput(task, &codec, &args, &out, &watcher);
+            const bool write_ok = ok && (out.empty() || WriteAll(task->fd, &watcher, out));
+            TrimScratch(&args, &out);
+            if (!write_ok) {
+              CloseTask(task, &watcher);
+              break;
+            }
+            wait_before_read = !filled;
+            continue;
+          }
+
+          if (ret < 0 && errno == EINTR) continue;
+          if (ret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            wait_before_read = true;
+            continue;
+          }
+
           CloseTask(task, &watcher);
           break;
         }
-        const ssize_t ret = RawRead(task->fd, read_ptr, read_cap);
-        if (ret > 0) {
-          const bool filled = static_cast<std::size_t>(ret) == read_cap;
-          codec.CommitReadBytes(static_cast<std::size_t>(ret));
-
-          out.clear();
-          const bool ok = ProcessInput(task, &codec, &args, &out, &watcher);
-          const bool write_ok = ok && (out.empty() || WriteAll(task->fd, &watcher, out));
-          TrimScratch(&args, &out);
-          if (!write_ok) {
-            CloseTask(task, &watcher);
-            break;
-          }
-          wait_before_read = !filled;
-          continue;
-        }
-
-        if (ret < 0 && errno == EINTR) continue;
-        if (ret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-          wait_before_read = true;
-          continue;
-        }
-
+        if (task->fd >= 0) CloseTask(task, &watcher);
+      } catch (const std::exception& ex) {
+        fprintf(stderr, "connection routine error: %s\n", ex.what());
         CloseTask(task, &watcher);
-        break;
       }
 
       TrimScratch(&args, &out);
+      if (stopping_.load(std::memory_order_acquire)) break;
       if (const int next_fd = TryPopPendingFd(); next_fd >= 0) task->fd = next_fd;
     }
+    if (task->fd >= 0) CloseTask(task, nullptr);
+    task->ended = true;
   }
 
   void ReapFds() {
+    if (stopping_.load(std::memory_order_acquire)) return;
     const std::size_t available = idle_tasks_.size() + (max_coroutines_ - created_coroutines_);
     if (available == 0 || !has_pending_fds_.load(std::memory_order_acquire)) {
       return;
@@ -496,7 +635,7 @@ class Worker {
 
     std::vector<int> ready_fds;
     {
-      std::lock_guard<std::mutex> lock(mutex_);
+      common::MutexLock lock(mutex_);
       const std::size_t take = std::min(pending_fds_.size(), available);
       ready_fds.reserve(take);
       for (std::size_t i = 0; i < take; ++i) {
@@ -513,13 +652,16 @@ class Worker {
         idle_tasks_.pop();
         task->fd = fd;
       } else {
-        task = new Task{nullptr, fd};
-        task->coroutine = co_create([this, task]() { ConnectionRoutine(task); });
-        if (task->coroutine == nullptr) {
+        auto owned = std::make_unique<Task>();
+        owned->fd = fd;
+        Task* raw_task = owned.get();
+        raw_task->coroutine = co_create([this, raw_task]() { ConnectionRoutine(raw_task); });
+        if (raw_task->coroutine == nullptr) {
           ::close(fd);
-          delete task;
           continue;
         }
+        owned_tasks_.push_back(std::move(owned));
+        task = raw_task;
         ++created_coroutines_;
       }
       co_resume(task->coroutine);
@@ -528,12 +670,17 @@ class Worker {
 
   void ReapFdsRoutine() {
     FdWatcher notifier_watcher;
+    reap_watcher_ = &notifier_watcher;
     const int notifier_fd = fd_notifier_.readFd();
-    for (;;) {
+    while (!stopping_.load(std::memory_order_acquire)) {
       ReapFds();
+      if (stopping_.load(std::memory_order_acquire)) break;
       const int rc = notifier_watcher.waitRead(notifier_fd, -1);
       if (rc > 0) (void)fd_notifier_.drain();
     }
+    notifier_watcher.detach();
+    reap_watcher_ = nullptr;
+    reap_ended_ = true;
   }
 
   int worker_id_;
@@ -545,10 +692,15 @@ class Worker {
   repl::SlaveReplicator* slave_replicator_;
   ReplicationWorker* repl_worker_;
   conn_util::FdNotifier fd_notifier_;
+  FdWatcher* reap_watcher_ = nullptr;
+  bool reap_ended_ = false;
+  std::vector<std::unique_ptr<Task>> owned_tasks_;
   std::stack<Task*> idle_tasks_;
-  std::mutex mutex_;
-  std::deque<int> pending_fds_;
+  common::Mutex mutex_;
+  std::deque<int> pending_fds_ CACHE_GUARDED_BY(mutex_);
   std::atomic<bool> has_pending_fds_{false};
+  std::atomic<bool> stopping_{false};
+  std::thread thread_;
 };
 
 void ApplyLowLatencySocketOptions(int fd, int busy_poll_us) noexcept {
@@ -567,19 +719,36 @@ void ApplyLowLatencySocketOptions(int fd, int busy_poll_us) noexcept {
 #endif
 }
 
-void AcceptRoutine(int listen_fd, int busy_poll_us, std::vector<std::unique_ptr<Worker>>* workers) {
+struct AcceptContext {
+  int listen_fd = -1;
+  int busy_poll_us = 0;
+  std::vector<std::unique_ptr<Worker>>* workers = nullptr;
+  const std::atomic<bool>* stop_requested = nullptr;
+  FdWatcher* listen_watcher = nullptr;
+  bool ended = false;
+};
+
+int AcceptStopTick(void* arg) {
+  auto* ctx = static_cast<AcceptContext*>(arg);
+  if (!ctx->stop_requested->load(std::memory_order_acquire)) return 0;
+  if (!ctx->ended && ctx->listen_watcher != nullptr) ctx->listen_watcher->cancel();
+  return ctx->ended ? -1 : 0;
+}
+
+void AcceptRoutine(AcceptContext* ctx) {
   FdWatcher listen_watcher;
+  ctx->listen_watcher = &listen_watcher;
   std::size_t next_worker = 0;
-  for (;;) {
+  while (!ctx->stop_requested->load(std::memory_order_acquire)) {
     sockaddr_in addr{};
     socklen_t len = sizeof(addr);
-    const int fd = ::accept(listen_fd, reinterpret_cast<sockaddr*>(&addr), &len);
+    const int fd = ::accept(ctx->listen_fd, reinterpret_cast<sockaddr*>(&addr), &len);
     if (fd < 0) {
       if (errno == EINTR) continue;
       if (errno == EMFILE || errno == ENFILE) {
         co_poll(nullptr, 0, 50);
       } else {
-        listen_watcher.waitRead(listen_fd, 1000);
+        listen_watcher.waitRead(ctx->listen_fd, 1000);
       }
       continue;
     }
@@ -588,10 +757,13 @@ void AcceptRoutine(int listen_fd, int busy_poll_us, std::vector<std::unique_ptr<
       continue;
     }
     (void)conn_util::SetTcpNoDelay(fd);
-    ApplyLowLatencySocketOptions(fd, busy_poll_us);
-    (*workers)[next_worker]->DispatchFd(fd);
-    next_worker = (next_worker + 1) % workers->size();
+    ApplyLowLatencySocketOptions(fd, ctx->busy_poll_us);
+    (*ctx->workers)[next_worker]->DispatchFd(fd);
+    next_worker = (next_worker + 1) % ctx->workers->size();
   }
+  listen_watcher.detach();
+  ctx->listen_watcher = nullptr;
+  ctx->ended = true;
 }
 
 }  // namespace
@@ -602,6 +774,12 @@ Server::Server(ServerConfig config, cache::CacheEngine* engine,
       engine_(engine),
       slave_replicator_(slave_replicator),
       master_replicator_(master_replicator) {}
+
+void Server::RequestStop() noexcept { stop_requested_.store(true, std::memory_order_release); }
+
+std::uint16_t Server::BoundPort() const noexcept {
+  return bound_port_.load(std::memory_order_acquire);
+}
 
 int Server::Run() {
   if (engine_ == nullptr) {
@@ -619,6 +797,14 @@ int Server::Run() {
     return 1;
   }
 
+  sockaddr_in bound_addr{};
+  socklen_t bound_len = sizeof(bound_addr);
+  if (::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&bound_addr), &bound_len) == 0) {
+    bound_port_.store(ntohs(bound_addr.sin_port), std::memory_order_release);
+  } else {
+    bound_port_.store(config_.port, std::memory_order_release);
+  }
+
   std::unique_ptr<ReplicationWorker> repl_worker;
   if (config_.role == ServerRole::kMaster && master_replicator_ != nullptr) {
     repl_worker = std::make_unique<ReplicationWorker>(master_replicator_);
@@ -631,6 +817,7 @@ int Server::Run() {
                                            repl_worker.get());
     if (!worker->Valid()) {
       fprintf(stderr, "failed to initialize worker notifier\n");
+      bound_port_.store(0, std::memory_order_release);
       ::close(listen_fd);
       return 1;
     }
@@ -640,18 +827,33 @@ int Server::Run() {
     repl_worker->Start();
   }
   for (auto& worker : workers) {
-    Worker* worker_ptr = worker.get();
-    const int coroutine_count = config_.coroutine_count_per_worker;
-    std::thread([worker_ptr, coroutine_count]() { worker_ptr->Run(coroutine_count); }).detach();
+    worker->Start(config_.coroutine_count_per_worker);
   }
 
-  const int busy_poll_us = config_.busy_poll_us;
-  Coroutine* accept_coroutine = co_create(
-      [listen_fd, busy_poll_us, &workers]() { AcceptRoutine(listen_fd, busy_poll_us, &workers); });
-  co_resume(accept_coroutine);
+  if (co::ThreadEnv::Init()) {
+    co::EventLoopOptions main_opts;
+    main_opts.idle_wait_ms = 1;
+    main_opts.busy_poll_us = 0;
+    (void)co::ThreadEnv::SetEventLoopOptions(main_opts);
 
-  ThreadWorker main_worker(-1);
-  main_worker.run_loop();
+    AcceptContext accept_ctx{listen_fd, config_.busy_poll_us, &workers, &stop_requested_, nullptr,
+                             false};
+    Coroutine* accept_coroutine = co_create([&accept_ctx]() { AcceptRoutine(&accept_ctx); });
+    if (accept_coroutine != nullptr) {
+      co_resume(accept_coroutine);
+      co_eventloop(&AcceptStopTick, &accept_ctx);
+      if (accept_ctx.ended) co_free(accept_coroutine);
+    }
+  }
+
+  bound_port_.store(0, std::memory_order_release);
+  ::close(listen_fd);
+
+  // Stop and join all business workers before stopping ReplicationWorker so
+  // no worker can enqueue onto repl_worker after shutdown begins.
+  for (auto& worker : workers) worker->RequestStop();
+  for (auto& worker : workers) worker->Join();
+  if (repl_worker != nullptr) repl_worker->Stop();
   return 0;
 }
 

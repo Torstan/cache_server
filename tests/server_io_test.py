@@ -206,11 +206,35 @@ def test_protocol_error_returns_error_and_reclaims_slot(port: int) -> None:
     assert c.execute("GET", "hc:key") == ("$", b"alive")
 
 
+def test_cli_rejects_invalid_positional_args(server_bin: pathlib.Path) -> None:
+  invalid_invocations = [
+      ["-1"],
+      ["70000"],
+      ["notaport"],
+      ["6399", "0"],
+      ["6399", "-2"],
+      ["6399", "1", "0"],
+      ["6399", "1", "-8"],
+      ["6399", "1", "999999999999999"],
+  ]
+  for args in invalid_invocations:
+    res = subprocess.run(
+        [str(server_bin), *args],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        timeout=5,
+        check=False,
+    )
+    assert res.returncode == 2, f"expected rc=2 for args {args!r}, got {res.returncode}"
+
+
 def main() -> int:
   server_bin = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path("build/cache_server")
   if not server_bin.is_file():
     print(f"missing server binary: {server_bin}", file=sys.stderr)
     return 2
+
+  test_cli_rejects_invalid_positional_args(server_bin)
 
   port = pick_port()
   proc = subprocess.Popen(

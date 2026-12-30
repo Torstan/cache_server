@@ -11,6 +11,7 @@
 
 #include "cache/redis_object.h"
 #include "common/hash.h"
+#include "common/safety_annotations.h"
 
 namespace cache {
 
@@ -101,23 +102,23 @@ struct EntryView {
 
 inline std::size_t Count(const SlotRoot* root) noexcept { return root->compact_count; }
 
-inline const std::uint64_t* Deadlines(const SlotRoot* root) noexcept {
+inline const std::uint64_t* Deadlines(const SlotRoot* root CACHE_LIFETIMEBOUND) noexcept {
   return root->HasDeadlines() ? Region<std::uint64_t>(root, DeadlinesOffset()) : nullptr;
 }
 
-inline const std::uint16_t* Offsets(const SlotRoot* root) noexcept {
+inline const std::uint16_t* Offsets(const SlotRoot* root CACHE_LIFETIMEBOUND) noexcept {
   return Region<std::uint16_t>(root, OffsetsOffset(root->compact_count, root->HasDeadlines()));
 }
 
-inline const std::uint8_t* Fingerprints(const SlotRoot* root) noexcept {
+inline const std::uint8_t* Fingerprints(const SlotRoot* root CACHE_LIFETIMEBOUND) noexcept {
   return Region<std::uint8_t>(root, FingerprintsOffset(root->compact_count, root->HasDeadlines()));
 }
 
-inline const char* Arena(const SlotRoot* root) noexcept {
+inline const char* Arena(const SlotRoot* root CACHE_LIFETIMEBOUND) noexcept {
   return Region<char>(root, ArenaOffset(root->compact_count, root->HasDeadlines()));
 }
 
-inline EntryView EntryAt(const SlotRoot* root, std::size_t i) noexcept {
+inline EntryView EntryAt(const SlotRoot* root CACHE_LIFETIMEBOUND, std::size_t i) noexcept {
   const std::uint16_t* offs = Offsets(root);
   const char* arena = Arena(root);
   const std::uint16_t k0 = offs[2 * i];

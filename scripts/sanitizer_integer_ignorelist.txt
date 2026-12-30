@@ -1,0 +1,8 @@
+# Clang -fsanitize=integer ignorelist.
+# Exempt only C++ standard library headers (e.g. libc++ <random> shift idioms)
+# and thirdparty/ submodules (e.g. cpp_util StringHash64, libco), keeping all
+# repository-owned src/ and tests/ fully instrumented.
+[integer]
+src:*/include/c++/*
+src:*/usr/include/*
+src:*thirdparty/*

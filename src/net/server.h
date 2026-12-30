@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -29,7 +30,18 @@ class Server {
   Server(ServerConfig config, cache::CacheEngine* engine,
          repl::SlaveReplicator* slave_replicator = nullptr,
          repl::MasterReplicator* master_replicator = nullptr);
+
+  Server(const Server&) = delete;
+  Server& operator=(const Server&) = delete;
+  Server(Server&&) = delete;
+  Server& operator=(Server&&) = delete;
+
   int Run();
+  // Signals Run() to stop accepting connections, drain/join worker and
+  // replication threads, and return cleanly. Safe to call from any thread.
+  void RequestStop() noexcept;
+  // Returns the listening TCP port once Run() has bound the socket, or 0.
+  std::uint16_t BoundPort() const noexcept;
 
  private:
   ServerConfig config_;
@@ -37,6 +49,8 @@ class Server {
   command::CommandDispatcher dispatcher_;
   repl::SlaveReplicator* slave_replicator_ = nullptr;
   repl::MasterReplicator* master_replicator_ = nullptr;
+  std::atomic<bool> stop_requested_{false};
+  std::atomic<std::uint16_t> bound_port_{0};
 };
 
 }  // namespace net

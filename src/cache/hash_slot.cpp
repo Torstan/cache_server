@@ -105,7 +105,7 @@ void HashSlot::CommitRootWithViewsUnlocked(UniqueSlotRoot next_root, std::uint64
                                            const std::string_view* log_views, std::size_t argc,
                                            std::uint64_t now_us, std::uint64_t deadline_us) {
   if (log_writes_) {
-    binlog_buffer_.AppendViews(next_seq, now_us, deadline_us, log_views, argc);
+    binlog_buffer_.AppendViews(BinlogRecordMeta{next_seq, now_us, deadline_us}, log_views, argc);
     retained_log_bytes_.store(binlog_buffer_.RetainedBytes(), std::memory_order_release);
   }
   FinalizeCommitUnlocked(std::move(next_root), next_seq, deadline_us);
@@ -113,7 +113,7 @@ void HashSlot::CommitRootWithViewsUnlocked(UniqueSlotRoot next_root, std::uint64
 
 void HashSlot::SetPlainString(std::string_view key, std::string_view value, std::uint64_t now_us,
                               std::uint8_t fp) {
-  std::lock_guard<std::mutex> write_lock(write_mutex_);
+  common::MutexLock write_lock(write_mutex_);
   const SlotRoot* current = root_ptr_->load(std::memory_order_relaxed);
   const std::uint64_t next_seq = slot_seq_ + 1;
   UniqueSlotRoot next_root;
@@ -136,7 +136,7 @@ void HashSlot::SetPlainString(std::string_view key, std::string_view value, std:
 }
 
 bool HashSlot::Del(std::string_view key, std::uint64_t now_us) {
-  std::lock_guard<std::mutex> write_lock(write_mutex_);
+  common::MutexLock write_lock(write_mutex_);
   const SlotRoot* current = root_ptr_->load(std::memory_order_relaxed);
   if (current == nullptr) return false;
 
@@ -195,7 +195,7 @@ std::size_t HashSlot::DeleteExpired(std::size_t max_keys, std::uint64_t now_us) 
 
   std::size_t deleted = 0;
   for (const PackedString& packed_key : expired_keys) {
-    std::lock_guard<std::mutex> write_lock(write_mutex_);
+    common::MutexLock write_lock(write_mutex_);
     const SlotRoot* current = root_ptr_->load(std::memory_order_relaxed);
     if (current == nullptr) continue;
     const std::string_view key_view = packed_key.View();
@@ -222,7 +222,7 @@ std::size_t HashSlot::DeleteExpired(std::size_t max_keys, std::uint64_t now_us) 
     ++deleted;
   }
   if (expired_keys.size() < max_keys) {
-    std::lock_guard<std::mutex> write_lock(write_mutex_);
+    common::MutexLock write_lock(write_mutex_);
     RefreshMinDeadlineUnlocked();
   }
   return deleted;
@@ -257,7 +257,7 @@ std::uint64_t HashSlot::PublishedSeq() const {
 }
 
 void HashSlot::InstallReplicaSnapshot(ObjectMap map, std::uint64_t seq) {
-  std::lock_guard<std::mutex> write_lock(write_mutex_);
+  common::MutexLock write_lock(write_mutex_);
   UniqueSlotRoot next_root;
   if (!map.Empty() || seq != 0) {
     next_root.reset(compact_slot::TryFromObjectMap(map, seq));
@@ -273,7 +273,7 @@ void HashSlot::InstallReplicaSnapshot(ObjectMap map, std::uint64_t seq) {
 }
 
 void HashSlot::MarkReplicaAppliedSeq(std::uint64_t seq) {
-  std::lock_guard<std::mutex> write_lock(write_mutex_);
+  common::MutexLock write_lock(write_mutex_);
   if (seq <= slot_seq_) return;
   const SlotRoot* current = root_ptr_->load(std::memory_order_relaxed);
   UniqueSlotRoot next_root;
@@ -292,13 +292,13 @@ void HashSlot::MarkReplicaAppliedSeq(std::uint64_t seq) {
 std::vector<BinlogRecord> HashSlot::CopyLogsAfter(std::uint64_t seq, std::size_t limit,
                                                   std::size_t max_bytes) const {
   if (retained_log_bytes_.load(std::memory_order_acquire) == 0) return {};
-  std::lock_guard<std::mutex> write_lock(write_mutex_);
+  common::MutexLock write_lock(write_mutex_);
   return binlog_buffer_.CopyAfter(seq, limit, max_bytes);
 }
 
 std::pair<std::uint64_t, std::uint64_t> HashSlot::RetainedLogSeqRange() const {
   if (retained_log_bytes_.load(std::memory_order_acquire) == 0) return {0, 0};
-  std::lock_guard<std::mutex> write_lock(write_mutex_);
+  common::MutexLock write_lock(write_mutex_);
   return {binlog_buffer_.MinSeq(), binlog_buffer_.MaxSeq()};
 }
 
@@ -308,14 +308,14 @@ std::size_t HashSlot::RetainedLogBytes() const {
 
 std::size_t HashSlot::AckLogsThroughAndCountBytes(std::uint64_t seq) {
   if (retained_log_bytes_.load(std::memory_order_acquire) == 0) return 0;
-  std::lock_guard<std::mutex> write_lock(write_mutex_);
+  common::MutexLock write_lock(write_mutex_);
   const std::size_t removed = binlog_buffer_.AckThroughAndCountBytes(seq);
   retained_log_bytes_.store(binlog_buffer_.RetainedBytes(), std::memory_order_release);
   return removed;
 }
 
 void HashSlot::SetLogWrites(bool enabled) {
-  std::lock_guard<std::mutex> lock(write_mutex_);
+  common::MutexLock lock(write_mutex_);
   log_writes_ = enabled;
   if (!enabled) {
     binlog_buffer_.Clear();
@@ -324,7 +324,7 @@ void HashSlot::SetLogWrites(bool enabled) {
 }
 
 void HashSlot::SetReplicaDeadline(std::string_view key, std::uint64_t deadline_us) {
-  std::lock_guard<std::mutex> lock(write_mutex_);
+  common::MutexLock lock(write_mutex_);
   const SlotRoot* current = root_ptr_->load(std::memory_order_relaxed);
   if (current == nullptr) return;
   if (current->IsCompact()) {

@@ -1,13 +1,13 @@
 #pragma once
 
 #include <cstdint>
-#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "cache/cache_engine.h"
 #include "command/command_dispatcher.h"
+#include "common/safety_annotations.h"
 #include "repl/repl_frame.h"
 
 namespace repl {
@@ -30,14 +30,16 @@ class SlaveReplicator {
     std::uint64_t applied_seq = 0;
     bool need_snapshot = false;
   };
-  bool ApplyLog(std::size_t slot, const cache::BinlogRecord& record, std::uint64_t now);
-  bool ApplyRecord(const cache::BinlogRecord& record, std::uint64_t now, std::size_t slot);
-  bool ApplySnapshot(const Frame& frame);
+  bool ApplyLog(std::size_t slot, const cache::BinlogRecord& record, std::uint64_t now)
+      CACHE_REQUIRES(mutex_);
+  bool ApplyRecord(const cache::BinlogRecord& record, std::uint64_t now, std::size_t slot)
+      CACHE_REQUIRES(mutex_);
+  bool ApplySnapshot(const Frame& frame) CACHE_REQUIRES(mutex_);
 
   cache::CacheEngine* engine_;
   command::CommandDispatcher dispatcher_;
-  mutable std::shared_mutex mutex_;
-  std::vector<SlotApplyState> slots_;
-  std::string session_id_;
+  mutable common::SharedMutex mutex_;
+  std::vector<SlotApplyState> slots_ CACHE_GUARDED_BY(mutex_);
+  std::string session_id_ CACHE_GUARDED_BY(mutex_);
 };
 }  // namespace repl

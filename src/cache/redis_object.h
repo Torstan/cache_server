@@ -9,6 +9,7 @@
 
 #include "cache/binlog.h"
 #include "cache/zset_value.h"
+#include "common/safety_annotations.h"
 #include "immutable_container/immutable_hash_trie.h"
 #include "immutable_container/imt_map.h"
 #include "immutable_container/imt_set.h"
@@ -59,10 +60,12 @@ class RedisObject {
     return std::move(*this);
   }
 
-  const PackedString* StringValue() const { return std::get_if<PackedString>(&value_); }
-  const HashValue* Hash() const { return std::get_if<HashValue>(&value_); }
-  const SetValue* Set() const { return std::get_if<SetValue>(&value_); }
-  const ZSetValue* ZSet() const { return std::get_if<ZSetValue>(&value_); }
+  const PackedString* StringValue() const CACHE_LIFETIMEBOUND {
+    return std::get_if<PackedString>(&value_);
+  }
+  const HashValue* Hash() const CACHE_LIFETIMEBOUND { return std::get_if<HashValue>(&value_); }
+  const SetValue* Set() const CACHE_LIFETIMEBOUND { return std::get_if<SetValue>(&value_); }
+  const ZSetValue* ZSet() const CACHE_LIFETIMEBOUND { return std::get_if<ZSetValue>(&value_); }
 
  private:
   using ValueVariant = std::variant<PackedString, HashValue, SetValue, ZSetValue>;

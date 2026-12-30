@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/safety_annotations.h"
 #include "conn_util/endpoint.h"
 #include "protocol/resp_codec.h"
 #include "repl/repl_frame.h"
@@ -71,9 +72,9 @@ bool PollReplicaOnce(const std::string& master_host, std::uint16_t master_port,
     sent += static_cast<std::size_t>(n);
   }
 
-  constexpr std::size_t kMaxReplStreamBytes = 256 * 1024 * 1024;
+  constexpr std::size_t kMaxReplStreamBytes = std::size_t{256} * 1024 * 1024;
   protocol::RespCodec codec(kMaxReplStreamBytes, kMaxReplStreamBytes, kMaxReplStreamBytes / 6);
-  char buffer[64 * 1024];
+  CACHE_UNINITIALIZED char buffer[64 * 1024];
   std::vector<std::string_view> args;
   bool started = false;
   for (;;) {

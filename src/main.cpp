@@ -4,7 +4,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -22,11 +24,14 @@
 
 namespace {
 
-int ParseCliInt(const char* text) {
-  char* end = nullptr;
-  const long value = std::strtol(text, &end, 10);
-  if (end == text) return 0;
-  return static_cast<int>(value);
+bool ParseCliIntInRange(std::string_view text, std::int64_t min_val, std::int64_t max_val,
+                        std::int64_t* out) noexcept {
+  std::int64_t value = 0;
+  if (!common::ParseInt64(text, &value) || value < min_val || value > max_val) {
+    return false;
+  }
+  *out = value;
+  return true;
 }
 
 }  // namespace
@@ -38,15 +43,30 @@ int main(int argc, char** argv) {
   std::string master_host = "127.0.0.1";
   std::uint16_t master_port = 0;
   std::string replica_id;
-  std::size_t binlog_budget_bytes = 64 * 1024 * 1024;
+  std::size_t binlog_budget_bytes = std::size_t{64} * 1024 * 1024;
   if (argc >= 2) {
-    config.port = static_cast<std::uint16_t>(ParseCliInt(argv[1]));
+    std::int64_t port = 0;
+    if (!ParseCliIntInRange(argv[1], 0, std::numeric_limits<std::uint16_t>::max(), &port)) {
+      std::fprintf(stderr, "invalid port '%s': expected integer in [0, 65535]\n", argv[1]);
+      return 2;
+    }
+    config.port = static_cast<std::uint16_t>(port);
   }
   if (argc >= 3) {
-    config.worker_count = ParseCliInt(argv[2]);
+    std::int64_t workers = 0;
+    if (!ParseCliIntInRange(argv[2], 1, std::numeric_limits<int>::max(), &workers)) {
+      std::fprintf(stderr, "invalid worker count '%s': expected integer >= 1\n", argv[2]);
+      return 2;
+    }
+    config.worker_count = static_cast<int>(workers);
   }
   if (argc >= 4) {
-    config.coroutine_count_per_worker = ParseCliInt(argv[3]);
+    std::int64_t coros = 0;
+    if (!ParseCliIntInRange(argv[3], 1, std::numeric_limits<int>::max(), &coros)) {
+      std::fprintf(stderr, "invalid coroutine count '%s': expected integer >= 1\n", argv[3]);
+      return 2;
+    }
+    config.coroutine_count_per_worker = static_cast<int>(coros);
   }
 
   for (int i = 4; i < argc; ++i) {

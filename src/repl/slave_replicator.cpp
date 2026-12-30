@@ -17,7 +17,7 @@ SlaveReplicator::SlaveReplicator(cache::CacheEngine* engine)
 }
 
 bool SlaveReplicator::EnqueueFrame(const Frame& frame) {
-  std::unique_lock<std::shared_mutex> lock(mutex_);
+  common::SharedMutexWriteLock lock(mutex_);
   if (!engine_) return false;
   if (frame.subcmd == Subcmd::kBegin) {
     if (frame.session_id.empty() || (!frame.reset && frame.session_id != session_id_)) return false;
@@ -117,7 +117,7 @@ bool SlaveReplicator::ApplySnapshot(const Frame& frame) {
 
 void SlaveReplicator::ExecuteReadViews(const std::vector<std::string_view>& args, std::uint64_t now,
                                        bool enabled, std::string* out) {
-  std::shared_lock<std::shared_mutex> lock(mutex_);
+  common::SharedMutexReadLock lock(mutex_);
   if (!engine_) {
     protocol::AppendErrorFast("TRYAGAIN replica is unavailable", out);
     return;
@@ -130,20 +130,22 @@ void SlaveReplicator::ExecuteReadViews(const std::vector<std::string_view>& args
     protocol::AppendErrorFast("READONLY replica reads are disabled", out);
     return;
   }
+  const SlotApplyState* slots_data = slots_.data();
+  const std::size_t slot_count = slots_.size();
   dispatcher_.ExecuteReadOnly(
       args, *engine_, now,
-      [&](std::size_t slot) {
-        return slot < slots_.size() && slots_[slot].state == SlotState::kOnline;
+      [slots_data, slot_count](std::size_t slot) {
+        return slot < slot_count && slots_data[slot].state == SlotState::kOnline;
       },
       out);
 }
 
 std::string SlaveReplicator::CurrentSessionId() const {
-  std::shared_lock<std::shared_mutex> lock(mutex_);
+  common::SharedMutexReadLock lock(mutex_);
   return session_id_;
 }
 std::vector<std::pair<std::size_t, std::uint64_t>> SlaveReplicator::Positions() const {
-  std::shared_lock<std::shared_mutex> lock(mutex_);
+  common::SharedMutexReadLock lock(mutex_);
   std::vector<std::pair<std::size_t, std::uint64_t>> positions;
   positions.reserve(slots_.size());
   for (std::size_t i = 0; i < slots_.size(); ++i) {

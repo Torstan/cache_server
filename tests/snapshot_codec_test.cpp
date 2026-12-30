@@ -87,7 +87,7 @@ CACHE_TEST(SnapshotV1CanonicalizesUnsortedDuplicateCollectionsAtEitherSize) {
     return payload;
   };
   const std::string_view binary("b\0\xff", 3);
-  for (std::size_t length : {1, 5000}) {
+  for (std::size_t length : {std::size_t{1}, std::size_t{5000}}) {
     const std::string member(length, 'a');
     const auto legacy = wire({"CACHE.SNAPSHOT.V1",
                               "3",

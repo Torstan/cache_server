@@ -140,29 +140,34 @@ std::optional<cache::ObjectMap> DecodeSnapshotPayload(std::string_view payload) 
     if (!common::ParseUint64(field_count_sv, &field_count) || field_count > elems.size() - index) {
       return std::nullopt;
     }
-    const std::string_view* fields = elems.data() + index;
+    const std::size_t fields_base = index;
     index += static_cast<std::size_t>(field_count);
 
     cache::RedisObject object;
     if (type == "string") {
       if (field_count != 1) return std::nullopt;
-      object = cache::RedisObject::MakeString(fields[0]);
+      object = cache::RedisObject::MakeString(elems[fields_base]);
     } else if (type == "hash") {
       if ((field_count % 2) != 0) return std::nullopt;
       object = cache::RedisObject::MakeHash(cache::HashValue::FromEntryViews(
-          static_cast<std::size_t>(field_count / 2),
-          [&](std::size_t i) { return std::pair{fields[2 * i], fields[2 * i + 1]}; }));
+          static_cast<std::size_t>(field_count / 2), [&](std::size_t i) {
+            return std::pair{elems[fields_base + 2 * i], elems[fields_base + 2 * i + 1]};
+          }));
     } else if (type == "set") {
-      object = cache::RedisObject::MakeSet(cache::SetValue::FromKeyViews(
-          static_cast<std::size_t>(field_count), [&](std::size_t i) { return fields[i]; }));
+      object = cache::RedisObject::MakeSet(
+          cache::SetValue::FromKeyViews(static_cast<std::size_t>(field_count),
+                                        [&](std::size_t i) { return elems[fields_base + i]; }));
     } else if (type == "zset") {
       if ((field_count % 2) != 0) return std::nullopt;
       std::vector<double> scores(static_cast<std::size_t>(field_count / 2));
       for (std::size_t i = 0; i < scores.size(); ++i) {
-        if (!common::ParseRedisDouble(fields[2 * i + 1], &scores[i])) return std::nullopt;
+        if (!common::ParseRedisDouble(elems[fields_base + 2 * i + 1], &scores[i])) {
+          return std::nullopt;
+        }
       }
       object = cache::RedisObject::MakeZSet(cache::ZSetValue::FromEntryViews(
-          scores.size(), [&](std::size_t i) { return std::pair{fields[2 * i], scores[i]}; }));
+          scores.size(),
+          [&](std::size_t i) { return std::pair{elems[fields_base + 2 * i], scores[i]}; }));
     } else {
       return std::nullopt;
     }

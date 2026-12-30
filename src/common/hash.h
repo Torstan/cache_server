@@ -8,9 +8,13 @@ namespace common {
 
 static constexpr std::size_t kSlotCount = 100003;
 
+#if defined(__clang__)
+__attribute__((no_sanitize("unsigned-integer-overflow")))
+#endif
 inline std::uint64_t Fnva64(std::string_view value) {
   std::uint64_t hash = 14695981039346656037ULL;
-  for (unsigned char ch : value) {
+  for (char raw : value) {
+    const unsigned char ch = static_cast<unsigned char>(raw);
     hash ^= ch;
     hash *= 1099511628211ULL;
   }

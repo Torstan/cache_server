@@ -4,12 +4,16 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <new>
 #include <optional>
+#include <stdexcept>
 #include <string_view>
 #include <utility>
 #include <vector>
 
+#include "common/checked_int.h"
+#include "common/safety_annotations.h"
 #include "immutable_container/immutable_hash_trie.h"
 #include "immutable_container/imt_map.h"
 #include "immutable_container/packed_string.h"
@@ -131,9 +135,13 @@ class ScoreBTree {
     return reinterpret_cast<const ChildRef*>(reinterpret_cast<const char*>(node) + sizeof(Node));
   }
 
-  static std::size_t LeafAllocationBytes(std::size_t n, std::size_t arena_bytes) noexcept {
-    return sizeof(Node) + n * sizeof(double) + (n + 1) * sizeof(std::uint32_t) +
-           (arena_bytes > 0 ? arena_bytes : 1);
+  static std::size_t LeafAllocationBytes(std::size_t n, std::size_t arena_bytes) {
+    const std::size_t scores_bytes = common::CheckedMul(n, sizeof(double));
+    const std::size_t offs_bytes =
+        common::CheckedMul(common::CheckedAdd(n, std::size_t{1}), sizeof(std::uint32_t));
+    const std::size_t payload = arena_bytes > 0 ? arena_bytes : std::size_t{1};
+    return common::CheckedAdd(
+        common::CheckedAdd(common::CheckedAdd(sizeof(Node), scores_bytes), offs_bytes), payload);
   }
 
   struct LeafBuffers {
@@ -144,8 +152,11 @@ class ScoreBTree {
   };
 
   static LeafBuffers AllocateLeaf(std::size_t n, std::size_t arena_bytes) {
-    auto* node = new (Node::Extent{LeafAllocationBytes(n, arena_bytes)})
-        Node(true, static_cast<std::uint16_t>(n), static_cast<std::uint32_t>(n));
+    const auto item_count = common::CheckedCast<std::uint16_t>(n);
+    const auto total_size = common::CheckedCast<std::uint32_t>(n);
+    (void)common::CheckedCast<std::uint32_t>(arena_bytes);
+    auto* node =
+        new (Node::Extent{LeafAllocationBytes(n, arena_bytes)}) Node(true, item_count, total_size);
     NodePtr owner = NodePtr::Adopt(node);
     char* base = reinterpret_cast<char*>(node);
     auto* scores = ::new (base + sizeof(Node)) double[n];
@@ -158,16 +169,20 @@ class ScoreBTree {
   template <typename EntryAt>
   static NodePtr BuildLeaf(std::size_t n, std::size_t arena_bytes, EntryAt&& entry_at) {
     auto leaf = AllocateLeaf(n, arena_bytes);
-    std::uint32_t pos = 0;
+    std::size_t pos = 0;
     leaf.offs[0] = 0;
     for (std::size_t i = 0; i < n; ++i) {
       const EntryView e = entry_at(i);
       leaf.scores[i] = e.score;
       if (!e.member.empty()) {
+        const std::size_t next_pos = common::CheckedAdd(pos, e.member.size());
+        if (next_pos > arena_bytes) {
+          throw std::overflow_error("ScoreBTree leaf arena overflow");
+        }
         std::memcpy(leaf.arena + pos, e.member.data(), e.member.size());
-        pos += static_cast<std::uint32_t>(e.member.size());
+        pos = next_pos;
       }
-      leaf.offs[i + 1] = pos;
+      leaf.offs[i + 1] = common::CheckedCast<std::uint32_t>(pos);
     }
     return std::move(leaf.owner);
   }
@@ -180,7 +195,7 @@ class ScoreBTree {
     const std::uint32_t* old_offs = LeafOffsets(leaf);
     const char* old_arena = LeafArena(leaf);
     const std::size_t old_arena_bytes = old_offs[old_n];
-    const std::size_t new_arena_bytes = old_arena_bytes + member.size();
+    const std::size_t new_arena_bytes = common::CheckedAdd(old_arena_bytes, member.size());
 
     auto dst = AllocateLeaf(new_n, new_arena_bytes);
     if (idx > 0) std::memcpy(dst.scores, old_scores, idx * sizeof(double));
@@ -190,7 +205,7 @@ class ScoreBTree {
     }
 
     const std::uint32_t prefix_bytes = old_offs[idx];
-    const std::uint32_t mlen = static_cast<std::uint32_t>(member.size());
+    const std::uint32_t mlen = common::CheckedCast<std::uint32_t>(member.size());
     std::memcpy(dst.offs, old_offs, (idx + 1) * sizeof(std::uint32_t));
     dst.offs[idx + 1] = prefix_bytes + mlen;
     for (std::size_t i = idx; i < old_n; ++i) {
@@ -254,16 +269,33 @@ class ScoreBTree {
     return std::move(dst.owner);
   }
 
+  static bool CanMergeLeaves(const ChildRef& left, const ChildRef& right) noexcept {
+    constexpr std::size_t kLeafMergeCap = (kLeafMax * 3) / 4;
+    if (left.child->is_leaf == 0 || right.child->is_leaf == 0) return false;
+    if (static_cast<std::size_t>(left.subtree_size) + right.subtree_size > kLeafMergeCap) {
+      return false;
+    }
+    const Node* l = left.child.get();
+    const Node* r = right.child.get();
+    const std::uint64_t merged_bytes =
+        static_cast<std::uint64_t>(LeafOffsets(l)[l->count]) + LeafOffsets(r)[r->count];
+    return merged_bytes <= std::numeric_limits<std::uint32_t>::max();
+  }
+
   static NodePtr MakeBranch(ChildRef* kids, std::size_t n) {
-    std::uint32_t total = 0;
-    for (std::size_t i = 0; i < n; ++i) total += kids[i].subtree_size;
-    const std::size_t bytes = sizeof(Node) + n * sizeof(ChildRef);
-    auto* node = new (Node::Extent{bytes}) Node(false, 0, total);
+    std::size_t total = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+      total = common::CheckedAdd(total, static_cast<std::size_t>(kids[i].subtree_size));
+    }
+    const auto total_u32 = common::CheckedCast<std::uint32_t>(total);
+    const std::size_t bytes =
+        common::CheckedAdd(sizeof(Node), common::CheckedMul(n, sizeof(ChildRef)));
+    auto* node = new (Node::Extent{bytes}) Node(false, 0, total_u32);
     NodePtr owner = NodePtr::Adopt(node);
     ChildRef* dst = Node::MutableChildren(node);
     for (std::size_t i = 0; i < n; ++i) {
       ::new (&dst[i]) ChildRef(std::move(kids[i]));
-      node->count = static_cast<std::uint16_t>(i + 1);
+      node->count = common::CheckedCast<std::uint16_t>(i + 1);
     }
     return owner;
   }
@@ -325,9 +357,13 @@ class ScoreBTree {
         return {old_scores[pos - 1], LeafMember(raw, pos - 1)};
       };
       std::size_t left_bytes = 0;
-      for (std::size_t i = 0; i < mid; ++i) left_bytes += entry_at(i).member.size();
+      for (std::size_t i = 0; i < mid; ++i) {
+        left_bytes = common::CheckedAdd(left_bytes, entry_at(i).member.size());
+      }
       std::size_t right_bytes = 0;
-      for (std::size_t i = mid; i < total; ++i) right_bytes += entry_at(i).member.size();
+      for (std::size_t i = mid; i < total; ++i) {
+        right_bytes = common::CheckedAdd(right_bytes, entry_at(i).member.size());
+      }
       NodePtr left = BuildLeaf(mid, left_bytes, entry_at);
       NodePtr right =
           BuildLeaf(total - mid, right_bytes, [&](std::size_t i) { return entry_at(mid + i); });
@@ -390,16 +426,13 @@ class ScoreBTree {
     for (std::size_t i = idx + 1; i < n; ++i) next[next_n++] = kids[i];
 
     constexpr std::size_t kLeafMergeTrigger = kLeafMax / 4;
-    constexpr std::size_t kLeafMergeCap = (kLeafMax * 3) / 4;
     if (kept_updated && next[idx].child->is_leaf != 0 &&
         next[idx].subtree_size <= kLeafMergeTrigger) {
-      if (idx + 1 < next_n && next[idx + 1].child->is_leaf != 0 &&
-          next[idx].subtree_size + next[idx + 1].subtree_size <= kLeafMergeCap) {
+      if (idx + 1 < next_n && CanMergeLeaves(next[idx], next[idx + 1])) {
         next[idx] = MakeChildRef(MergeLeaves(next[idx].child.get(), next[idx + 1].child.get()));
         for (std::size_t i = idx + 1; i + 1 < next_n; ++i) next[i] = std::move(next[i + 1]);
         --next_n;
-      } else if (idx > 0 && next[idx - 1].child->is_leaf != 0 &&
-                 next[idx - 1].subtree_size + next[idx].subtree_size <= kLeafMergeCap) {
+      } else if (idx > 0 && CanMergeLeaves(next[idx - 1], next[idx])) {
         next[idx - 1] = MakeChildRef(MergeLeaves(next[idx - 1].child.get(), next[idx].child.get()));
         for (std::size_t i = idx; i + 1 < next_n; ++i) next[i] = std::move(next[i + 1]);
         --next_n;
@@ -575,7 +608,9 @@ class ScoreBTree {
     for (std::size_t i = 0; i < sorted_entries.size(); i += kTargetLeaf) {
       const std::size_t end = std::min(sorted_entries.size(), i + kTargetLeaf);
       std::size_t arena_bytes = 0;
-      for (std::size_t j = i; j < end; ++j) arena_bytes += sorted_entries[j].member.size();
+      for (std::size_t j = i; j < end; ++j) {
+        arena_bytes = common::CheckedAdd(arena_bytes, sorted_entries[j].member.size());
+      }
       level.push_back(
           BuildLeaf(end - i, arena_bytes, [&](std::size_t k) { return sorted_entries[i + k]; }));
     }
@@ -705,9 +740,9 @@ class IndexedZSet {
   std::size_t Size() const noexcept { return state_ ? state_->members.Size() : 0; }
   bool IsCompact() const noexcept { return !state_ || state_->members.IsCompact(); }
   bool HasScoreIndex() const noexcept { return state_ && !state_->by_score.Empty(); }
-  const ScoreBTree& ScoreIndex() const noexcept { return state_->by_score; }
+  const ScoreBTree& ScoreIndex() const noexcept CACHE_LIFETIMEBOUND { return state_->by_score; }
 
-  const double* FindAs(std::string_view member) const noexcept {
+  const double* FindAs(std::string_view member) const noexcept CACHE_LIFETIMEBOUND {
     return state_ ? state_->members.FindAs(member) : nullptr;
   }
 

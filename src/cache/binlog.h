@@ -9,6 +9,12 @@
 
 namespace cache {
 
+struct BinlogRecordMeta {
+  std::uint64_t seq = 0;
+  std::uint64_t written_at_us = 0;
+  std::uint64_t deadline_us = 0;
+};
+
 struct BinlogRecord {
   std::uint64_t seq = 0;
   std::vector<std::string> args;
@@ -25,8 +31,7 @@ std::size_t EstimateBinlogRecordBytes(const BinlogRecord& record);
 class BinlogBuffer {
  public:
   void Append(const BinlogRecord& record);
-  void AppendViews(std::uint64_t seq, std::uint64_t written_at_us, std::uint64_t deadline_us,
-                   const std::string_view* args, std::size_t argc);
+  void AppendViews(BinlogRecordMeta meta, const std::string_view* args, std::size_t argc);
 
   std::vector<BinlogRecord> CopyAfter(
       std::uint64_t seq, std::size_t limit,

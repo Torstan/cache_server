@@ -13,7 +13,7 @@
 | `src/` | 核心 C++17 实现：`net/`、`protocol/`、`command/`、`cache/`、`expire/`、`repl/`、`common/`、`main.cpp` |
 | `tests/` | C++ 单测（`*_test.cpp`）、Redis 6.2 兼容测试（`tests/redis/`）、网络 I/O 与主从复制集成测试、实例比对工具及可选黑盒/形式化验证（`tests/formal/`） |
 | `spec/lean/` | 单文件 Lean 4 复制协议规范（[`ReplSpec.lean`](spec/lean/ReplSpec.lean)，无 Lake 工程） |
-| `scripts/` | 格式化与静态分析入口（[`lint.sh`](scripts/lint.sh)） |
+| `scripts/` | 格式化与静态分析入口（[`lint.sh`](scripts/lint.sh)）及受版本控制的 Git 钩子（[`hooks/pre-commit`](scripts/hooks/pre-commit)） |
 | `benchmark/` | 与 `redis-server` 的直连对比压测脚本（[`run_compare.py`](benchmark/run_compare.py)）、原始数据与历史报告 |
 | `thirdparty/` | Git 子模块（`libco`、`cpp_util`、`jemalloc`），与本项目 `-Werror` 及 Lint 隔离 |
 | `.codegraph/` | 本地 CodeGraph 索引（存在时按全局规则优先用于代码定位） |
@@ -32,7 +32,7 @@
 - **内存与并发安全**：禁止引入 UAF、数据竞争或未定义行为；跨线程共享槽根必须经 `EbrDomain` 保护与 `SlotRoot` 原子发布，槽写操作必须受 `write_mutex_` 串行化；关闭 fd 前必须先执行 `co::FdWatcher::detach()`。
 - **复制与过期确定性**：主从重放结果必须确定（如 `SPOP` 记录确定操作而非随机弹出）；副本关闭本地 binlog 并拒绝写命令；未达到批次 `DONE` 目标或仍需快照的槽不得对副本读开放，必须返回 `TRYAGAIN`。
 - **协议与格式兼容**：未经明确决策不得破坏 RESP2 线协议、既有错误语义、`CACHE.REPL` 帧格式或 `CACHE.SNAPSHOT.V1` 编码兼容。
-- **门禁不可降级**：提交前必须通过 `make test`（`-Werror` + 全量 CTest + `make lint`），禁止通过放宽告警/Lint、跳过用例或削弱断言换取通过；涉及内存安全、并发或未定义行为的改动须额外验证对应 Sanitizer 及适用时的 `make spec-*` 检查。
+- **门禁不可降级**：提交前必须通过全量 `make test`（覆盖 `test-fast`、Debug STL、UB Trap、Lean 4、GenMC、Release/ASan/TSan 混沌压测、全套 Sanitizer 与 libFuzzer），可通过 `make install-hooks` 启用 Git `pre-commit` 钩子自动拦截；禁止通过放宽告警/Lint、跳过用例、削弱断言或以 `make test-fast` 替代 `make test` 换取提交通过。
 
 ## 文档写区与规格入口
 
@@ -45,7 +45,7 @@
 
 | 模块 | 职责与状态归属 |
 | --- | --- |
-| [进程与网络](src/net/server.cpp) | `main` 创建 `CacheEngine`、角色对应的复制器及后台线程（主节点后台每 2 ms 执行一次非阻塞 `ReclaimStep()`，有过期键时按 10 ms 周期轮转清理，每 1 s 维护 binlog）。`Server` 监听 `127.0.0.1`，接收连接后设置非阻塞、`TCP_NODELAY`（Linux 另支持 `TCP_QUICKACK` 与可选 `SO_BUSY_POLL`），经 `FdNotifier` 轮询分发给工作线程。工作线程预热 64 KiB 复用 libco 连接协程池，经持久 `co::FdWatcher` 和去 hook 原始读写驱动 I/O，并将 `CACHE.REPL HELLO` 在 `watcher.detach()` 后转交独立 `ReplicationWorker` 线程处理以隔离快照传输；macOS 启用 `QOS_CLASS_USER_INTERACTIVE` P 核倾向，Linux 支持 `--pin-cores` 与 `--busy-poll-us`。[D002](DECISIONS.md#d002-网络层改用持久-fdwatcher去-hook-原始读写fdnotifier-与零拷贝-resp-视图路径) · [D007](DECISIONS.md#d007-低延迟尾时延隔离零拷贝直写紧凑槽根平坦日志与有序集合索引) |
+| [进程与网络](src/net/server.cpp) | `main` 严格校验启动参数并创建 `CacheEngine`、角色对应的复制器及后台线程（主节点后台每 2 ms 执行一次非阻塞 `ReclaimStep()`，有过期键时按 10 ms 周期轮转清理，每 1 s 维护 binlog）。`Server` 监听 `127.0.0.1`，接收连接后设置非阻塞、`TCP_NODELAY`（Linux 另支持 `TCP_QUICKACK` 与可选 `SO_BUSY_POLL`），经 `FdNotifier` 轮询分发给工作线程。工作线程预热 64 KiB 复用 libco 连接协程池，经持久 `co::FdWatcher` 和去 hook 原始读写驱动 I/O，在协程与独立 `ReplicationWorker` 边界捕获异常防止 fd/槽位泄漏，并以可 `join()` 的成员线程与 `co::co_eventloop` 支持 `RequestStop()` 干净停机；`CACHE.REPL HELLO` 在 `watcher.detach()` 后转交 `ReplicationWorker` 隔离快照传输；macOS 启用 `QOS_CLASS_USER_INTERACTIVE` P 核倾向，Linux 支持 `--pin-cores` 与 `--busy-poll-us`。[D002](DECISIONS.md#d002-网络层改用持久-fdwatcher去-hook-原始读写fdnotifier-与零拷贝-resp-视图路径) · [D007](DECISIONS.md#d007-低延迟尾时延隔离零拷贝直写紧凑槽根平坦日志与有序集合索引) |
 | [RESP 编解码](src/protocol/resp_codec.cpp) | 每条连接持有 `RespCodec`，通过 `PrepareReadBuffer` / `CommitReadBytes` 支持 `RawRead` 零拷贝直读入内部缓冲，对固定形态 `GET` 与三参数纯 `SET` 走内联快路径，其余命令通过零分配函数指针 `NextCommandViews` 单遍拆出完整的 bulk string 视图数组并在批末压紧。客户端响应与复制帧/快照统一经快速直接编码原语（短 bulk 单次拼装、整数/浮点栈缓冲格式化、连续 `SET` 批量 `+OK\r\n`）写入复用输出缓冲后按请求顺序回写。[D004](DECISIONS.md#d004-零-binlog-预算关闭槽写日志并引入固定形态-resp2-getset-快路径) · [D007](DECISIONS.md#d007-低延迟尾时延隔离零拷贝直写紧凑槽根平坦日志与有序集合索引) |
 | [命令分派](src/command/command_dispatcher.cpp) | `CommandDispatcher` 持有全部 47 条命令的注册、读写分类、参数数量检查与统一零拷贝直写入口（`Execute` / `ExecuteReadOnly`，全路径直写 RESP2 输出缓冲，无中间 `Response` 树；`MGET` 复用 32 键分块预取 `GetBatchVisit`，`ZRANGE` 对大集合走 `ScoreBTree` 直接流式输出、小集合（≤128）使用栈缓冲零分配排序）。主节点在网络层将 `CACHE.REPL HELLO` 转交 `ReplicationWorker`。 |
 | [缓存与日志](src/cache/hash_slot.cpp) | `CacheEngine` 按 `FNV-1a 64 % 100003` 路由，将 781 KiB 原子热根数组 `hot_roots_` 与 64 B 对齐的冷槽数组 `HashSlot`（`write_mutex_`、`slot_seq_`、平坦打包 `BinlogBuffer`、原子 `min_deadline_us_` 与 `retained_log_bytes_`）分离。不可变 `SlotRoot` 共用 16 B 无虚表头部，纯字符串小槽（≤32 条、≤4096 B）使用单次分配的 `CompactSlotRoot`（1 B 指纹 + 可选内联过期表），超限或含集合时自动晋升为 `TreeSlotRoot`。非对称 EBR（[`EbrDomain`](src/cache/ebr.h)）为每线程提供缓存行隔离的 4096 槽无锁 SPSC 退休环，由后台线程 `ReclaimStep()` 在锁外推进纪元并执行析构。`RedisObject`（`32 B`）持有值变体（`ZSetValue` 为 `8 B` 句柄的 [`IndexedZSet`](src/cache/zset_value.h)）及绝对过期时间。[D005](DECISIONS.md#d005-热冷槽分离非对称-ebr-无锁批读与零拷贝接收) · [D007](DECISIONS.md#d007-低延迟尾时延隔离零拷贝直写紧凑槽根平坦日志与有序集合索引) |
@@ -66,7 +66,7 @@
 
 - 遵循用户目录 `~/.agents/AGENTS.md` 的文件访问边界、设计范围控制、工程流程、复核与提交授权规则。
 - 维护边界时从规则归属处修改：协议改动核对 [`RespCodec`](src/protocol/resp_codec.h)、网络入口与协议集成用例；命令改动核对分派的读写分类、副本读检查与复制重放；存储改动核对槽锁、EBR、序号与过期语义；复制改动核对主节点批次、线协议、副本应用及客户端可见性。
-- 每次提交代码前，必须在仓库根目录运行 `make test`，确认全部测试与 Lint 门禁通过。该命令在严格编译器告警（`-Werror`，隔离 `thirdparty/`）下构建，通过 CTest 运行 C++ 单测、Lint 自测、Redis 兼容用例、网络 I/O 用例（`server_io_test`）、复制集成用例、数据比对工具单测及已注册的 libco 用例，随后执行 `make lint`（`.clang-format` 与 `.clang-tidy`）。日常格式化/检查可跑 `make format`、`make lint`；内存安全、并发或 UB 变更可跑 `make test-asan`、`make test-ubsan`、`make test-tsan` 或 `make test-sanitizers`。[构建说明](README.md#构建) · [测试与 Lint 说明](README.md#测试与-lint) · [Redis 6.2 命令兼容范围](tests/redis/unit/manifest.json)
+- 每次提交代码前，必须在仓库根目录运行全量 `make test` 确认全部提交前门禁通过（可通过 `make install-hooks` 安装 [`scripts/hooks/pre-commit`](scripts/hooks/pre-commit) 在 `git commit` 前机械触发）。`make test` 按快失败顺序强制执行：`test-fast`（`-Werror` + Clang `-Wthread-safety`/`-Wdangling`/`-Wdangling-gsl`/`-Wshorten-64-to-32`/`repl_frame.cpp` `-Wunsafe-buffer-usage` + `CACHE_SERVER_HARDEN=ON` + 14 项 CTest + `scripts/lint.sh all build`）、`test-debug-stl`、`test-trap`（`CACHE_SERVER_TRAP_UB=ON`）、`spec-proof`（Lean 4）、`spec-genmc`（Docker RC11 & ARMv8 槽读与 SPSC 退休环双模型）、`spec-chaos`、`test-sanitizers`（ASan / UBSan / TSan / Clang Integer）、`spec-chaos-asan`、`spec-chaos-tsan` 与 `spec-fuzz`（配套并行 CI 配置见 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)）。开发期快速自测可用 `make test-fast`、`make format`、`make lint`，但不替代提交前 `make test`。[构建说明](README.md#构建) · [测试与 Lint 说明](README.md#测试与-lint) · [Redis 6.2 命令兼容范围](tests/redis/unit/manifest.json)
 - 复制一致性变更同时核对 [C++ 回归用例](tests/replication_regression_test.cpp) 与 [主从进程集成用例](tests/replication_integration_test.sh)；比对工具单测入口为 `python3 -B tests/compare_cache_servers_test.py`。
-- 协议语义、解析器边界、并发 EBR 或复制收敛变更，可按需运行独立可选验证入口：`make spec-proof`、`make spec-chaos`、`make spec-fuzz`、`make spec-genmc`、`make spec-diff-redis`（[验证说明](README.md#形式化协议证明与黑盒寻错检验可选) · [D006](DECISIONS.md#d006-精简-lean-4-形式化证明至单文件复制协议规范并以三类无耦合黑盒工具主攻生产缺陷)）。
+- 上述形式化与黑盒寻错目标均可单独复跑；如需对照真实 Docker Redis 做协议差分，运行 `make spec-diff-redis`（[验证说明](README.md#形式化协议证明与黑盒寻错检验) · [D006](DECISIONS.md#d006-精简-lean-4-形式化证明至单文件复制协议规范并以三类无耦合黑盒工具主攻生产缺陷)）。
 - 热点变更可按 [性能压测](README.md#性能压测) 使用 [`benchmark/run_compare.py`](benchmark/run_compare.py) 对照相同负载。

@@ -4,6 +4,8 @@
 #include <cstring>
 #include <utility>
 
+#include "common/checked_int.h"
+
 namespace cache {
 namespace {
 
@@ -23,7 +25,7 @@ template <typename Vec>
 void ReserveGeometric(Vec* vec, std::size_t extra, std::size_t min_cap) {
   const std::size_t cap = vec->capacity();
   if (extra <= cap - vec->size()) return;
-  const std::size_t needed = vec->size() + extra;
+  const std::size_t needed = common::CheckedAdd(vec->size(), extra);
   const std::size_t doubled = cap <= std::numeric_limits<std::size_t>::max() / 2 ? cap * 2 : needed;
   vec->reserve(std::max<std::size_t>({needed, doubled, min_cap}));
 }
@@ -47,39 +49,42 @@ std::size_t EstimateBinlogRecordBytes(const BinlogRecord& record) {
 }
 
 void BinlogBuffer::Append(const BinlogRecord& record) {
+  const BinlogRecordMeta meta{record.seq, record.written_at_us, record.deadline_us};
   if (record.args.size() <= 16) {
     std::string_view views[16];
     for (std::size_t i = 0; i < record.args.size(); ++i) views[i] = record.args[i];
-    AppendViews(record.seq, record.written_at_us, record.deadline_us, views, record.args.size());
+    AppendViews(meta, views, record.args.size());
     return;
   }
   std::vector<std::string_view> views;
   views.reserve(record.args.size());
   for (const std::string& arg : record.args) views.emplace_back(arg);
-  AppendViews(record.seq, record.written_at_us, record.deadline_us, views.data(), views.size());
+  AppendViews(meta, views.data(), views.size());
 }
 
-void BinlogBuffer::AppendViews(std::uint64_t seq, std::uint64_t written_at_us,
-                               std::uint64_t deadline_us, const std::string_view* args,
+void BinlogBuffer::AppendViews(BinlogRecordMeta meta, const std::string_view* args,
                                std::size_t argc) {
-  const std::size_t start_offset = arena_.size();
-  std::size_t payload_bytes = argc * sizeof(std::uint32_t);
+  const auto argc_u32 = common::CheckedCast<std::uint32_t>(argc);
+  std::size_t payload_bytes = 0;
   for (std::size_t i = 0; i < argc; ++i) {
-    payload_bytes += args[i].size();
+    (void)common::CheckedCast<std::uint32_t>(args[i].size());
+    payload_bytes = common::CheckedAdd(payload_bytes, sizeof(std::uint32_t));
+    payload_bytes = common::CheckedAdd(payload_bytes, args[i].size());
   }
+  const std::size_t start_offset = arena_.size();
   ReserveGeometric(&index_, 1, 1);
   ReserveGeometric(&arena_, payload_bytes, 128);
   for (std::size_t i = 0; i < argc; ++i) {
     AppendUint32(&arena_, static_cast<std::uint32_t>(args[i].size()));
     if (!args[i].empty()) {
       const std::size_t pos = arena_.size();
-      arena_.resize(pos + args[i].size());
+      arena_.resize(common::CheckedAdd(pos, args[i].size()));
       std::memcpy(arena_.data() + pos, args[i].data(), args[i].size());
     }
   }
   const std::size_t est = EstimateBinlogViewsBytes(args, argc);
-  index_.push_back(EntryMeta{seq, written_at_us, deadline_us, start_offset, est,
-                             static_cast<std::uint32_t>(argc)});
+  index_.push_back(
+      EntryMeta{meta.seq, meta.written_at_us, meta.deadline_us, start_offset, est, argc_u32});
   retained_bytes_ += est;
 }
 

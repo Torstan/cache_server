@@ -12,6 +12,7 @@
 #include "cache/binlog.h"
 #include "cache/cache_engine.h"
 #include "cache/redis_object.h"
+#include "common/checked_int.h"
 #include "common/parse_utils.h"
 #include "protocol/resp_codec.h"
 
@@ -35,15 +36,6 @@ inline cache::BinlogRecord MakeRecord(const std::vector<std::string_view>& args)
 inline cache::RedisObject WithOptionalDeadline(cache::RedisObject object,
                                                std::uint64_t deadline_us) {
   return deadline_us != 0 ? std::move(object).WithDeadline(deadline_us) : std::move(object);
-}
-
-inline bool CheckedAddInt64(std::int64_t left, std::int64_t right, std::int64_t* out) {
-  if ((right > 0 && left > std::numeric_limits<std::int64_t>::max() - right) ||
-      (right < 0 && left < std::numeric_limits<std::int64_t>::min() - right)) {
-    return false;
-  }
-  *out = left + right;
-  return true;
 }
 
 template <typename Getter, typename Fn>

@@ -4,7 +4,6 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -15,6 +14,7 @@
 #include "cache/ebr.h"
 #include "cache/redis_object.h"
 #include "cache/slot_root.h"
+#include "common/safety_annotations.h"
 
 namespace cache {
 
@@ -103,7 +103,7 @@ class alignas(64) HashSlot {
   template <typename Mutator, typename RecordBuilder>
   bool MutateKey(std::string_view key, Mutator&& mutator, RecordBuilder&& build_record,
                  std::uint64_t now_us) {
-    std::lock_guard<std::mutex> write_lock(write_mutex_);
+    common::MutexLock write_lock(write_mutex_);
     const SlotRoot* current = root_ptr_->load(std::memory_order_relaxed);
     const bool is_compact = current == nullptr || current->IsCompact();
     std::uint8_t fp = 0;
@@ -196,26 +196,28 @@ class alignas(64) HashSlot {
 
  private:
   EbrDomain& Domain() const noexcept { return *ebr_; }
-  void PublishRootUnlocked(const SlotRoot* next_root);
+  void PublishRootUnlocked(const SlotRoot* next_root) CACHE_REQUIRES(write_mutex_);
   void FinalizeCommitUnlocked(UniqueSlotRoot next_root, std::uint64_t next_seq,
-                              std::uint64_t deadline_us);
+                              std::uint64_t deadline_us) CACHE_REQUIRES(write_mutex_);
   void CommitRootUnlocked(UniqueSlotRoot next_root, std::uint64_t next_seq, BinlogRecord record,
-                          std::uint64_t now_us, std::uint64_t deadline_us);
+                          std::uint64_t now_us, std::uint64_t deadline_us)
+      CACHE_REQUIRES(write_mutex_);
   void CommitRootWithViewsUnlocked(UniqueSlotRoot next_root, std::uint64_t next_seq,
                                    const std::string_view* log_views, std::size_t argc,
-                                   std::uint64_t now_us, std::uint64_t deadline_us);
-  void RecordDeadlineUnlocked(std::uint64_t deadline_us) noexcept;
-  void RefreshMinDeadlineUnlocked() noexcept;
+                                   std::uint64_t now_us, std::uint64_t deadline_us)
+      CACHE_REQUIRES(write_mutex_);
+  void RecordDeadlineUnlocked(std::uint64_t deadline_us) noexcept CACHE_REQUIRES(write_mutex_);
+  void RefreshMinDeadlineUnlocked() noexcept CACHE_REQUIRES(write_mutex_);
 
-  mutable std::mutex write_mutex_;
-  BinlogBuffer binlog_buffer_;
-  std::uint64_t slot_seq_ = 0;
+  mutable common::Mutex write_mutex_;
+  BinlogBuffer binlog_buffer_ CACHE_GUARDED_BY(write_mutex_);
+  std::uint64_t slot_seq_ CACHE_GUARDED_BY(write_mutex_) = 0;
   std::atomic<const SlotRoot*>* root_ptr_ = nullptr;
   EbrDomain* ebr_ = nullptr;
   std::atomic<bool>* any_expiring_ = nullptr;
   std::atomic<std::uint64_t> min_deadline_us_{0};
   std::atomic<std::size_t> retained_log_bytes_{0};
-  bool log_writes_ = true;
+  bool log_writes_ CACHE_GUARDED_BY(write_mutex_) = true;
 };
 
 }  // namespace cache

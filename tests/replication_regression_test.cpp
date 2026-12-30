@@ -226,7 +226,7 @@ CACHE_TEST(SnapshotPreservesObjectsNeededByAnInFlightExpiryExtension) {
   master.Maintain();
   Poll(master, replica);
   // Restore positive budget so the post-snapshot expiry extension replicates via LOG.
-  master.SetGlobalBinlogBudget(64 * 1024 * 1024);
+  master.SetGlobalBinlogBudget(std::size_t{64} * 1024 * 1024);
   // This request started before expiry but commits after the snapshot.
   Run(dispatcher, source, {"EXPIRE", "ttl", "100"}, 1'500'000);
   auto post_snap = master.Poll(repl::Frame::Hello("replica", repl::kProtocolVersion,
@@ -250,7 +250,7 @@ CACHE_TEST(ReplicationSnapshotBatchHasByteBudgetAndResumes) {
   repl::SlaveReplicator replica(&target);
   std::set<std::size_t> slots;
   std::vector<std::string> keys;
-  const std::string value(1024 * 1024, 'x');
+  const std::string value(std::size_t{1024} * 1024, 'x');
   for (int i = 0; keys.size() < 20; ++i) {
     const auto key = "batch:" + std::to_string(i);
     if (!slots.insert(common::SlotForKey(key)).second) continue;
@@ -284,7 +284,7 @@ CACHE_TEST(ReplicationSnapshotBatchHasByteBudgetAndResumes) {
   }
   test::Require(snapshots > 0 && snapshots < keys.size(),
                 "one poll must not retain every large snapshot");
-  test::Require(payload_bytes <= 16 * 1024 * 1024,
+  test::Require(payload_bytes <= std::size_t{16} * 1024 * 1024,
                 "batch payload stays within the fixed byte budget");
   send(first);
   hello = repl::Frame::Hello("replica", repl::kProtocolVersion, replica.CurrentSessionId(),
@@ -301,7 +301,7 @@ CACHE_TEST(ReplicationLogBatchHasByteBudgetAndResumes) {
   cache::CacheEngine source, target;
   repl::MasterReplicator master(&source);
   repl::SlaveReplicator replica(&target);
-  const std::string value(1024 * 1024, 'y');
+  const std::string value(std::size_t{1024} * 1024, 'y');
   for (int i = 0; i < 20; ++i) {
     cache::BinlogRecord record;
     record.args = {"SET", "repeated", value};
@@ -323,7 +323,7 @@ CACHE_TEST(ReplicationLogBatchHasByteBudgetAndResumes) {
     }
     test::Require(replica.EnqueueFrame(frame), "replica applies first log batch");
   }
-  test::Require(logs > 0 && logs < 20 && bytes <= 16 * 1024 * 1024,
+  test::Require(logs > 0 && logs < 20 && bytes <= std::size_t{16} * 1024 * 1024,
                 "one poll must bound large log records");
   hello = repl::Frame::Hello("replica", repl::kProtocolVersion, replica.CurrentSessionId(),
                              replica.Positions());
@@ -346,7 +346,7 @@ CACHE_TEST(CollectionSnapshotFollowedByPromotingIncrementalWrites) {
   master.SetGlobalBinlogBudget(0);
   master.Maintain();
   Poll(master, replica);
-  master.SetGlobalBinlogBudget(64 * 1024 * 1024);
+  master.SetGlobalBinlogBudget(std::size_t{64} * 1024 * 1024);
 
   const std::string large(5000, 'x');
   Run(dispatcher, source, {"HSET", "h", "new", "replaced", "new", large});
@@ -419,7 +419,7 @@ CACHE_TEST(MasterZeroBinlogBudgetDisablesWriteLoggingImmediately) {
                      "zset +inf survives snapshot replication");
 
   // Restoring a positive budget re-enables incremental log generation.
-  master.SetGlobalBinlogBudget(64 * 1024 * 1024);
+  master.SetGlobalBinlogBudget(std::size_t{64} * 1024 * 1024);
   Run(dispatcher, source, {"SET", "k1", "value-two"});
   test::Require(source.SlotForKey("k1").RetainedLogBytes() > 0,
                 "restoring positive budget resumes binlog retention");

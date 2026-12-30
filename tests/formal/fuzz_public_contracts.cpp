@@ -5,16 +5,20 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "cache/binlog.h"
 #include "cache/cache_engine.h"
 #include "command/command_dispatcher.h"
 #include "common/glob_match.h"
+#include "common/hash.h"
 #include "common/parse_utils.h"
 #include "protocol/resp_codec.h"
 #include "repl/repl_frame.h"
+#include "repl/slave_replicator.h"
 #include "repl/snapshot_codec.h"
 #include "resp_test_utils.h"
 
@@ -257,18 +261,147 @@ void FuzzCommands(const uint8_t* data, size_t size) {
   }
 }
 
+void FuzzBinlogAndReplica(const uint8_t* data, size_t size) {
+  if (size < 2) return;
+
+  // Part A: Differential oracle for BinlogBuffer packing, CopyAfter, AckThrough, and compaction.
+  cache::BinlogBuffer buf;
+  std::deque<cache::BinlogRecord> oracle;
+  uint64_t next_seq = 1;
+  size_t pos = 0;
+  for (int step = 0; step < 32 && pos < size; ++step) {
+    const uint8_t op = data[pos++] & 3U;
+    if (op == 0 || op == 1) {
+      const size_t argc = (pos < size) ? (data[pos++] % 5U) : 0U;
+      std::vector<std::string> owned_args;
+      owned_args.reserve(argc);
+      std::vector<std::string_view> arg_views;
+      arg_views.reserve(argc);
+      for (size_t i = 0; i < argc && pos < size; ++i) {
+        const size_t len = data[pos++] % 16U;
+        const size_t avail = std::min(len, size - pos);
+        owned_args.emplace_back(reinterpret_cast<const char*>(data + pos), avail);
+        pos += avail;
+      }
+      for (const auto& a : owned_args) arg_views.emplace_back(a);
+      const uint64_t seq = next_seq++;
+      const uint64_t written_at = 1000ULL + seq;
+      const uint64_t deadline = (seq & 1U) ? (written_at + 5000ULL) : 0ULL;
+      buf.AppendViews(cache::BinlogRecordMeta{seq, written_at, deadline}, arg_views.data(),
+                      arg_views.size());
+      oracle.push_back(cache::BinlogRecord{seq, std::move(owned_args), written_at, deadline});
+    } else if (op == 2 && pos < size) {
+      const uint64_t ack_seq = (data[pos++] % (next_seq + 1));
+      (void)buf.AckThroughAndCountBytes(ack_seq);
+      while (!oracle.empty() && oracle.front().seq <= ack_seq) oracle.pop_front();
+    } else if (pos < size) {
+      const uint64_t after = data[pos++] % (next_seq + 1);
+      const size_t limit = (pos < size) ? (data[pos++] % 8U) : 4U;
+      const size_t max_bytes =
+          (pos < size) ? (static_cast<size_t>(data[pos++]) * 16U + 1U) : std::size_t{4096};
+      const auto got = buf.CopyAfter(after, limit, max_bytes);
+      size_t oracle_idx = 0;
+      while (oracle_idx < oracle.size() && oracle[oracle_idx].seq <= after) ++oracle_idx;
+      if (got.size() > limit || oracle_idx + got.size() > oracle.size()) {
+        FailContract("BinlogBuffer::CopyAfter count exceeded oracle");
+      }
+      for (size_t i = 0; i < got.size(); ++i) {
+        const auto& exp = oracle[oracle_idx + i];
+        if (got[i].seq != exp.seq || got[i].written_at_us != exp.written_at_us ||
+            got[i].deadline_us != exp.deadline_us || got[i].args != exp.args) {
+          FailContract("BinlogBuffer::CopyAfter diverged from oracle");
+        }
+      }
+    }
+    if (buf.Empty() != oracle.empty()) FailContract("BinlogBuffer::Empty diverged from oracle");
+    if (!oracle.empty() &&
+        (buf.MinSeq() != oracle.front().seq || buf.MaxSeq() != oracle.back().seq)) {
+      FailContract("BinlogBuffer MinSeq/MaxSeq diverged from oracle");
+    }
+    if (oracle.empty() && buf.RetainedBytes() != 0) {
+      FailContract("Empty BinlogBuffer must have zero RetainedBytes");
+    }
+  }
+
+  // Part B: Deterministic, memory-bounded adversarial frame sequences fed into
+  // SlaveReplicator + replica read contract check.
+  static cache::CacheEngine rep_engine;
+  static repl::SlaveReplicator replica(&rep_engine);
+  static constexpr std::array<std::string_view, 3> kRepKeys = {"rk0", "rk1", "rk2"};
+
+  const uint8_t selector = data[0];
+  const std::string session = (selector & 1U) ? "fuzz-s1" : "fuzz-s2";
+  // Reset replica state cleanly before each input so crash replays are deterministic
+  // and retained memory stays bounded across fuzzer runs.
+  (void)replica.EnqueueFrame(repl::Frame::Begin(session, true));
+
+  const std::size_t slot = common::SlotForKey(kRepKeys[selector % kRepKeys.size()]);
+  const std::string_view raw_wire(reinterpret_cast<const char*>(data), size);
+  if (const auto decoded = repl::DecodeFrame(raw_wire); decoded.has_value()) {
+    const bool bounded_frame =
+        decoded->subcmd == repl::Subcmd::kBegin ||
+        (decoded->subcmd == repl::Subcmd::kDone && decoded->slot_positions.size() <= 4) ||
+        ((decoded->subcmd == repl::Subcmd::kLog || decoded->subcmd == repl::Subcmd::kSnapshot) &&
+         decoded->slot_id == slot);
+    if (bounded_frame) {
+      (void)replica.EnqueueFrame(*decoded);
+    }
+  }
+
+  size_t rpos = 1;
+  for (int step = 0; step < 6 && rpos + 2 <= size; ++step) {
+    const uint8_t op = data[rpos++];
+    const uint64_t seq = static_cast<uint64_t>(data[rpos++] % 6U);
+    const std::string step_session = (op & 16U) ? "fuzz-s2" : session;
+    const std::string_view step_key =
+        kRepKeys[(selector + static_cast<uint8_t>(step)) % kRepKeys.size()];
+    const std::size_t step_slot = common::SlotForKey(step_key);
+    const uint8_t kind = op & 3U;
+    if (kind == 0U) {
+      cache::BinlogRecord rec{seq, {"SET", std::string(step_key), "v"}, 10000ULL, 0ULL};
+      (void)replica.EnqueueFrame(repl::Frame::Log(step_session, step_slot, std::move(rec)));
+    } else if (kind == 1U) {
+      const size_t payload_len = std::min<size_t>(size - rpos, 64);
+      const std::string payload(reinterpret_cast<const char*>(data + rpos), payload_len);
+      rpos += payload_len;
+      (void)replica.EnqueueFrame(repl::Frame::Snapshot(step_session, step_slot, seq, payload));
+    } else if (kind == 2U) {
+      (void)replica.EnqueueFrame(repl::Frame::Done(step_session, {{step_slot, seq}}));
+    } else {
+      (void)replica.EnqueueFrame(repl::Frame::Begin(step_session, (op & 8U) != 0U));
+    }
+  }
+
+  std::string out;
+  std::vector<std::string_view> write_cmd = {"SET", kRepKeys[0], "blocked"};
+  replica.ExecuteReadViews(write_cmd, 20000ULL, true, &out);
+  const auto write_resp = test::DecodeResp(out);
+  if (write_resp.type != test::ResponseType::kError) {
+    FailContract("Replica unexpectedly accepted a write command");
+  }
+
+  out.clear();
+  std::vector<std::string_view> read_cmd = {"GET", kRepKeys[selector % kRepKeys.size()]};
+  replica.ExecuteReadViews(read_cmd, 20000ULL, true, &out);
+  if (out.empty()) FailContract("Replica read produced empty output");
+  (void)test::DecodeResp(out);
+  rep_engine.TryReclaim();
+}
+
 }  // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   if (size == 0) return 0;
-  const uint8_t target = data[0] & 3U;
+  const uint8_t target = data[0] % 5U;
   if (target == 0)
     FuzzRespCodec(data + 1, size - 1);
   else if (target == 1)
     FuzzWireDecoders(data + 1, size - 1);
   else if (target == 2)
     FuzzGlobMatch(data + 1, size - 1);
-  else
+  else if (target == 3)
     FuzzCommands(data + 1, size - 1);
+  else
+    FuzzBinlogAndReplica(data + 1, size - 1);
   return 0;
 }

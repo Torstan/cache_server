@@ -92,6 +92,12 @@ std::string_view FormatInt64ToBuffer(std::int64_t value, char* buf, std::size_t 
   return std::string_view(buf, static_cast<std::size_t>(res.ptr - buf));
 }
 
+std::string_view FormatUint64ToBuffer(std::uint64_t value, char* buf, std::size_t cap) noexcept {
+  const auto res = std::to_chars(buf, buf + cap, value);
+  if (res.ec != std::errc{}) return {};
+  return std::string_view(buf, static_cast<std::size_t>(res.ptr - buf));
+}
+
 std::string_view FormatDoubleToBuffer(double value, char* buf, std::size_t cap) noexcept {
   if (std::isinf(value)) {
     return value > 0 ? std::string_view("inf", 3) : std::string_view("-inf", 4);
@@ -109,7 +115,8 @@ std::string_view FormatDoubleToBuffer(double value, char* buf, std::size_t cap) 
 std::string ToUpperAscii(std::string_view text) {
   std::string result;
   result.reserve(text.size());
-  for (unsigned char ch : text) {
+  for (char raw : text) {
+    const unsigned char ch = static_cast<unsigned char>(raw);
     result.push_back(ch >= 'a' && ch <= 'z' ? static_cast<char>(ch - 'a' + 'A')
                                             : static_cast<char>(ch));
   }

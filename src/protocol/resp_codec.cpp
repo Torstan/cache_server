@@ -4,12 +4,13 @@
 #include <cstring>
 #include <limits>
 
+#include "common/checked_int.h"
 #include "common/parse_utils.h"
 
 namespace protocol {
 namespace {
 
-constexpr std::size_t kMaxRetainedStreamBytes = 64 * 1024;
+constexpr std::size_t kMaxRetainedStreamBytes = std::size_t{64} * 1024;
 constexpr char kOkBulk[32 * 5 + 1] =
     "+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n"
     "+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n"
@@ -43,13 +44,13 @@ const char* FastParseBulk(const char* p, const char* end, std::size_t max_bulk_b
 void ReserveGeometric(std::string* out, std::size_t extra) {
   const std::size_t cap = out->capacity();
   if (extra <= cap - out->size()) return;
-  const std::size_t needed = out->size() + extra;
+  const std::size_t needed = common::CheckedAdd(out->size(), extra);
   const std::size_t doubled = cap <= std::numeric_limits<std::size_t>::max() / 2 ? cap * 2 : needed;
   out->reserve(std::max(needed, doubled));
 }
 
 void AppendPrefixedLineFast(char prefix, std::string_view value, std::string* out) {
-  const std::size_t extra = value.size() + 3;
+  const std::size_t extra = common::CheckedAdd(value.size(), std::size_t{3});
   ReserveGeometric(out, extra);
   const std::size_t old_size = out->size();
   out->resize(old_size + extra);
@@ -337,7 +338,7 @@ void AppendIntegerFast(std::int64_t value, std::string* out) {
   *--cur = '\n';
   *--cur = '\r';
   std::uint64_t mag = static_cast<std::uint64_t>(value);
-  if (value < 0) mag = std::uint64_t{0} - mag;
+  if (value < 0) mag = ~mag + std::uint64_t{1};
   do {
     *--cur = static_cast<char>('0' + (mag % 10));
     mag /= 10;
@@ -401,7 +402,7 @@ void AppendBulkStringFast(std::string_view value, std::string* out) {
   for (int i = d - 1; i >= 0; --i) hdr[hl++] = digits[i];
   hdr[hl++] = '\r';
   hdr[hl++] = '\n';
-  const std::size_t extra = static_cast<std::size_t>(hl) + len + 2;
+  const std::size_t extra = common::CheckedAdd(len, static_cast<std::size_t>(hl) + 2);
   ReserveGeometric(out, extra);
   const std::size_t old_size = out->size();
   out->resize(old_size + extra);
@@ -429,9 +430,9 @@ void AppendOkRun(std::size_t count, std::string* out) {
     out->append(kOkBulk, count * 5);
     return;
   }
-  ReserveGeometric(out, count * 5);
+  ReserveGeometric(out, common::CheckedMul(count, std::size_t{5}));
   while (count >= 32) {
-    out->append(kOkBulk, 32 * 5);
+    out->append(kOkBulk, std::size_t{32} * 5);
     count -= 32;
   }
   if (count > 0) out->append(kOkBulk, count * 5);

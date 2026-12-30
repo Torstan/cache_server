@@ -176,7 +176,7 @@ void ExecHIncrBy(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t
           error = kIntegerError;
           return {false, std::nullopt};
         }
-        if (!CheckedAddInt64(current_val, increment, &result)) {
+        if (!common::TryCheckedAddInt64(current_val, increment, &result)) {
           error = kOverflowError;
           return {false, std::nullopt};
         }

@@ -1,6 +1,6 @@
 #include "repl/repl_frame.h"
 
-#include <charconv>
+#include <array>
 #include <limits>
 #include <utility>
 
@@ -52,10 +52,8 @@ bool ParsePositions(const std::vector<std::string_view>& args, std::size_t start
 }  // namespace
 
 void PackUintBulk(std::uint64_t value, std::string* out) {
-  char buf[32];
-  auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), value);
-  (void)ec;
-  protocol::AppendBulkStringFast(std::string_view(buf, static_cast<std::size_t>(ptr - buf)), out);
+  std::array<char, 32> buf{};
+  protocol::AppendBulkStringFast(common::FormatUint64ToBuffer(value, buf.data(), buf.size()), out);
 }
 
 Frame Frame::Hello(std::string replica_id, std::uint64_t proto_version,

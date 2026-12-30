@@ -5,6 +5,7 @@
 #include <string_view>
 #include <vector>
 
+#include "common/safety_annotations.h"
 #include "redis/resp.h"
 
 namespace protocol {
@@ -32,8 +33,8 @@ class RespCodec {
  public:
   using AcceptFn = bool (*)(std::string_view, std::size_t);
 
-  explicit RespCodec(std::size_t max_stream_bytes = 64 * 1024 * 1024,
-                     std::size_t max_bulk_bytes = 64 * 1024 * 1024,
+  explicit RespCodec(std::size_t max_stream_bytes = std::size_t{64} * 1024 * 1024,
+                     std::size_t max_bulk_bytes = std::size_t{64} * 1024 * 1024,
                      std::size_t max_array_elements = 1024);
 
   RespCodec(const RespCodec&) = delete;
@@ -53,7 +54,7 @@ class RespCodec {
   // plain 3-arg SET (`*3\r\n$3\r\nSET\r\n...`). Returns kNone without advancing
   // on any non-matching, partial, or malformed input so callers can fall back to
   // NextCommandViews() with identical error semantics.
-  FastCommand TryNextFastCommand();
+  FastCommand TryNextFastCommand() CACHE_LIFETIMEBOUND;
   // Parses one command into zero-copy views backed by the codec's internal stream.
   // Optional `accept` runs once the first element arrives, before sizing `args_out`.
   // Views remain valid until the next AppendBytes(), PrepareReadBuffer(),
@@ -61,7 +62,7 @@ class RespCodec {
   bool NextCommandViews(std::vector<std::string_view>* args_out, AcceptFn accept = nullptr);
   void Compact();
   bool HasProtocolError() const { return protocol_error_; }
-  const std::string& ProtocolError() const { return protocol_error_text_; }
+  const std::string& ProtocolError() const CACHE_LIFETIMEBOUND { return protocol_error_text_; }
   std::size_t BufferedBytes() const { return stream_size_ - read_offset_; }
 
  private:

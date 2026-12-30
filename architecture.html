@@ -268,6 +268,7 @@
         <a href="src/command/scan_cmd.cpp">SCAN 游标</a>
         <a href="src/repl/slave_replicator.cpp">副本读检查</a>
         <a href="tests/server_io_test.py">网络 I/O 回归用例</a>
+        <a href="tests/server_lifecycle_test.cpp">启停生命周期用例</a>
         <a href="DECISIONS.md#d002-网络层改用持久-fdwatcher去-hook-原始读写fdnotifier-与零拷贝-resp-视图路径">D002 网络与协议热路径决策</a>
       </p>
     </section>
@@ -478,7 +479,7 @@
       <div class="notes">
         <div>
           <h3>读写锁隔离副本应用与并发读</h3>
-          <p><code>SlaveReplicator</code> 使用 <code>std::shared_mutex</code>：副本客户端只读请求共享加锁并直写响应（<code>ExecuteReadViews</code>），复制帧应用独占加锁并忽略已应用的增量序号。解码槽快照时，从有序且无重复的 RESP 条目直接构建集合。无序或重复输入按成员排序，同一成员取最后一个值。快照保留尚未物理删除的过期对象，后续日志按主节点写入时刻重放并恢复原绝对截止时刻，副本读按本地当前时刻过滤。</p>
+          <p><code>SlaveReplicator</code> 使用经 Clang <code>-Wthread-safety</code> 静态校验封装的 <code>common::SharedMutex</code>（底层 <code>std::shared_mutex</code>）：副本客户端只读请求共享加锁并直写响应（<code>ExecuteReadViews</code>），复制帧应用独占加锁并忽略已应用的增量序号。解码槽快照时，从有序且无重复的 RESP 条目直接构建集合。无序或重复输入按成员排序，同一成员取最后一个值。快照保留尚未物理删除的过期对象，后续日志按主节点写入时刻重放并恢复原绝对截止时刻，副本读按本地当前时刻过滤。</p>
         </div>
         <div>
           <h3>保留窗口与链路中断</h3>
@@ -504,7 +505,7 @@
           <thead><tr><th scope="col">依赖</th><th scope="col">调用方与用途</th><th scope="col">启用条件或故障影响</th></tr></thead>
           <tbody>
             <tr><td>系统 IPv4 TCP、线程和时钟</td><td><code>Server</code> 收发请求，<code>PollReplicaOnce</code> 连接主节点，<code>NowMicros</code> 提供过期与复制时间。</td><td>监听失败时启动退出。副本连接或 I/O 失败会结束本轮拉取。键的可见性随读取节点的系统时钟判断。</td></tr>
-            <tr><td><a href="thirdparty/libco/">libco</a></td><td><code>Server</code> 使用 <code>ThreadWorker</code>、预热 64 KiB 连接协程池和持久 <code>FdWatcher</code> 调度接收、通知及读写，<code>co_poll</code> 仅用于 <code>EMFILE</code>/<code>ENFILE</code> 退避；事件循环另支持 <code>--busy-poll-us</code>。</td><td>构建时静态链接。监听协程和工作线程复用事件循环，空闲连接在持久监听上挂起，热路径经 <code>dlsym(RTLD_NEXT)</code> 绕过 syscall hook。</td></tr>
+            <tr><td><a href="thirdparty/libco/">libco</a></td><td><code>Server</code> 使用 <code>co::co_eventloop</code>、预热 64 KiB 连接协程池、持久 <code>FdWatcher</code> 与可 <code>join()</code> 的工作线程调度接收、通知及读写，在连接协程与复制线程边界隔离异常，<code>co_poll</code> 仅用于 <code>EMFILE</code>/<code>ENFILE</code> 退避；事件循环另支持 <code>--busy-poll-us</code>。</td><td>构建时静态链接。监听协程和工作线程复用事件循环，空闲连接在持久监听上挂起，热路径经 <code>dlsym(RTLD_NEXT)</code> 绕过 syscall hook，支持 <code>RequestStop()</code> 干净停机。</td></tr>
             <tr><td><a href="thirdparty/cpp_util/">cpp_util</a></td><td><code>conn_util</code> 提供地址、socket 工具与 <code>FdNotifier</code>，<code>redis</code> 提供 RESP 状态/限额类型与单测解析器，<code>immutable_container</code> 保存槽内对象和值。</td><td>构建时引入。网络分发、协议状态定义、测试解码与存储各复用对应组件。</td></tr>
             <tr><td><a href="thirdparty/jemalloc/">jemalloc</a></td><td>CMake 可将预先构建的 <code>libjemalloc.a</code> 链接进产物。</td><td>仅在 <code>CACHE_SERVER_USE_JEMALLOC=ON</code> 时启用。缺少静态库时配置失败。</td></tr>
             <tr><td>主节点进程</td><td>副本经配置的地址发送 <code>CACHE.REPL HELLO</code>，把返回帧应用到自有内存槽。</td><td>配置主节点后拉取。普通主节点命令所需的数据都在本地缓存中。</td></tr>
@@ -514,7 +515,9 @@
       <p class="refs">
         <a href="src/main.cpp">进程装配</a>
         <a href="src/net/server.h">服务配置</a>
-        <a href="CMakeLists.txt">构建与链接</a>
+        <a href="src/common/safety_annotations.h">安全能力与生命周期注解</a>
+        <a href="src/common/checked_int.h">受检整数运算</a>
+        <a href="CMakeLists.txt">构建与加固配置</a>
         <a href="README.md">命令、参数和验证</a>
         <a href="tests/redis/unit/manifest.json">Redis 兼容用例清单</a>
       </p>

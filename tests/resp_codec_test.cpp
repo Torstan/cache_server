@@ -17,7 +17,7 @@ CACHE_TEST(RespCodecDoesNotAllocateTheConfiguredCeiling) {
 }
 
 CACHE_TEST(RespCodecRejectsOversizedClientArrayBeforeReadingItsBody) {
-  RespCodec codec(1024 * 1024, 1024, 1'000'000);
+  RespCodec codec(std::size_t{1024} * 1024, 1024, 1'000'000);
   codec.AppendBytes("*5000\r\n$3\r\nGET\r\n");
   std::vector<std::string_view> views;
   const bool ok = codec.NextCommandViews(&views, [](std::string_view name, std::size_t count) {
@@ -54,7 +54,7 @@ CACHE_TEST(RespCodecPacksResponses) {
 }
 
 CACHE_TEST(RespCodecHonorsConfiguredArrayLimit) {
-  RespCodec codec(1024 * 1024, 1024, 300);
+  RespCodec codec(std::size_t{1024} * 1024, 1024, 300);
   std::string command = "*300\r\n";
   for (int i = 0; i < 300; ++i) {
     command += "$1\r\na\r\n";
@@ -68,7 +68,7 @@ CACHE_TEST(RespCodecHonorsConfiguredArrayLimit) {
 
 CACHE_TEST(RespCodecDefaultLimitsAcceptRedisUnitBigPayload) {
   RespCodec codec;
-  std::string payload(4 * 1000 * 1000, 'x');
+  std::string payload(std::size_t{4} * 1000 * 1000, 'x');
   std::string command = "*3\r\n$3\r\nSET\r\n$3\r\nbig\r\n$";
   command += std::to_string(payload.size());
   command += "\r\n";
@@ -101,7 +101,7 @@ CACHE_TEST(RespCodecDefaultLimitsAcceptRedisUnitWideHashCommand) {
 }
 
 CACHE_TEST(RespCodecParsesCommandAtArrayLimit) {
-  RespCodec codec(1024 * 1024, 1024, 1024);
+  RespCodec codec(std::size_t{1024} * 1024, 1024, 1024);
   std::string command = "*1024\r\n";
   for (int i = 0; i < 1024; ++i) {
     command += "$1\r\na\r\n";
@@ -360,7 +360,7 @@ CACHE_TEST(RespCodecPrepareAndCommitZeroCopyReadMatchesAppendBytes) {
   test::Require(codec.BufferedBytes() == 0, "compact clears consumed bytes");
 
   // Large payload (> 64 KiB) grows and shrinks cleanly on Compact().
-  const std::string big_val(80 * 1024, 'b');
+  const std::string big_val(std::size_t{80} * 1024, 'b');
   const std::string big_cmd = "*3\r\n$3\r\nSET\r\n$3\r\nbig\r\n$" + std::to_string(big_val.size()) +
                               "\r\n" + big_val + "\r\n";
   test::Require(feed_zero_copy(&codec, big_cmd), "large zero-copy feed succeeds");

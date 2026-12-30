@@ -4,8 +4,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <mutex>
 #include <vector>
+
+#include "common/safety_annotations.h"
 
 namespace cache {
 
@@ -120,11 +121,11 @@ class EbrDomain {
 
   // Advances at most 1 epoch (only if pending items exist) and reclaims all
   // currently safe retired items across all threads and orphans outside locks.
-  void ReclaimStep();
+  void ReclaimStep() CACHE_EXCLUDES(reclaim_mutex_, orphaned_mutex_);
 
   // Advances epochs (up to 3 steps) and reclaims all safe retired items across
   // all registered thread rings and exited-thread orphans.
-  void TryReclaim();
+  void TryReclaim() CACHE_EXCLUDES(reclaim_mutex_, orphaned_mutex_);
 
  private:
   struct OrphanBucket {
@@ -134,13 +135,19 @@ class EbrDomain {
 
   ThreadSlot* GetOrRegisterSlot() noexcept;
   ThreadSlot* RegisterSlotSlow() noexcept;
-  void RetireSlow(ThreadSlot* slot, void* ptr, DeleterFn deleter, std::uint64_t epoch);
-  void PushOrphan(void* ptr, DeleterFn deleter, std::uint64_t epoch);
+  void RetireSlow(ThreadSlot* slot, void* ptr, DeleterFn deleter, std::uint64_t epoch)
+      CACHE_EXCLUDES(reclaim_mutex_, orphaned_mutex_);
+  void PushOrphan(void* ptr, DeleterFn deleter, std::uint64_t epoch)
+      CACHE_EXCLUDES(orphaned_mutex_);
   bool HasPendingFast() const noexcept;
-  bool HasPendingUnlocked() const;
-  void TryAdvanceEpochUnlocked();
-  void CollectSafeUnlocked(std::uint64_t cur_epoch, std::vector<RetiredItem>* out);
-  void RunReclaimPasses(int max_advances, bool blocking);
+  bool HasPendingUnlocked() const CACHE_REQUIRES(reclaim_mutex_) CACHE_EXCLUDES(orphaned_mutex_);
+  void TryAdvanceEpochUnlocked() CACHE_REQUIRES(reclaim_mutex_);
+  void CollectSafeUnlocked(std::uint64_t cur_epoch, std::vector<RetiredItem>* out)
+      CACHE_REQUIRES(reclaim_mutex_) CACHE_EXCLUDES(orphaned_mutex_);
+  void ExecuteReclaimPassesLocked(int max_advances, std::vector<RetiredItem>* ready)
+      CACHE_REQUIRES(reclaim_mutex_) CACHE_EXCLUDES(orphaned_mutex_);
+  void RunReclaimPasses(int max_advances, bool blocking)
+      CACHE_EXCLUDES(reclaim_mutex_, orphaned_mutex_);
   static void DrainItems(std::vector<RetiredItem>& items) noexcept;
 
   // Cacheline 0: read-mostly hot fields accessed by readers.
@@ -153,9 +160,9 @@ class EbrDomain {
   alignas(kCacheLineSize) std::atomic<std::size_t> high_water_{0};
   std::atomic<std::size_t> overflow_readers_{0};
   std::atomic<bool> has_orphans_{false};
-  mutable std::mutex reclaim_mutex_;
-  mutable std::mutex orphaned_mutex_;
-  std::vector<OrphanBucket> orphaned_;
+  mutable common::Mutex reclaim_mutex_ CACHE_ACQUIRED_BEFORE(orphaned_mutex_);
+  mutable common::Mutex orphaned_mutex_;
+  std::vector<OrphanBucket> orphaned_ CACHE_GUARDED_BY(orphaned_mutex_);
 };
 
 // Scoped reentrant reader guard for an EbrDomain.

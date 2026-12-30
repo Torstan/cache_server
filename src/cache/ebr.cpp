@@ -25,8 +25,8 @@ constexpr std::size_t kThreadCacheSize = 4;
 
 std::atomic<std::uint64_t> g_next_domain_id{1};
 
-std::mutex& RegistryMutex() {
-  static auto* mu = new std::mutex();
+common::Mutex& RegistryMutex() {
+  static auto* mu = new common::Mutex();
   return *mu;
 }
 
@@ -70,10 +70,10 @@ struct EbrDomain::ThreadRegistry {
   std::vector<Registration> entries;
 
   ~ThreadRegistry() noexcept {
-    std::lock_guard<std::mutex> reg_lock(RegistryMutex());
+    common::MutexLock reg_lock(RegistryMutex());
     for (const Registration& reg : entries) {
       EbrDomain* domain = reg.domain;
-      std::lock_guard<std::mutex> reclaim_lock(domain->reclaim_mutex_);
+      common::MutexLock reclaim_lock(domain->reclaim_mutex_);
       ThreadSlot& slot = domain->slots_[reg.slot_idx];
       bool recycled = true;
 
@@ -82,7 +82,7 @@ struct EbrDomain::ThreadRegistry {
       const StampedRetiredItem* ring = slot.consumer.ring_storage.get();
       if (head < tail && ring != nullptr) {
         try {
-          std::lock_guard<std::mutex> orphan_lock(domain->orphaned_mutex_);
+          common::MutexLock orphan_lock(domain->orphaned_mutex_);
           while (head < tail) {
             const StampedRetiredItem& item = ring[static_cast<std::size_t>(head & kRetireRingMask)];
             if (!domain->orphaned_.empty() && domain->orphaned_.back().epoch == item.epoch) {
@@ -133,7 +133,7 @@ EbrDomain::EbrDomain()
 
 EbrDomain::~EbrDomain() {
   {
-    std::lock_guard<std::mutex> reg_lock(RegistryMutex());
+    common::MutexLock reg_lock(RegistryMutex());
     const std::size_t limit = high_water_.load(std::memory_order_acquire);
     for (std::size_t i = 0; i < limit; ++i) {
       ThreadSlot& slot = slots_[i];
@@ -191,7 +191,7 @@ EbrDomain::ThreadSlot* EbrDomain::RegisterSlotSlow() noexcept {
     ThreadRegistry& reg = CurrentThreadRegistry();
     ThreadSlot* found = nullptr;
     {
-      std::lock_guard<std::mutex> reg_lock(RegistryMutex());
+      common::MutexLock reg_lock(RegistryMutex());
       for (const auto& entry : reg.entries) {
         if (entry.domain_id == domain_id_) {
           found = &slots_[entry.slot_idx];
@@ -238,7 +238,7 @@ EbrDomain::ThreadSlot* EbrDomain::RegisterSlotSlow() noexcept {
 }
 
 void EbrDomain::PushOrphan(void* ptr, DeleterFn deleter, std::uint64_t epoch) {
-  std::lock_guard<std::mutex> orphan_lock(orphaned_mutex_);
+  common::MutexLock orphan_lock(orphaned_mutex_);
   if (!orphaned_.empty() && orphaned_.back().epoch == epoch) {
     orphaned_.back().items.push_back(RetiredItem{ptr, deleter});
   } else {
@@ -307,7 +307,7 @@ bool EbrDomain::HasPendingUnlocked() const {
     const std::uint64_t tail = slot.producer.ring_tail.load(std::memory_order_acquire);
     if (head < tail) return true;
   }
-  std::lock_guard<std::mutex> orphan_lock(orphaned_mutex_);
+  common::MutexLock orphan_lock(orphaned_mutex_);
   return !orphaned_.empty();
 }
 
@@ -333,7 +333,7 @@ void EbrDomain::CollectSafeUnlocked(std::uint64_t cur_epoch, std::vector<Retired
     }
   }
 
-  std::lock_guard<std::mutex> orphan_lock(orphaned_mutex_);
+  common::MutexLock orphan_lock(orphaned_mutex_);
   if (orphaned_.empty()) return;
   auto it = orphaned_.begin();
   while (it != orphaned_.end()) {
@@ -373,24 +373,32 @@ void EbrDomain::TryAdvanceEpochUnlocked() {
   global_epoch_.store(cur + 1, std::memory_order_seq_cst);
 }
 
+void EbrDomain::ExecuteReclaimPassesLocked(int max_advances, std::vector<RetiredItem>* ready) {
+  const std::uint64_t initial_epoch = global_epoch_.load(std::memory_order_acquire);
+  CollectSafeUnlocked(initial_epoch, ready);
+
+  for (int attempt = 0; attempt < max_advances && HasPendingUnlocked(); ++attempt) {
+    TryAdvanceEpochUnlocked();
+    const std::uint64_t g = global_epoch_.load(std::memory_order_acquire);
+    CollectSafeUnlocked(g, ready);
+  }
+}
+
 void EbrDomain::RunReclaimPasses(int max_advances, bool blocking) {
   std::vector<RetiredItem> ready;
-  {
-    std::unique_lock<std::mutex> lock(reclaim_mutex_, std::defer_lock);
-    if (blocking) {
-      lock.lock();
-    } else if (!lock.try_lock()) {
-      return;
+  if (blocking) {
+    common::MutexLock lock(reclaim_mutex_);
+    ExecuteReclaimPassesLocked(max_advances, &ready);
+  } else if (reclaim_mutex_.try_lock()) {
+    try {
+      ExecuteReclaimPassesLocked(max_advances, &ready);
+    } catch (...) {
+      reclaim_mutex_.unlock();
+      throw;
     }
-
-    const std::uint64_t initial_epoch = global_epoch_.load(std::memory_order_acquire);
-    CollectSafeUnlocked(initial_epoch, &ready);
-
-    for (int attempt = 0; attempt < max_advances && HasPendingUnlocked(); ++attempt) {
-      TryAdvanceEpochUnlocked();
-      const std::uint64_t g = global_epoch_.load(std::memory_order_acquire);
-      CollectSafeUnlocked(g, &ready);
-    }
+    reclaim_mutex_.unlock();
+  } else {
+    return;
   }
   // Execute all destructors outside every EBR lock.
   DrainItems(ready);

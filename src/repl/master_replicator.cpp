@@ -9,7 +9,7 @@
 
 namespace repl {
 namespace {
-constexpr std::size_t kMaxBatchPayloadBytes = 16 * 1024 * 1024;
+constexpr std::size_t kMaxBatchPayloadBytes = std::size_t{16} * 1024 * 1024;
 }
 
 MasterReplicator::MasterReplicator(cache::CacheEngine* engine) : engine_(engine) {
@@ -151,7 +151,7 @@ void MasterReplicator::BuildFrames(ReplicaSession& replica, std::size_t max_fram
 }
 
 std::vector<Frame> MasterReplicator::Poll(const Frame& hello, std::size_t max_frames) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  common::MutexLock lock(mutex_);
   if (!engine_ || hello.subcmd != Subcmd::kHello || hello.proto_version != kProtocolVersion ||
       hello.replica_id.empty()) {
     return {};
@@ -166,13 +166,13 @@ std::vector<Frame> MasterReplicator::Poll(const Frame& hello, std::size_t max_fr
 }
 
 void MasterReplicator::Maintain() {
-  std::lock_guard<std::mutex> lock(mutex_);
+  common::MutexLock lock(mutex_);
   CollectGarbage();
   EnforceBudget();
 }
 
 void MasterReplicator::SetGlobalBinlogBudget(std::size_t bytes) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  common::MutexLock lock(mutex_);
   global_binlog_budget_bytes_ = bytes;
   if (engine_ == nullptr) return;
   if (bytes == 0 && binlog_enabled_) {

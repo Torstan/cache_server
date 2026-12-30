@@ -80,7 +80,7 @@ collect_default_tidy_files() {
     find "$REPO_ROOT/src" -type f -name '*.cpp'
     find "$REPO_ROOT/tests" -maxdepth 1 -type f -name '*.cpp'
     if [ -d "$REPO_ROOT/tests/formal" ]; then
-      find "$REPO_ROOT/tests/formal" -maxdepth 1 -type f -name '*_test.cpp'
+      find "$REPO_ROOT/tests/formal" -maxdepth 1 -type f -name '*.cpp'
     fi
   } | sort
 }

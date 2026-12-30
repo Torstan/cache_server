@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test-lint:
+    name: Build, Test & Lint (Clang Hardened)
+    runs-on: ubuntu-24.04
+    env:
+      CC: clang
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang clang-format clang-tidy cmake ninja-build tcl lsof python3
+      - name: Build, CTest & Lint
+        run: make test-fast
+      - name: Run Release chaos convergence check
+        run: make spec-chaos
+
+  sanitizers:
+    name: Sanitizer (${{ matrix.san }})
+    runs-on: ubuntu-24.04
+    env:
+      CC: clang
+      CXX: clang++
+    strategy:
+      fail-fast: false
+      matrix:
+        san: [asan, ubsan, tsan, integer]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang clang-format clang-tidy cmake tcl lsof python3
+      - name: Run ${{ matrix.san }} tests
+        run: make test-${{ matrix.san }}
+      - name: Run chaos stress under ${{ matrix.san }}
+        if: matrix.san == 'asan' || matrix.san == 'tsan'
+        run: make spec-chaos-${{ matrix.san }}
+
+  debug-stl:
+    name: Debug STL Checks
+    runs-on: ubuntu-24.04
+    env:
+      CC: clang
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake
+      - name: Run Debug STL unit tests
+        run: make test-debug-stl
+
+  trap-ub:
+    name: Release Hardened + UB Trap
+    runs-on: ubuntu-24.04
+    env:
+      CC: clang
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang clang-format clang-tidy cmake tcl lsof python3
+      - name: Run UB Trap CTest suite
+        run: make test-trap
+
+  formal-and-fuzz:
+    name: Formal Verification & Fuzzing
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install LLVM fuzzer toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+      - name: Run libFuzzer black-box contracts
+        run: make spec-fuzz FUZZ_CXX=clang++ FUZZ_TIME=30
+      - name: Run GenMC weak-memory EBR proofs (RC11 & ARMv8)
+        run: make spec-genmc
+      - name: Run Lean 4 replication spec proof
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain "$(cat spec/lean/lean-toolchain)"
+          export PATH="$HOME/.elan/bin:$PATH"
+          make spec-proof

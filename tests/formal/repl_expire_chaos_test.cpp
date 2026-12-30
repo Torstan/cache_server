@@ -22,6 +22,9 @@
 
 namespace {
 
+#if defined(__clang__)
+__attribute__((no_sanitize("unsigned-integer-overflow")))
+#endif
 std::uint64_t NextRand(std::uint64_t* state) noexcept {
   *state += 0x9E3779B97F4A7C15ULL;
   std::uint64_t z = *state;
@@ -219,7 +222,7 @@ int main(int argc, char** argv) {
       else if (mode == 1)
         master.SetGlobalBinlogBudget(512);
       else
-        master.SetGlobalBinlogBudget(1024 * 1024);
+        master.SetGlobalBinlogBudget(std::size_t{1024} * 1024);
       master.Maintain();
       std::this_thread::sleep_for(std::chrono::milliseconds(250));
     }
@@ -301,7 +304,7 @@ int main(int argc, char** argv) {
   }
 
   // Quiesce & drain all remaining expirations and converge both replicas cleanly.
-  master.SetGlobalBinlogBudget(1024 * 1024);
+  master.SetGlobalBinlogBudget(std::size_t{1024} * 1024);
   master.Maintain();
   auto converge = [&](repl::SlaveReplicator* rep, const std::string& rid) -> bool {
     std::size_t last_frames = 0;

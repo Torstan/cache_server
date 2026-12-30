@@ -24,15 +24,6 @@ struct SetOptions {
   std::uint64_t deadline_us = 0;
 };
 
-bool CheckedSubtractInt64(std::int64_t left, std::int64_t right, std::int64_t* out) {
-  if ((right > 0 && left < std::numeric_limits<std::int64_t>::min() + right) ||
-      (right < 0 && left > std::numeric_limits<std::int64_t>::max() + right)) {
-    return false;
-  }
-  *out = left - right;
-  return true;
-}
-
 const char* ComputeDeadline(bool seconds_unit, bool relative, std::string_view amount_text,
                             std::uint64_t now_us, std::uint64_t* deadline_us) {
   std::int64_t parsed = 0;
@@ -108,8 +99,8 @@ void ExecIntegerMutation(CommandArgsView args, cache::CacheEngine& engine, std::
           }
           deadline_us = existing->DeadlineUs();
         }
-        const bool ok = subtract ? CheckedSubtractInt64(current, operand, &next_value)
-                                 : CheckedAddInt64(current, operand, &next_value);
+        const bool ok = subtract ? common::TryCheckedSubInt64(current, operand, &next_value)
+                                 : common::TryCheckedAddInt64(current, operand, &next_value);
         if (!ok) {
           error = kOverflowError;
           return {false, std::nullopt};
@@ -256,7 +247,7 @@ void ExecAppend(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t 
             wrong_type = true;
             return {false, std::nullopt};
           }
-          next.reserve(str->Size() + args[2].size());
+          next.reserve(common::CheckedAdd(str->Size(), args[2].size()));
           next.append(str->View());
           deadline_us = existing->DeadlineUs();
         }

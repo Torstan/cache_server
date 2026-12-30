@@ -11,7 +11,7 @@ make init
 make build
 ```
 
-构建生成 `build/cache_server` 和 `build/cache_tests`。默认关闭 jemalloc。启用时，先在 `thirdparty/jemalloc/obj` 下构建出 `lib/libjemalloc.a`，再用 `cmake -S . -B build -DCACHE_SERVER_USE_JEMALLOC=ON` 配置并运行 `cmake --build build -j`。此配置需要链接器支持 `--whole-archive` 和 `--no-whole-archive`。
+构建生成 `build/cache_server`、`build/cache_tests` 和 `build/server_lifecycle_test`。默认启用 `CACHE_SERVER_HARDEN=ON`（仅在未开启 Sanitizer 时生效，启用 ABI 兼容的 `libc++` `_LIBCPP_HARDENING_MODE_FAST` 或 `libstdc++` `_GLIBCXX_ASSERTIONS`、`-ftrivial-auto-var-init=zero` 与 `-fstack-protector-strong`，可传 `-DCACHE_SERVER_HARDEN=OFF` 关闭）；另提供可选 `-DCACHE_SERVER_TRAP_UB=ON`（对越界/非法移位/除零/空解引用生成确定性 trap）。默认关闭 jemalloc。启用时，先在 `thirdparty/jemalloc/obj` 下构建出 `lib/libjemalloc.a`，再用 `cmake -S . -B build -DCACHE_SERVER_USE_JEMALLOC=ON` 配置并运行 `cmake --build build -j`。此配置需要链接器支持 `--whole-archive` 和 `--no-whole-archive`。
 
 ## 快速开始
 
@@ -47,7 +47,7 @@ redis-cli -p 6399 TTL greeting
 ./build/cache_server [端口 [工作线程数 [每线程连接协程数]]] [选项...]
 ```
 
-使用选项时，先按顺序填齐三个位置参数。监听地址固定为 `127.0.0.1`。
+使用选项时，先按顺序填齐三个位置参数。监听地址固定为 `127.0.0.1`。位置参数采用严格整数范围校验：端口须在 `0..65535`（`0` 由系统分配临时端口），工作线程数与每线程连接协程数须 `>= 1`；任一非法参数直接报错并以退出码 `2` 退出。
 
 | 参数 | 默认值 | 用途 |
 | --- | --- | --- |
@@ -93,27 +93,48 @@ python3 tests/compare_cache_servers.py 127.0.0.1:7401 127.0.0.1:7402
 
 ## 测试与 Lint
 
-完整测试需要 Bash、`tclsh`、`lsof`、Python 3、`clang-format` 与 `clang-tidy`（macOS 可通过 `brew install llvm` 安装 `clang-tidy`，Linux 可通过 `apt install clang-tidy` 安装）。首次构建前先执行 `make init`，然后在仓库根目录运行以下命令。
+完整提交前门禁需要 Bash、`tclsh`、`lsof`、Python 3、`clang-format`、`clang-tidy`、支持 `-fsanitize=fuzzer` 的 LLVM `clang++`（macOS 可通过 `brew install llvm` 安装 `clang-tidy` 与 `clang++`；Linux 可通过 `apt install clang clang-format clang-tidy` 安装）、本机 Docker（运行 GenMC）以及 Lean 4（`spec/lean/lean-toolchain`）。首次构建前先执行 `make init`，提交代码前必须在仓库根目录运行全量门禁：
 
 ```sh
 make test
 ```
 
-该命令以严格编译器告警（`-Werror`，仅作用于本项目目标，隔离 `thirdparty/`）构建项目并生成 `build/compile_commands.json`，通过 CTest 运行 C++ 用例、Lint 自测用例、Redis 兼容用例、网络 I/O 用例（`server_io_test`）、复制集成用例、数据比对工具单元测试和已注册的 libco 用例，随后执行全仓 C++ 格式校验（`.clang-format`）与 `clang-tidy` 静态分析（`.clang-tidy`）。Redis 兼容用例会自动启动使用系统分配端口的专用实例，并在测试结束后关闭它。
+`make test` 按快失败顺序串行强制执行以下全部 10 项检查（任一阶段失败即中止，不静默跳过）：
 
-单独执行代码格式化或静态检查：
+1. **`make test-fast`**：以严格编译器告警（`-Werror`，Clang 额外启用 `-Wthread-safety`、`-Wdangling`、`-Wdangling-gsl`、`-Wshorten-64-to-32` 及 `repl_frame.cpp` 专属 `-Wunsafe-buffer-usage`，隔离 `thirdparty/`）与默认生产加固（`CACHE_SERVER_HARDEN=ON`）构建项目并生成 `build/compile_commands.json`，通过 CTest 运行全部 14 项用例（C++ 单测、`server_lifecycle_test`、Lint 自测、Redis 兼容用例、网络 I/O 用例、复制集成用例、数据比对工具单测及已注册 libco 用例），随后运行 `scripts/lint.sh all build`（`.clang-format` 与 `.clang-tidy`，含 `tests/formal/fuzz_public_contracts.cpp`）。
+2. **`make test-debug-stl`**：Debug STL 模式（`build-debug-stl`，libc++ DEBUG / libstdc++ `_GLIBCXX_DEBUG`）运行 `cache_tests`。
+3. **`make test-trap`**：`Release` + `CACHE_SERVER_HARDEN=ON` + `CACHE_SERVER_TRAP_UB=ON`（`build-trap`）运行全量 CTest。
+4. **`make spec-proof`**：单文件 Lean 4 校验 `CACHE.REPL` 复制协议不变量（`0 sorry`）。
+5. **`make spec-genmc`**：Docker GenMC 在 RC11 与 ARMv8 弱内存模型下穷尽检验 EBR 槽读协议与 SPSC 退休环/退出交接模型。
+6. **`make spec-chaos`**：Release 多线程主从复制 + 过期清理 + 动态 binlog 预算混沌收敛检验。
+7. **`make test-sanitizers`**：依次运行 `test-asan`（`cache_tests` 启用栈 UAR 检测）、`test-ubsan`、`test-tsan`，以及 Clang 下的 `test-integer`。
+8. **`make spec-chaos-asan`**：ASan（含栈 UAR 检测）混沌收敛检验。
+9. **`make spec-chaos-tsan`**：TSan 混沌收敛检验。
+10. **`make spec-fuzz`**：LLVM libFuzzer + ASan/UBSan/Integer 黑盒契约模糊测试（默认 `FUZZ_TIME=20`，可覆写）。
+
+安装仓库自带的 Git `pre-commit` 钩子（[`scripts/hooks/pre-commit`](scripts/hooks/pre-commit)，通过 `git config core.hooksPath scripts/hooks` 在每次 `git commit` 前自动运行 `make test`）：
 
 ```sh
+make install-hooks
+```
+
+开发编码期需要快速自测时，可运行轻量入口或单独格式化/静态检查（不替代提交前的 `make test`）：
+
+```sh
+make test-fast  # 仅 Release Hardened 14 项 CTest + lint（数秒级）
 make format
 make lint
 ```
 
-运行 ASan / UBSan / TSan 构建与全量 CTest（使用独立构建目录 `build-asan`、`build-ubsan`、`build-tsan`，也可通过 CMake 参数 `-DCACHE_SERVER_SANITIZER=asan|ubsan|asan_ubsan|tsan` 配置，且不可与 `CACHE_SERVER_USE_JEMALLOC=ON` 联用）：
+单独运行各专项加固、Sanitizer 与 Debug STL 目标（使用独立构建目录 `build-asan`、`build-ubsan`、`build-tsan`、`build-integer`、`build-debug-stl`、`build-trap`，Sanitizer 与 Debug STL 均不可与 `CACHE_SERVER_USE_JEMALLOC=ON` 联用）：
 
 ```sh
 make test-asan
 make test-ubsan
 make test-tsan
+make test-integer     # 仅 Clang：-fsanitize=integer（含无符号回绕与隐式截断检测）
+make test-debug-stl   # Debug STL 模式（libc++ DEBUG / libstdc++ _GLIBCXX_DEBUG）
+make test-trap        # Release + HARDEN + CACHE_SERVER_TRAP_UB=ON
 make test-sanitizers
 ```
 
@@ -133,15 +154,17 @@ bash tests/redis/run_unit_tests.sh 127.0.0.1 6399
 python3 -B tests/compare_cache_servers_test.py
 ```
 
-### 形式化协议证明与黑盒寻错检验（可选）
+### 形式化协议证明与黑盒寻错检验
 
-形式化规范与黑盒寻错入口均独立于 `src/` 内部实现，且不影响默认 `make test`：
+除 `make spec-diff-redis`（外部 Redis 容器差分校验）外，下列形式化证明、混沌压测与模糊测试目标均已纳入提交前强制门禁 `make test`，也可按需单独执行：
 
 ```sh
 make spec-proof       # 单文件 Lean 4.33.1 校验 CACHE.REPL 协议不变量（0 sorry，无 Lake 工程）
-make spec-chaos       # 多线程主从复制 + 过期清理 + 动态 binlog 预算混沌收敛检验（建议配合 TSan/ASan 运行）
-make spec-fuzz        # LLVM libFuzzer + ASan/UBSan 黑盒模糊测试（RESP2 / 复制帧 / 快照 / Glob / 47 条命令）
-make spec-genmc       # Docker GenMC 在 RC11 与 ARMv8 弱内存模型下穷尽检验 EBR + 槽无锁读协议
+make spec-chaos       # 多线程主从复制 + 过期清理 + 动态 binlog 预算混沌收敛检验
+make spec-chaos-asan  # 在 ASan（含栈 UAR 检测）下运行混沌收敛检验
+make spec-chaos-tsan  # 在 TSan 下运行混沌收敛检验
+make spec-fuzz        # LLVM libFuzzer + ASan/UBSan/Integer 黑盒模糊测试（RESP2 / 复制帧 / 快照 / Glob / 47 条命令 / Binlog 与副本状态机）
+make spec-genmc       # Docker GenMC 在 RC11 与 ARMv8 弱内存模型下穷尽检验 EBR 槽读协议与 SPSC 退休环/退出交接模型
 make spec-diff-redis  # 以真实 Docker Redis 为外部黑盒 Oracle，对边界用例与随机命令流做 RESP2 差分校验
 ```
 

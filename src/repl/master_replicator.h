@@ -3,11 +3,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <mutex>
 #include <string>
 #include <vector>
 
 #include "cache/cache_engine.h"
+#include "common/safety_annotations.h"
 #include "repl/repl_frame.h"
 
 namespace repl {
@@ -35,23 +35,25 @@ class MasterReplicator {
   void SetGlobalBinlogBudget(std::size_t bytes);
 
  private:
-  ReplicaSession* OnHelloUnlocked(const Frame& hello);
+  ReplicaSession* OnHelloUnlocked(const Frame& hello) CACHE_REQUIRES(mutex_);
   void BuildFrames(ReplicaSession& replica, std::size_t max_frames, std::vector<Frame>* frames,
-                   std::vector<std::pair<std::size_t, std::uint64_t>>* completed);
-  ReplicaSession* FindReplica(const std::string& replica_id);
-  std::string NewSessionId(const std::string& replica_id);
+                   std::vector<std::pair<std::size_t, std::uint64_t>>* completed)
+      CACHE_REQUIRES(mutex_);
+  ReplicaSession* FindReplica(const std::string& replica_id) CACHE_REQUIRES(mutex_);
+  std::string NewSessionId(const std::string& replica_id) CACHE_REQUIRES(mutex_);
   bool HasBacklog(std::size_t slot_id, std::uint64_t seq) const;
   Frame BuildSnapshotFrame(const ReplicaSession& replica, std::size_t slot_id) const;
-  void CollectGarbage();
-  void EnforceBudget();
+  void CollectGarbage() CACHE_REQUIRES(mutex_);
+  void EnforceBudget() CACHE_REQUIRES(mutex_);
 
   cache::CacheEngine* engine_;
-  mutable std::mutex mutex_;
+  mutable common::Mutex mutex_;
   std::string epoch_;
-  std::vector<ReplicaSession> replicas_;
-  std::uint64_t next_session_seq_ = 1;
-  std::size_t global_binlog_budget_bytes_ = std::numeric_limits<std::size_t>::max();
-  bool binlog_enabled_ = true;
+  std::vector<ReplicaSession> replicas_ CACHE_GUARDED_BY(mutex_);
+  std::uint64_t next_session_seq_ CACHE_GUARDED_BY(mutex_) = 1;
+  std::size_t global_binlog_budget_bytes_ CACHE_GUARDED_BY(mutex_) =
+      std::numeric_limits<std::size_t>::max();
+  bool binlog_enabled_ CACHE_GUARDED_BY(mutex_) = true;
 };
 
 }  // namespace repl

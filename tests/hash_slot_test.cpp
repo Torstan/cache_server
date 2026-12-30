@@ -241,7 +241,7 @@ CACHE_TEST(BinlogBufferReleasesBackingMemoryWhenEmptied) {
 
 #if defined(__APPLE__) && !defined(CACHE_HAS_SANITIZER_ALLOCATOR)
   const std::size_t after_append = live_heap_bytes();
-  test::Require(after_append >= baseline + 6 * 1024 * 1024,
+  test::Require(after_append >= baseline + std::size_t{6} * 1024 * 1024,
                 "flat binlog arenas are allocated across touched buffers");
 #endif
 
@@ -255,7 +255,8 @@ CACHE_TEST(BinlogBufferReleasesBackingMemoryWhenEmptied) {
 
 #if defined(__APPLE__) && !defined(CACHE_HAS_SANITIZER_ALLOCATOR)
   const std::size_t after_ack = live_heap_bytes();
-  test::Require(after_ack <= baseline + 1024 * 1024, "ack releases empty deque backing blocks");
+  test::Require(after_ack <= baseline + std::size_t{1024} * 1024,
+                "ack releases empty deque backing blocks");
 #endif
 
   for (auto& buffer : buffers) {
@@ -275,7 +276,8 @@ CACHE_TEST(BinlogBufferReleasesBackingMemoryWhenEmptied) {
 
 #if defined(__APPLE__) && !defined(CACHE_HAS_SANITIZER_ALLOCATOR)
   const std::size_t after_clear = live_heap_bytes();
-  test::Require(after_clear <= baseline + 1024 * 1024, "clear releases empty deque backing blocks");
+  test::Require(after_clear <= baseline + std::size_t{1024} * 1024,
+                "clear releases empty deque backing blocks");
 #endif
 
   cache::BinlogRecord r3;
@@ -300,7 +302,7 @@ CACHE_TEST(BinlogBufferAppendViewsCompactsAndPreservesRecords) {
   for (std::size_t i = 1; i <= kTotal; ++i) {
     const std::string val = "val-" + std::to_string(i);
     const std::string_view views[3] = {"SET", "hotkey", val};
-    buffer.AppendViews(i, 1000 + i, i % 2 == 0 ? 5000 + i : 0, views, 3);
+    buffer.AppendViews(cache::BinlogRecordMeta{i, 1000 + i, i % 2 == 0 ? 5000 + i : 0}, views, 3);
     cache::BinlogRecord sample;
     sample.args = {"SET", "hotkey", val};
     expected_bytes += cache::EstimateBinlogRecordBytes(sample);
