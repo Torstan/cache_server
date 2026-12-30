@@ -5,9 +5,19 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SERVER="${1:-${ROOT}/build/cache_server}"
 HOST="127.0.0.1"
 
-MASTER_PORT="${CACHE_SERVER_MASTER_PORT:-7401}"
-REPLICA_A_PORT="${CACHE_SERVER_REPLICA_A_PORT:-7402}"
-REPLICA_B_PORT="${CACHE_SERVER_REPLICA_B_PORT:-7403}"
+MASTER_BIND_PORT="${CACHE_SERVER_MASTER_PORT:-0}"
+REPLICA_A_BIND_PORT="${CACHE_SERVER_REPLICA_A_PORT:-0}"
+REPLICA_B_BIND_PORT="${CACHE_SERVER_REPLICA_B_PORT:-0}"
+MASTER_PORT=""
+REPLICA_A_PORT=""
+REPLICA_B_PORT=""
+
+if [[ "${MASTER_BIND_PORT}" == "0" || "${REPLICA_A_BIND_PORT}" == "0" || "${REPLICA_B_BIND_PORT}" == "0" ]]; then
+  if ! command -v lsof >/dev/null 2>&1; then
+    echo "missing lsof; install it or set CACHE_SERVER_MASTER_PORT / CACHE_SERVER_REPLICA_A_PORT / CACHE_SERVER_REPLICA_B_PORT" >&2
+    exit 2
+  fi
+fi
 
 RESP_COMMAND="${ROOT}/tests/redis/harness/resp_command.tcl"
 TCLSH="${TCLSH:-}"
@@ -65,9 +75,35 @@ wait_for_port() {
       exec 3>&-
       return 0
     fi
-    sleep 0.1
+    sleep 0.05
   done
   echo "timed out waiting for ${label} on port ${port}" >&2
+  return 1
+}
+
+wait_for_listening_port() {
+  local pid="$1"
+  local bind_port="$2"
+  local label="$3"
+  if [[ "${bind_port}" != "0" ]]; then
+    wait_for_port "${bind_port}" "${label}"
+    printf '%s\n' "${bind_port}"
+    return 0
+  fi
+  for _ in $(seq 1 100); do
+    if ! kill -0 "${pid}" 2>/dev/null; then
+      echo "${label} exited before opening a listening port" >&2
+      return 1
+    fi
+    local found=""
+    found="$(lsof -nP -a -p "${pid}" -iTCP@"${HOST}" -sTCP:LISTEN -Fn 2>/dev/null | sed -n 's/^n.*://p' | head -n 1 || true)"
+    if [[ -n "${found}" ]]; then
+      printf '%s\n' "${found}"
+      return 0
+    fi
+    sleep 0.05
+  done
+  echo "timed out waiting for ${label} to open a listening port" >&2
   return 1
 }
 
@@ -117,10 +153,10 @@ cli_replica_a() { redis_command "${REPLICA_A_PORT}" "$@"; }
 cli_replica_b() { redis_command "${REPLICA_B_PORT}" "$@"; }
 
 # Launch master
-"${SERVER}" "${MASTER_PORT}" 1 64 >"${MASTER_LOG}" 2>&1 &
+"${SERVER}" "${MASTER_BIND_PORT}" 1 64 >"${MASTER_LOG}" 2>&1 &
 MASTER_PID=$!
 
-wait_for_port "${MASTER_PORT}" "master"
+MASTER_PORT="$(wait_for_listening_port "${MASTER_PID}" "${MASTER_BIND_PORT}" "master")"
 
 # A failed listener must stop its maintenance thread before freeing the engine.
 for _ in $(seq 1 5); do
@@ -130,7 +166,7 @@ for _ in $(seq 1 5); do
 done
 
 # Launch replicas (with --replica-reads to allow GET-style verification)
-"${SERVER}" "${REPLICA_A_PORT}" 1 64 \
+"${SERVER}" "${REPLICA_A_BIND_PORT}" 1 64 \
   --replica \
   "--master=${HOST}:${MASTER_PORT}" \
   --replica-id=replica-a \
@@ -138,7 +174,7 @@ done
   >"${REPLICA_A_LOG}" 2>&1 &
 REPLICA_A_PID=$!
 
-"${SERVER}" "${REPLICA_B_PORT}" 1 64 \
+"${SERVER}" "${REPLICA_B_BIND_PORT}" 1 64 \
   --replica \
   "--master=${HOST}:${MASTER_PORT}" \
   --replica-id=replica-b \
@@ -146,8 +182,8 @@ REPLICA_A_PID=$!
   >"${REPLICA_B_LOG}" 2>&1 &
 REPLICA_B_PID=$!
 
-wait_for_port "${REPLICA_A_PORT}" "replica-a"
-wait_for_port "${REPLICA_B_PORT}" "replica-b"
+REPLICA_A_PORT="$(wait_for_listening_port "${REPLICA_A_PID}" "${REPLICA_A_BIND_PORT}" "replica-a")"
+REPLICA_B_PORT="$(wait_for_listening_port "${REPLICA_B_PID}" "${REPLICA_B_BIND_PORT}" "replica-b")"
 
 # Issue ~25 writes against the master.
 expect "master SET k1"   "OK" "$(cli_master SET k1 v1)"
@@ -270,11 +306,11 @@ expect_contains "replica-b write rejection" "READONLY" "${readonly_out_b}"
 kill "${REPLICA_B_PID}"
 wait "${REPLICA_B_PID}" 2>/dev/null || true
 REPLICA_B_PID=""
-"${SERVER}" "${REPLICA_B_PORT}" 1 64 \
+"${SERVER}" "${REPLICA_B_BIND_PORT}" 1 64 \
   --replica "--master=${HOST}:${MASTER_PORT}" --replica-id=replica-b \
   >>"${REPLICA_B_LOG}" 2>&1 &
 REPLICA_B_PID=$!
-wait_for_port "${REPLICA_B_PORT}" "replica-b without reads"
+REPLICA_B_PORT="$(wait_for_listening_port "${REPLICA_B_PID}" "${REPLICA_B_BIND_PORT}" "replica-b without reads")"
 expect_contains "replica-b reads disabled" "replica reads are disabled" \
   "$(cli_replica_b GET k1 2>&1 || true)"
 

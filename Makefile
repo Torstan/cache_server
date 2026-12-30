@@ -1,9 +1,19 @@
-.PHONY: all init update update-jemalloc update-libco update-cpp_util clean status help configure build format lint test test-fast test-linux test-redis build-asan test-asan build-ubsan test-ubsan build-tsan test-tsan build-integer test-integer build-debug-stl test-debug-stl build-trap test-trap test-sanitizers spec-proof spec-chaos spec-chaos-asan spec-chaos-tsan spec-fuzz spec-genmc spec-diff-redis install-hooks
+.PHONY: all init update update-jemalloc update-libco update-cpp_util clean status help configure build format lint test test-fast test-linux test-redis build-asan test-asan build-ubsan test-ubsan build-asan-ubsan test-asan-ubsan build-tsan test-tsan build-integer test-integer build-debug-stl test-debug-stl build-trap test-trap test-sanitizers spec-proof spec-chaos spec-chaos-asan spec-chaos-asan-ubsan spec-chaos-tsan build-fuzz spec-fuzz spec-genmc spec-diff-redis install-hooks
 
 ASAN_OPTIONS ?= halt_on_error=1:abort_on_error=0:detect_stack_use_after_return=0
 ASAN_PURE_OPTIONS ?= halt_on_error=1:abort_on_error=0:detect_stack_use_after_return=1
 UBSAN_OPTIONS ?= print_stacktrace=1:halt_on_error=1
 TSAN_OPTIONS ?= halt_on_error=1:abort_on_error=0
+
+BUILD_JOBS ?= $(shell sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)
+CTEST_JOBS ?= $(BUILD_JOBS)
+CMAKE_GEN := $(shell command -v ninja >/dev/null 2>&1 && echo -G Ninja)
+
+define ensure_cmake
+	@if [ ! -f "$(1)/CMakeCache.txt" ]; then \
+		cmake $(CMAKE_GEN) -S . -B "$(1)" $(2); \
+	fi
+endef
 
 all: build
 
@@ -28,10 +38,11 @@ update-cpp_util:
 	git submodule update --remote thirdparty/cpp_util
 
 configure:
-	cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+	cmake $(if $(wildcard build/CMakeCache.txt),,$(CMAKE_GEN)) -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 
-build: configure
-	cmake --build build -j
+build:
+	$(call ensure_cmake,build,-DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON)
+	cmake --build build -j $(BUILD_JOBS)
 
 format:
 	bash scripts/lint.sh format
@@ -40,75 +51,69 @@ lint: build
 	bash scripts/lint.sh all build
 
 test-fast: build
-	cd build && ctest --output-on-failure
+	cd build && ctest --output-on-failure -j $(CTEST_JOBS)
 	bash scripts/lint.sh all build
 
 test-linux:
 	bash scripts/test_linux_docker.sh
 
 test:
-	$(MAKE) test-fast
-	$(MAKE) test-debug-stl
-	$(MAKE) test-trap
-	$(MAKE) spec-proof
-	$(MAKE) spec-genmc
-	$(MAKE) spec-chaos
-	$(MAKE) test-sanitizers
-	$(MAKE) spec-chaos-asan
-	$(MAKE) spec-chaos-tsan
-	$(MAKE) spec-fuzz
-	@if [ "$$(uname -s)" != "Linux" ]; then \
-		$(MAKE) test-linux; \
-	fi
+	python3 -B scripts/run_test_gate.py --mode=host
 
 test-redis: build
 	bash tests/redis/run_local_unit_tests.sh
 
 build-asan:
-	cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCACHE_SERVER_SANITIZER=asan
-	cmake --build build-asan -j
+	$(call ensure_cmake,build-asan,-DCMAKE_BUILD_TYPE=RelWithDebInfo -DCACHE_SERVER_SANITIZER=asan)
+	cmake --build build-asan -j $(BUILD_JOBS) --target all repl_expire_chaos_test
 
 test-asan: build-asan
-	cd build-asan && ASAN_OPTIONS="$(ASAN_OPTIONS)" ctest --output-on-failure
+	cd build-asan && ASAN_OPTIONS="$(ASAN_OPTIONS)" ctest --output-on-failure -j $(CTEST_JOBS)
 
 build-ubsan:
-	cmake -S . -B build-ubsan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCACHE_SERVER_SANITIZER=ubsan
-	cmake --build build-ubsan -j
+	$(call ensure_cmake,build-ubsan,-DCMAKE_BUILD_TYPE=RelWithDebInfo -DCACHE_SERVER_SANITIZER=ubsan)
+	cmake --build build-ubsan -j $(BUILD_JOBS)
 
 test-ubsan: build-ubsan
-	cd build-ubsan && UBSAN_OPTIONS="$(UBSAN_OPTIONS)" ctest --output-on-failure
+	cd build-ubsan && UBSAN_OPTIONS="$(UBSAN_OPTIONS)" ctest --output-on-failure -j $(CTEST_JOBS)
+
+build-asan-ubsan:
+	$(call ensure_cmake,build-asan-ubsan,-DCMAKE_BUILD_TYPE=RelWithDebInfo -DCACHE_SERVER_SANITIZER=asan_ubsan)
+	cmake --build build-asan-ubsan -j $(BUILD_JOBS) --target all repl_expire_chaos_test
+
+test-asan-ubsan: build-asan-ubsan
+	cd build-asan-ubsan && ASAN_OPTIONS="$(ASAN_OPTIONS)" UBSAN_OPTIONS="$(UBSAN_OPTIONS)" ctest --output-on-failure -j $(CTEST_JOBS)
 
 build-tsan:
-	cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCACHE_SERVER_SANITIZER=tsan
-	cmake --build build-tsan -j
+	$(call ensure_cmake,build-tsan,-DCMAKE_BUILD_TYPE=RelWithDebInfo -DCACHE_SERVER_SANITIZER=tsan)
+	cmake --build build-tsan -j $(BUILD_JOBS) --target all repl_expire_chaos_test
 
 test-tsan: build-tsan
-	cd build-tsan && TSAN_OPTIONS="$(TSAN_OPTIONS)" ctest --output-on-failure
+	cd build-tsan && TSAN_OPTIONS="$(TSAN_OPTIONS)" ctest --output-on-failure -j $(CTEST_JOBS)
 
 build-integer:
-	cmake -S . -B build-integer -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCACHE_SERVER_SANITIZER=integer
-	cmake --build build-integer -j
+	$(call ensure_cmake,build-integer,-DCMAKE_BUILD_TYPE=RelWithDebInfo -DCACHE_SERVER_SANITIZER=integer)
+	cmake --build build-integer -j $(BUILD_JOBS)
 
 test-integer: build-integer
-	cd build-integer && UBSAN_OPTIONS="$(UBSAN_OPTIONS)" ctest --output-on-failure
+	cd build-integer && UBSAN_OPTIONS="$(UBSAN_OPTIONS)" ctest --output-on-failure -j $(CTEST_JOBS)
 
 build-debug-stl:
-	cmake -S . -B build-debug-stl -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCACHE_SERVER_DEBUG_STL=ON
-	cmake --build build-debug-stl -j --target cache_tests
+	$(call ensure_cmake,build-debug-stl,-DCMAKE_BUILD_TYPE=RelWithDebInfo -DCACHE_SERVER_DEBUG_STL=ON)
+	cmake --build build-debug-stl -j $(BUILD_JOBS) --target cache_tests
 
 test-debug-stl: build-debug-stl
 	./build-debug-stl/cache_tests
 
 build-trap:
-	cmake -S . -B build-trap -DCMAKE_BUILD_TYPE=Release -DCACHE_SERVER_HARDEN=ON -DCACHE_SERVER_TRAP_UB=ON
-	cmake --build build-trap -j
+	$(call ensure_cmake,build-trap,-DCMAKE_BUILD_TYPE=Release -DCACHE_SERVER_HARDEN=ON -DCACHE_SERVER_TRAP_UB=ON)
+	cmake --build build-trap -j $(BUILD_JOBS)
 
 test-trap: build-trap
-	cd build-trap && ctest --output-on-failure
+	cd build-trap && ctest --output-on-failure -j $(CTEST_JOBS)
 
 test-sanitizers:
-	$(MAKE) test-asan
-	$(MAKE) test-ubsan
+	$(MAKE) test-asan-ubsan
 	$(MAKE) test-tsan
 	@if $(CXX) --version 2>&1 | grep -qi clang; then \
 		$(MAKE) test-integer; \
@@ -120,49 +125,80 @@ FUZZ_CXX ?= $(shell if [ -x /opt/homebrew/opt/llvm/bin/clang++ ]; then echo /opt
 FUZZ_LDFLAGS ?= $(shell if [ "$(FUZZ_CXX)" = "/opt/homebrew/opt/llvm/bin/clang++" ] && [ -d /opt/homebrew/opt/llvm/lib/c++ ]; then echo "-L/opt/homebrew/opt/llvm/lib/c++ -Wl,-rpath,/opt/homebrew/opt/llvm/lib/c++"; fi)
 FUZZ_TIME ?= 20
 FUZZ_SRCS := $(filter-out src/repl/replication_link.cpp,$(sort $(wildcard src/cache/*.cpp src/command/*.cpp src/common/*.cpp src/protocol/*.cpp src/repl/*.cpp)))
+FUZZ_BUILD_DIR := build-fuzz
+FUZZ_BIN := $(FUZZ_BUILD_DIR)/cache_server_fuzz
+FUZZ_ALL_SRCS := tests/formal/fuzz_public_contracts.cpp $(FUZZ_SRCS)
+FUZZ_OBJS := $(patsubst %.cpp,$(FUZZ_BUILD_DIR)/obj/%.o,$(FUZZ_ALL_SRCS))
+FUZZ_DEPS := $(FUZZ_OBJS:.o=.d)
+FUZZ_CXXFLAGS := -std=c++20 -O1 -g -fno-omit-frame-pointer \
+	-fsanitize=fuzzer,address,undefined,integer -fno-sanitize-recover=all \
+	-fsanitize-ignorelist=scripts/sanitizer_integer_ignorelist.txt \
+	-Isrc -Itests -isystem thirdparty/cpp_util/redis/include \
+	-isystem thirdparty/cpp_util/immutable_container/include \
+	-isystem thirdparty/cpp_util/conn_util/include
+
+$(FUZZ_BUILD_DIR)/obj/%.o: %.cpp scripts/sanitizer_integer_ignorelist.txt
+	@mkdir -p $(dir $@)
+	$(FUZZ_CXX) $(FUZZ_CXXFLAGS) -MMD -MP -MF $(@:.o=.d) -c $< -o $@
+
+$(FUZZ_BIN): $(FUZZ_OBJS)
+	@mkdir -p $(dir $@)
+	$(FUZZ_CXX) $(FUZZ_CXXFLAGS) $(FUZZ_OBJS) $(FUZZ_LDFLAGS) -pthread -o $@
+
+-include $(FUZZ_DEPS)
+
+build-fuzz:
+	$(MAKE) -j $(BUILD_JOBS) $(FUZZ_BIN)
 
 spec-proof:
 	cd spec/lean && lean ReplSpec.lean
 
-spec-chaos: configure
-	cmake --build build -j --target repl_expire_chaos_test
+spec-chaos:
+	$(call ensure_cmake,build,-DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON)
+	cmake --build build -j $(BUILD_JOBS) --target repl_expire_chaos_test
 	./build/repl_expire_chaos_test
 
-spec-chaos-asan:
-	cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCACHE_SERVER_SANITIZER=asan
-	cmake --build build-asan -j --target repl_expire_chaos_test
+spec-chaos-asan: build-asan
 	ASAN_OPTIONS="$(ASAN_PURE_OPTIONS)" ./build-asan/repl_expire_chaos_test
 
-spec-chaos-tsan:
-	cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCACHE_SERVER_SANITIZER=tsan
-	cmake --build build-tsan -j --target repl_expire_chaos_test
+spec-chaos-asan-ubsan: build-asan-ubsan
+	ASAN_OPTIONS="$(ASAN_PURE_OPTIONS)" UBSAN_OPTIONS="$(UBSAN_OPTIONS)" ./build-asan-ubsan/repl_expire_chaos_test
+
+spec-chaos-tsan: build-tsan
 	TSAN_OPTIONS="$(TSAN_OPTIONS)" ./build-tsan/repl_expire_chaos_test
 
-spec-fuzz:
-	$(FUZZ_CXX) -std=c++20 -O1 -g -fno-omit-frame-pointer \
-		-fsanitize=fuzzer,address,undefined,integer -fno-sanitize-recover=all \
-		-fsanitize-ignorelist=scripts/sanitizer_integer_ignorelist.txt \
-		-Isrc -Itests -isystem thirdparty/cpp_util/redis/include \
-		-isystem thirdparty/cpp_util/immutable_container/include \
-		-isystem thirdparty/cpp_util/conn_util/include \
-		tests/formal/fuzz_public_contracts.cpp $(FUZZ_SRCS) \
-		$(FUZZ_LDFLAGS) -pthread -o /tmp/cache_server_fuzz
+spec-fuzz: build-fuzz
 	ASAN_OPTIONS="$(ASAN_PURE_OPTIONS)" UBSAN_OPTIONS="$(UBSAN_OPTIONS)" \
-		/tmp/cache_server_fuzz -max_total_time=$(FUZZ_TIME) -print_final_stats=1
-	rm -f /tmp/cache_server_fuzz
+		$(FUZZ_BIN) -max_total_time=$(FUZZ_TIME) -print_final_stats=1
 
 REDIS_DIFF_IMAGE ?= redis:7.0-alpine
 REDIS_DIFF_STEPS ?= 3000
 
 spec-genmc:
-	docker run --rm --platform linux/amd64 -v "$(CURDIR):/repo" genmc/genmc \
-		genmc --rc11 --disable-estimation /repo/tests/formal/genmc_ebr_slot_test.c
-	docker run --rm --platform linux/amd64 -v "$(CURDIR):/repo" genmc/genmc \
-		genmc --arm8 --disable-estimation /repo/tests/formal/genmc_ebr_slot_test.c
-	docker run --rm --platform linux/amd64 -v "$(CURDIR):/repo" genmc/genmc \
-		genmc --rc11 --disable-estimation /repo/tests/formal/genmc_ebr_ring_test.c
-	docker run --rm --platform linux/amd64 -v "$(CURDIR):/repo" genmc/genmc \
-		genmc --arm8 --disable-estimation /repo/tests/formal/genmc_ebr_ring_test.c
+	@bash -euo pipefail -c '\
+		pids=(); labels=(); logs=(); \
+		tmp=$$(mktemp -d "$${TMPDIR:-/tmp}/cache_server_genmc.XXXXXX"); \
+		trap "rm -rf \"$$tmp\"" EXIT; \
+		run_one() { \
+			local label="$$1" model="$$2" file="$$3"; \
+			local log="$$tmp/$$label.log"; \
+			docker run --rm --platform linux/amd64 -v "$(CURDIR):/repo:ro" genmc/genmc \
+				genmc "$$model" --disable-estimation "/repo/$$file" >"$$log" 2>&1 & \
+			pids+=($$!); labels+=("$$label"); logs+=("$$log"); \
+		}; \
+		run_one slot-rc11 --rc11 tests/formal/genmc_ebr_slot_test.c; \
+		run_one slot-arm8 --arm8 tests/formal/genmc_ebr_slot_test.c; \
+		run_one ring-rc11 --rc11 tests/formal/genmc_ebr_ring_test.c; \
+		run_one ring-arm8 --arm8 tests/formal/genmc_ebr_ring_test.c; \
+		rc=0; \
+		for i in "$${!pids[@]}"; do \
+			if ! wait "$${pids[$$i]}"; then \
+				echo "=== FAIL [spec-genmc: $${labels[$$i]}] ===" >&2; \
+				cat "$${logs[$$i]}" >&2; \
+				rc=1; \
+			fi; \
+		done; \
+		exit $$rc'
 
 spec-diff-redis: build
 	python3 -B tests/formal/diff_redis.py --server ./build/cache_server \
@@ -175,7 +211,7 @@ install-hooks:
 
 clean:
 	@echo "Removing build directories..."
-	rm -rf build build-asan build-ubsan build-asan-ubsan build-tsan build-integer build-debug-stl build-trap
+	rm -rf build build-asan build-ubsan build-asan-ubsan build-tsan build-integer build-debug-stl build-trap build-fuzz
 
 status:
 	@echo "Submodule status:"
@@ -188,9 +224,10 @@ help:
 	@echo "  make build"
 	@echo "  make format"
 	@echo "  make lint"
-	@echo "  make test            (mandatory full pre-commit gate)"
-	@echo "  make test-fast       (Release Hardened CTest + lint)"
-	@echo "  make test-linux      (Ubuntu 24.04 Docker full Linux gate)"
+	@echo "  make test              (mandatory full pre-commit gate, staged parallel)"
+	@echo "  make test-fast         (Release Hardened CTest + lint)"
+	@echo "  make test-linux        (Ubuntu 24.04 Docker full Linux gate)"
+	@echo "  make test-asan-ubsan"
 	@echo "  make test-asan"
 	@echo "  make test-ubsan"
 	@echo "  make test-tsan"
@@ -201,6 +238,7 @@ help:
 	@echo "  make test-redis"
 	@echo "  make spec-proof"
 	@echo "  make spec-chaos"
+	@echo "  make spec-chaos-asan-ubsan"
 	@echo "  make spec-chaos-asan"
 	@echo "  make spec-chaos-tsan"
 	@echo "  make spec-fuzz"

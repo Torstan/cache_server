@@ -165,6 +165,19 @@ if(UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND
 endif()
 add_subdirectory(thirdparty/libco)
 
+foreach(_libco_unused
+        colib_shared
+        example_cond
+        example_echocli
+        example_echosvr
+        example_poll
+        example_setenv
+        example_thread)
+  if(TARGET ${_libco_unused})
+    set_target_properties(${_libco_unused} PROPERTIES EXCLUDE_FROM_ALL TRUE)
+  endif()
+endforeach()
+
 if(UNIX AND NOT APPLE AND
    CACHE_SERVER_SANITIZER MATCHES "^(asan|asan_ubsan|ubsan|tsan)$" AND
    TARGET test_runtime_boundaries)
@@ -267,7 +280,11 @@ find_program(BASH_EXECUTABLE bash)
 if(NOT BASH_EXECUTABLE)
   message(FATAL_ERROR "bash is required to run shell integration tests")
 endif()
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/lint_self_test.sh")
+set(_cache_is_base_build FALSE)
+if(CACHE_SERVER_SANITIZER STREQUAL "none" AND NOT CACHE_SERVER_TRAP_UB AND NOT CACHE_SERVER_DEBUG_STL)
+  set(_cache_is_base_build TRUE)
+endif()
+if(_cache_is_base_build AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/lint_self_test.sh")
   add_test(NAME lint_self_test
            COMMAND "${BASH_EXECUTABLE}"
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/lint_self_test.sh")
@@ -288,8 +305,10 @@ if(TARGET cache_server AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/replication
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/replication_integration_test.sh"
                    "$<TARGET_FILE:cache_server>")
 endif()
-add_test(NAME compare_cache_servers_test
-         COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/compare_cache_servers_test.py")
+if(_cache_is_base_build)
+  add_test(NAME compare_cache_servers_test
+           COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/compare_cache_servers_test.py")
+endif()
 
 if(CACHE_SERVER_SANITIZER STREQUAL "asan" OR CACHE_SERVER_SANITIZER STREQUAL "asan_ubsan")
   # Pure C++ unit tests do not perform libco assembly stack switches and keep UAR detection enabled.

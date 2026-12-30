@@ -71,7 +71,14 @@ fi
 
 echo "[test-linux] Running Linux Ubuntu 24.04 Clang verification in ${IMAGE_TAG} (volume=${VOLUME_NAME})..." >&2
 
-docker run --rm \
+CONTAINER_NAME="cache-server-linux-$$-$(date +%s)"
+cleanup_container() {
+  docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+}
+trap cleanup_container EXIT INT TERM
+
+docker run --rm --init \
+  --name "${CONTAINER_NAME}" \
   ${PLATFORM_ARGS[@]+"${PLATFORM_ARGS[@]}"} \
   --cap-add=SYS_PTRACE \
   --security-opt seccomp=unconfined \
@@ -81,6 +88,9 @@ docker run --rm \
   -e CXX=clang++ \
   -e FUZZ_CXX=clang++ \
   -e FUZZ_TIME="${FUZZ_TIME_VAL}" \
+  -e TEST_SERIAL="${TEST_SERIAL:-0}" \
+  -e LINUX_PARALLEL_JOBS="${LINUX_PARALLEL_JOBS:-}" \
+  -e LINT_NO_CACHE="${LINT_NO_CACHE:-0}" \
   "${IMAGE_TAG}" \
   bash -euo pipefail -c '
     mkdir -p /work
@@ -92,12 +102,7 @@ docker run --rm \
       --exclude="/work/" \
       /src/ /work/
     cd /work
-    make test-fast
-    make test-debug-stl
-    make test-trap
-    make spec-chaos
-    make test-sanitizers
-    make spec-chaos-asan
-    make spec-chaos-tsan
-    make spec-fuzz
-  '
+    python3 -B scripts/run_test_gate.py --mode=linux
+  ' &
+DOCKER_PID=$!
+wait "${DOCKER_PID}"
