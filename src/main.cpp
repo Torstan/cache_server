@@ -35,6 +35,10 @@ int main(int argc, char** argv) {
   signal(SIGPIPE, SIG_IGN);
 
   net::ServerConfig config;
+  std::string master_host = "127.0.0.1";
+  std::uint16_t master_port = 0;
+  std::string replica_id;
+  std::size_t binlog_budget_bytes = 64 * 1024 * 1024;
   if (argc >= 2) {
     config.port = static_cast<std::uint16_t>(ParseCliInt(argv[1]));
   }
@@ -55,15 +59,15 @@ int main(int argc, char** argv) {
       std::string value(arg.substr(9));
       conn_util::Endpoint endpoint;
       if (conn_util::Endpoint::parse(value, &endpoint)) {
-        config.master_host = endpoint.host();
-        config.master_port = endpoint.port();
+        master_host = endpoint.host();
+        master_port = endpoint.port();
       }
     } else if (arg.rfind("--binlog-budget=", 0) == 0) {
       std::int64_t bytes = 0;
       if (!common::ParseInt64(arg.substr(16), &bytes) || bytes < 0) return 2;
-      config.binlog_budget_bytes = static_cast<std::size_t>(bytes);
+      binlog_budget_bytes = static_cast<std::size_t>(bytes);
     } else if (arg.rfind("--replica-id=", 0) == 0) {
-      config.replica_id = std::string(arg.substr(13));
+      replica_id = std::string(arg.substr(13));
     } else if (arg == "--pin-cores") {
       config.pin_cores = true;
     } else if (arg.rfind("--busy-poll-us=", 0) == 0) {
@@ -73,8 +77,7 @@ int main(int argc, char** argv) {
     }
   }
 
-  if (config.replica_id.empty())
-    config.replica_id = config.host + ":" + std::to_string(config.port);
+  if (replica_id.empty()) replica_id = config.host + ":" + std::to_string(config.port);
   cache::CacheEngine engine;
   std::unique_ptr<repl::SlaveReplicator> slave;
   if (config.role == net::ServerRole::kReplica) {
@@ -85,7 +88,7 @@ int main(int argc, char** argv) {
   std::thread background;
   if (config.role == net::ServerRole::kMaster) {
     master = std::make_unique<repl::MasterReplicator>(&engine);
-    master->SetGlobalBinlogBudget(config.binlog_budget_bytes);
+    master->SetGlobalBinlogBudget(binlog_budget_bytes);
     background = std::thread([&engine, &stopping, master_ptr = master.get()]() {
       expire::ExpireSweeper sweeper(&engine, 1000);
       unsigned ticks = 0;
@@ -104,13 +107,14 @@ int main(int argc, char** argv) {
   }
 
   if (config.role == net::ServerRole::kReplica && slave != nullptr) {
-    background = std::thread([&config, &engine, &stopping, slave_ptr = slave.get()]() {
-      while (!stopping.load()) {
-        repl::PollReplicaOnce(config.master_host, config.master_port, config.replica_id, slave_ptr);
-        engine.TryReclaim();
-        sleep(1);
-      }
-    });
+    background = std::thread(
+        [&master_host, master_port, &replica_id, &engine, &stopping, slave_ptr = slave.get()]() {
+          while (!stopping.load()) {
+            repl::PollReplicaOnce(master_host, master_port, replica_id, slave_ptr);
+            engine.TryReclaim();
+            sleep(1);
+          }
+        });
   }
 
   net::Server server(config, &engine, slave.get(), master.get());

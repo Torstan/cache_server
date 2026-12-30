@@ -775,10 +775,6 @@ class IndexedZSet {
     if (next_members.Size() <= kIndexThreshold) {
       return MakeState(std::move(next_members), {});
     }
-    if (state_->by_score.Empty()) {
-      ScoreBTree built = BuildIndex(next_members);
-      return MakeState(std::move(next_members), std::move(built));
-    }
     ScoreBTree next_score = state_->by_score;
     for (auto it = first; it != last; ++it) {
       const double* prev = state_->members.FindAs(*it);

@@ -20,10 +20,6 @@ struct ServerConfig {
   int coroutine_count_per_worker = 1024;
   ServerRole role = ServerRole::kMaster;
   bool replica_reads = false;
-  std::string master_host = "127.0.0.1";
-  std::uint16_t master_port = 0;
-  std::string replica_id;
-  std::size_t binlog_budget_bytes = 64 * 1024 * 1024;
   int busy_poll_us = 0;
   bool pin_cores = false;
 };

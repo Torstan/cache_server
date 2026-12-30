@@ -200,14 +200,12 @@ class CacheEngine {
     SlotById(slot_id).ForEachLiveKeyType(now_us, std::forward<Visitor>(visitor));
   }
   template <typename Mutator, typename RecordBuilder>
-  WriteResult MutateKey(std::string_view key, Mutator&& mutator, RecordBuilder&& build_record,
-                        std::uint64_t now_us) {
+  bool MutateKey(std::string_view key, Mutator&& mutator, RecordBuilder&& build_record,
+                 std::uint64_t now_us) {
     return SlotForKey(key).MutateKey(key, std::forward<Mutator>(mutator),
                                      std::forward<RecordBuilder>(build_record), now_us);
   }
-  WriteResult Del(std::string_view key, std::uint64_t now_us) {
-    return SlotForKey(key).Del(key, now_us);
-  }
+  bool Del(std::string_view key, std::uint64_t now_us) { return SlotForKey(key).Del(key, now_us); }
   std::size_t DeleteExpiredInSlot(std::size_t slot_id, std::size_t max_keys, std::uint64_t now_us) {
     return SlotById(slot_id).DeleteExpired(max_keys, now_us);
   }

@@ -60,7 +60,7 @@ void ExecDel(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now
              std::string* out) {
   std::int64_t deleted = 0;
   for (std::size_t i = 1; i < args.size(); ++i) {
-    if (engine.Del(args[i], now_us).changed) ++deleted;
+    if (engine.Del(args[i], now_us)) ++deleted;
   }
   protocol::AppendIntegerFast(deleted, out);
 }

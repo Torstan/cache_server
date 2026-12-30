@@ -35,10 +35,9 @@ class MasterReplicator {
   void SetGlobalBinlogBudget(std::size_t bytes);
 
  private:
-  friend struct ReplicatorTestAccess;
-  std::string OnHelloUnlocked(const Frame& hello);
-  std::vector<Frame> BuildFrames(ReplicaSession& replica, std::size_t max_frames,
-                                 std::vector<std::pair<std::size_t, std::uint64_t>>* completed);
+  ReplicaSession* OnHelloUnlocked(const Frame& hello);
+  void BuildFrames(ReplicaSession& replica, std::size_t max_frames, std::vector<Frame>* frames,
+                   std::vector<std::pair<std::size_t, std::uint64_t>>* completed);
   ReplicaSession* FindReplica(const std::string& replica_id);
   std::string NewSessionId(const std::string& replica_id);
   bool HasBacklog(std::size_t slot_id, std::uint64_t seq) const;

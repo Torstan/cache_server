@@ -23,12 +23,6 @@ using immutable_container::ImtSet;
 using immutable_container::PackedString;
 using immutable_container::PackedStringLess;
 
-struct WriteResult {
-  bool changed = false;
-  bool created = false;
-  std::uint64_t seq = 0;
-};
-
 using HashCollectionPolicy = immutable_container::HashTriePolicy<128, 4096, 3, 32, 2048>;
 using SetCollectionPolicy = immutable_container::HashTriePolicy<128, 4096, 3, 32, 2048>;
 

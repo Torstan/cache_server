@@ -268,7 +268,7 @@ void EbrDomain::Retire(void* ptr, DeleterFn deleter) {
   if (ptr == nullptr || deleter == nullptr) return;
   ThreadSlot* slot = GetOrRegisterSlot();
   const std::uint64_t g = global_epoch_.load(std::memory_order_seq_cst);
-  if (slot == nullptr || slot->producer.ring == nullptr) {
+  if (slot == nullptr) {
     PushOrphan(ptr, deleter, g);
     RunReclaimPasses(1, false);
     return;

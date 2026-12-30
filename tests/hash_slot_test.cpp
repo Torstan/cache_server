@@ -59,14 +59,14 @@ CACHE_TEST(HashSlotPublishesWriteAndBinlogAtomically) {
   cache::BinlogRecord record;
   record.args = {"SET", "key", "value"};
 
-  cache::WriteResult result = slot.MutateKey(
+  const bool changed = slot.MutateKey(
       "key",
       [](const cache::RedisObject*) {
         return cache::MutationResult{true, cache::RedisObject::MakeString("value")};
       },
       [&]() { return std::move(record); }, now_us);
-  test::Require(result.changed, "SET changes slot");
-  test::Require(result.seq == 1, "first write seq is 1");
+  test::Require(changed, "SET changes slot");
+  test::Require(slot.PublishedSeq() == 1, "first write seq is 1");
 
   auto read = fixture.Get("key", now_us);
   test::Require(read.has_value(), "string key exists");
@@ -189,28 +189,34 @@ CACHE_TEST(HashSlotExposesRetainedLogStats) {
   test::Require(slot.RetainedLogBytes() == 0, "slot retained bytes reset");
 }
 
-CACHE_TEST(HashSlotSetOverwritingExpiredKeyReportsCreated) {
+CACHE_TEST(HashSlotSetOverwritingExpiredKeyTreatsExpiredAsMissing) {
   BoundSlotFixture fixture;
   cache::HashSlot& slot = fixture.slot;
   cache::BinlogRecord r1;
   r1.args = {"SET", "k", "v1"};
-  auto first = slot.MutateKey(
+  const bool first = slot.MutateKey(
       "k",
-      [](const cache::RedisObject*) {
+      [](const cache::RedisObject* existing) {
+        test::Require(existing == nullptr, "initial set sees no existing object");
         return cache::MutationResult{true, cache::RedisObject::MakeString("v1").WithDeadline(200)};
       },
       [&]() { return std::move(r1); }, 100);
-  test::Require(first.created, "initial set reports created");
+  test::Require(first && slot.PublishedSeq() == 1, "initial set commits");
 
   cache::BinlogRecord r2;
   r2.args = {"SET", "k", "v2"};
-  auto second = slot.MutateKey(
+  const bool second = slot.MutateKey(
       "k",
-      [](const cache::RedisObject*) {
+      [](const cache::RedisObject* existing) {
+        test::Require(existing == nullptr, "overwriting expired key sees no live object");
         return cache::MutationResult{true, cache::RedisObject::MakeString("v2")};
       },
       [&]() { return std::move(r2); }, 300);
-  test::Require(second.created, "overwriting expired key reports created");
+  test::Require(second && slot.PublishedSeq() == 2, "overwriting expired key commits");
+  const auto updated = fixture.Get("k", 300);
+  test::Require(
+      updated.has_value() && updated->DeadlineUs() == 0 && updated->StringValue()->View() == "v2",
+      "overwritten key has new value without stale deadline");
 }
 
 CACHE_TEST(BinlogBufferReleasesBackingMemoryWhenEmptied) {
@@ -690,7 +696,8 @@ CACHE_TEST(CompactSlotRootHandlesLifecyclePromotionAndSeqPreservation) {
   constexpr std::uint64_t t0 = 1'000'000;
 
   // Single string write stays compact.
-  slot.SetPlainString("k1", "value-larger-than-14-bytes", t0);
+  slot.SetPlainString("k1", "value-larger-than-14-bytes", t0,
+                      cache::compact_slot::FingerprintForKey("k1"));
   test::Require(slot.PublishedSeq() == 1, "first compact string write advances seq");
   test::RequireEqual(fixture.Get("k1", t0)->StringValue()->ToString(), "value-larger-than-14-bytes",
                      "first compact string write stores value");
@@ -705,17 +712,16 @@ CACHE_TEST(CompactSlotRootHandlesLifecyclePromotionAndSeqPreservation) {
   test::Require(slot.HasExpiringKeys(t0 + 2'000'000), "expiring at deadline");
 
   // Delete last key preserves published_seq via empty CompactSlotRoot.
-  auto d1 = slot.Del("k1", t0);
-  test::Require(d1.changed && d1.seq == 3, "delete removes key and increments seq");
+  test::Require(slot.Del("k1", t0), "delete removes key");
   test::Require(slot.PublishedSeq() == 3, "published_seq preserved after deleting last key");
   test::Require(fixture.root.load() != nullptr && fixture.root.load()->IsCompact(),
                 "empty slot with seq > 0 remains compact");
   test::Require(!fixture.Get("k1", t0).has_value(), "deleted key is gone");
 
   // Oversized string (> 4096 B) promotes cleanly to TreeSlotRoot without losing prior keys.
-  slot.SetPlainString("small", "tiny", t0);
+  slot.SetPlainString("small", "tiny", t0, cache::compact_slot::FingerprintForKey("small"));
   const std::string huge(5000, 'H');
-  slot.SetPlainString("huge", huge, t0);
+  slot.SetPlainString("huge", huge, t0, cache::compact_slot::FingerprintForKey("huge"));
   test::Require(!fixture.root.load()->IsCompact(), "oversized value promotes to TreeSlotRoot");
   test::RequireEqual(fixture.Get("small", t0)->StringValue()->ToString(), "tiny",
                      "existing key preserved on promotion");

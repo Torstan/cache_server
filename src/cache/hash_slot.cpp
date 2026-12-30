@@ -81,17 +81,16 @@ void HashSlot::RefreshMinDeadlineUnlocked() noexcept {
   min_deadline_us_.store(min_dl, std::memory_order_release);
 }
 
-std::uint64_t HashSlot::FinalizeCommitUnlocked(UniqueSlotRoot next_root, std::uint64_t next_seq,
-                                               std::uint64_t deadline_us) {
+void HashSlot::FinalizeCommitUnlocked(UniqueSlotRoot next_root, std::uint64_t next_seq,
+                                      std::uint64_t deadline_us) {
   RecordDeadlineUnlocked(deadline_us);
   slot_seq_ = next_seq;
   PublishRootUnlocked(next_root.release());
-  return next_seq;
 }
 
-std::uint64_t HashSlot::CommitRootUnlocked(UniqueSlotRoot next_root, std::uint64_t next_seq,
-                                           BinlogRecord record, std::uint64_t now_us,
-                                           std::uint64_t deadline_us) {
+void HashSlot::CommitRootUnlocked(UniqueSlotRoot next_root, std::uint64_t next_seq,
+                                  BinlogRecord record, std::uint64_t now_us,
+                                  std::uint64_t deadline_us) {
   if (log_writes_) {
     record.seq = next_seq;
     record.written_at_us = now_us;
@@ -99,19 +98,17 @@ std::uint64_t HashSlot::CommitRootUnlocked(UniqueSlotRoot next_root, std::uint64
     binlog_buffer_.Append(record);
     retained_log_bytes_.store(binlog_buffer_.RetainedBytes(), std::memory_order_release);
   }
-  return FinalizeCommitUnlocked(std::move(next_root), next_seq, deadline_us);
+  FinalizeCommitUnlocked(std::move(next_root), next_seq, deadline_us);
 }
 
-std::uint64_t HashSlot::CommitRootWithViewsUnlocked(UniqueSlotRoot next_root,
-                                                    std::uint64_t next_seq,
-                                                    const std::string_view* log_views,
-                                                    std::size_t argc, std::uint64_t now_us,
-                                                    std::uint64_t deadline_us) {
+void HashSlot::CommitRootWithViewsUnlocked(UniqueSlotRoot next_root, std::uint64_t next_seq,
+                                           const std::string_view* log_views, std::size_t argc,
+                                           std::uint64_t now_us, std::uint64_t deadline_us) {
   if (log_writes_) {
     binlog_buffer_.AppendViews(next_seq, now_us, deadline_us, log_views, argc);
     retained_log_bytes_.store(binlog_buffer_.RetainedBytes(), std::memory_order_release);
   }
-  return FinalizeCommitUnlocked(std::move(next_root), next_seq, deadline_us);
+  FinalizeCommitUnlocked(std::move(next_root), next_seq, deadline_us);
 }
 
 void HashSlot::SetPlainString(std::string_view key, std::string_view value, std::uint64_t now_us,
@@ -135,34 +132,33 @@ void HashSlot::SetPlainString(std::string_view key, std::string_view value, std:
   }
 
   const std::string_view views[3] = {"SET", key, value};
-  (void)CommitRootWithViewsUnlocked(std::move(next_root), next_seq, views, 3, now_us, 0);
+  CommitRootWithViewsUnlocked(std::move(next_root), next_seq, views, 3, now_us, 0);
 }
 
-WriteResult HashSlot::Del(std::string_view key, std::uint64_t now_us) {
+bool HashSlot::Del(std::string_view key, std::uint64_t now_us) {
   std::lock_guard<std::mutex> write_lock(write_mutex_);
   const SlotRoot* current = root_ptr_->load(std::memory_order_relaxed);
-  if (current == nullptr) return WriteResult{false, false, slot_seq_};
+  if (current == nullptr) return false;
 
   const std::uint64_t next_seq = slot_seq_ + 1;
   UniqueSlotRoot next_root;
   if (current->IsCompact()) {
     const std::uint8_t fp = compact_slot::FingerprintForKey(key);
     const std::size_t idx = compact_slot::FindLiveIndex(current, key, fp, now_us);
-    if (idx == compact_slot::kNotFoundIdx) return WriteResult{false, false, slot_seq_};
+    if (idx == compact_slot::kNotFoundIdx) return false;
     next_root.reset(compact_slot::EraseAt(current, next_seq, idx));
   } else {
     const auto* tree = static_cast<const TreeSlotRoot*>(current);
     const RedisObject* found = tree->map.FindAs(key);
-    if (found == nullptr || found->IsExpired(now_us)) return WriteResult{false, false, slot_seq_};
+    if (found == nullptr || found->IsExpired(now_us)) return false;
     auto erased = tree->map.EraseAs(key);
-    if (!erased) return WriteResult{false, false, slot_seq_};
+    if (!erased) return false;
     next_root.reset(new TreeSlotRoot(std::move(*erased), next_seq));
   }
 
   const std::string_view views[2] = {"DEL", key};
-  const std::uint64_t seq =
-      CommitRootWithViewsUnlocked(std::move(next_root), next_seq, views, 2, now_us, 0);
-  return WriteResult{true, false, seq};
+  CommitRootWithViewsUnlocked(std::move(next_root), next_seq, views, 2, now_us, 0);
+  return true;
 }
 
 std::size_t HashSlot::DeleteExpired(std::size_t max_keys, std::uint64_t now_us) {
@@ -233,19 +229,18 @@ std::size_t HashSlot::DeleteExpired(std::size_t max_keys, std::uint64_t now_us) 
 }
 
 bool HashSlot::Expire(std::string_view key, std::int64_t seconds, std::uint64_t now_us) {
-  if (seconds <= 0) return Del(key, now_us).changed;
+  if (seconds <= 0) return Del(key, now_us);
   const std::uint64_t deadline_us = SaturatingDeadlineUs(now_us, seconds);
   return MutateKey(
-             key,
-             [deadline_us](const RedisObject* live) -> MutationResult {
-               if (live == nullptr) return {false, std::nullopt};
-               return {true, live->WithDeadline(deadline_us)};
-             },
-             [key, seconds]() {
-               return BinlogRecord{0, {"EXPIRE", std::string(key), std::to_string(seconds)}, 0, 0};
-             },
-             now_us)
-      .changed;
+      key,
+      [deadline_us](const RedisObject* live) -> MutationResult {
+        if (live == nullptr) return {false, std::nullopt};
+        return {true, live->WithDeadline(deadline_us)};
+      },
+      [key, seconds]() {
+        return BinlogRecord{0, {"EXPIRE", std::string(key), std::to_string(seconds)}, 0, 0};
+      },
+      now_us);
 }
 
 SlotSnapshot HashSlot::Snapshot() const {

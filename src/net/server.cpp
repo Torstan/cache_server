@@ -241,13 +241,12 @@ class Worker {
  public:
   Worker(int worker_id, const ServerConfig* config, cache::CacheEngine* engine,
          const command::CommandDispatcher* dispatcher, repl::SlaveReplicator* slave_replicator,
-         repl::MasterReplicator* master_replicator, ReplicationWorker* repl_worker)
+         ReplicationWorker* repl_worker)
       : worker_id_(worker_id),
         config_(config),
         engine_(engine),
         dispatcher_(dispatcher),
         slave_replicator_(slave_replicator),
-        master_replicator_(master_replicator),
         repl_worker_(repl_worker) {}
 
   bool Valid() const { return fd_notifier_.valid(); }
@@ -334,7 +333,7 @@ class Worker {
   bool ProcessInput(Task* task, protocol::RespCodec* codec, std::vector<std::string_view>* args,
                     std::string* out, FdWatcher* watcher) {
     const bool is_replica = config_ != nullptr && config_->role == ServerRole::kReplica;
-    const bool repl_master = master_replicator_ && config_ && config_->role == ServerRole::kMaster;
+    const bool repl_master = repl_worker_ != nullptr;
     const protocol::RespCodec::AcceptFn accept = repl_master ? &AcceptMasterCommand : nullptr;
 
     if (!is_replica) {
@@ -403,7 +402,7 @@ class Worker {
       flush_ok_runs();
     } else {
       const std::uint64_t batch_now_us = common::NowMicros();
-      while (codec->NextCommandViews(args, accept)) {
+      while (codec->NextCommandViews(args)) {
         if (args->empty()) continue;
         if (slave_replicator_ != nullptr) {
           slave_replicator_->ExecuteReadViews(*args, batch_now_us, config_->replica_reads, out);
@@ -432,11 +431,9 @@ class Worker {
         continue;
       }
 
-      const bool repl_listener = config_ != nullptr && config_->role == ServerRole::kMaster &&
-                                 master_replicator_ != nullptr;
       protocol::RespCodec codec(
           64 * 1024 * 1024, 64 * 1024 * 1024,
-          repl_listener ? kReplicationMaxArrayElements : kClientMaxArrayElements);
+          repl_worker_ != nullptr ? kReplicationMaxArrayElements : kClientMaxArrayElements);
       FdWatcher watcher;
       bool wait_before_read = false;
       for (;;) {
@@ -546,7 +543,6 @@ class Worker {
   cache::CacheEngine* engine_;
   const command::CommandDispatcher* dispatcher_;
   repl::SlaveReplicator* slave_replicator_;
-  repl::MasterReplicator* master_replicator_;
   ReplicationWorker* repl_worker_;
   conn_util::FdNotifier fd_notifier_;
   std::stack<Task*> idle_tasks_;
@@ -632,7 +628,7 @@ int Server::Run() {
   workers.reserve(static_cast<std::size_t>(config_.worker_count));
   for (int i = 0; i < config_.worker_count; ++i) {
     auto worker = std::make_unique<Worker>(i, &config_, engine_, &dispatcher_, slave_replicator_,
-                                           master_replicator_, repl_worker.get());
+                                           repl_worker.get());
     if (!worker->Valid()) {
       fprintf(stderr, "failed to initialize worker notifier\n");
       ::close(listen_fd);

@@ -30,10 +30,7 @@ ReplicaSession* MasterReplicator::FindReplica(const std::string& replica_id) {
   return nullptr;
 }
 
-std::string MasterReplicator::OnHelloUnlocked(const Frame& hello) {
-  if (engine_ == nullptr || hello.subcmd != Subcmd::kHello) {
-    return "";
-  }
+ReplicaSession* MasterReplicator::OnHelloUnlocked(const Frame& hello) {
   ReplicaSession* replica = FindReplica(hello.replica_id);
   if (replica == nullptr) {
     ReplicaSession created;
@@ -63,7 +60,7 @@ std::string MasterReplicator::OnHelloUnlocked(const Frame& hello) {
       if (slot.sent_seq > published) slot.acked_seq = slot.sent_seq = 0;
     }
   }
-  return replica->session_id;
+  return replica;
 }
 
 bool MasterReplicator::HasBacklog(std::size_t slot_id, std::uint64_t seq) const {
@@ -89,24 +86,24 @@ Frame MasterReplicator::BuildSnapshotFrame(const ReplicaSession& replica,
   return Frame::Snapshot(replica.session_id, slot_id, snapshot.published_seq, std::move(payload));
 }
 
-std::vector<Frame> MasterReplicator::BuildFrames(
-    ReplicaSession& replica, std::size_t max_frames,
-    std::vector<std::pair<std::size_t, std::uint64_t>>* completed) {
-  std::vector<Frame> frames;
+void MasterReplicator::BuildFrames(ReplicaSession& replica, std::size_t max_frames,
+                                   std::vector<Frame>* frames,
+                                   std::vector<std::pair<std::size_t, std::uint64_t>>* completed) {
   const auto count = replica.slots.size();
   const auto start = replica.next_slot;
+  std::size_t data_frames = 0;
   std::size_t payload_bytes = 0;
   bool full = false;
   auto fits = [&](std::size_t bytes) {
-    return frames.empty() || (payload_bytes < kMaxBatchPayloadBytes &&
-                              bytes <= kMaxBatchPayloadBytes - payload_bytes);
+    return data_frames == 0 || (payload_bytes < kMaxBatchPayloadBytes &&
+                                bytes <= kMaxBatchPayloadBytes - payload_bytes);
   };
   for (std::size_t i = 0; i < count; ++i) {
     const auto slot_id = (start + i) % count;
     auto& state = replica.slots[slot_id];
     auto& slot = engine_->SlotById(slot_id);
     auto target = slot.PublishedSeq();
-    if (!full && frames.size() < max_frames) {
+    if (!full && data_frames < max_frames) {
       if (state.need_snapshot ||
           (state.sent_seq != target && !HasBacklog(slot_id, state.sent_seq + 1))) {
         auto frame = BuildSnapshotFrame(replica, slot_id);
@@ -119,12 +116,13 @@ std::vector<Frame> MasterReplicator::BuildFrames(
           // Use the version of the actual image, never a second live snapshot.
           target = state.sent_seq = frame.base_seq;
           state.need_snapshot = false;
-          frames.push_back(std::move(frame));
+          frames->push_back(std::move(frame));
+          ++data_frames;
         }
       } else if (state.sent_seq < target) {
-        auto logs = slot.CopyLogsAfter(state.sent_seq,
-                                       std::min<std::size_t>(128, max_frames - frames.size()),
-                                       kMaxBatchPayloadBytes - payload_bytes);
+        auto logs =
+            slot.CopyLogsAfter(state.sent_seq, std::min<std::size_t>(128, max_frames - data_frames),
+                               kMaxBatchPayloadBytes - payload_bytes);
         for (auto& log : logs) {
           if (log.seq > target) break;
           if (log.seq != state.sent_seq + 1) {
@@ -139,29 +137,30 @@ std::vector<Frame> MasterReplicator::BuildFrames(
           }
           payload_bytes += bytes;
           state.sent_seq = log.seq;
-          frames.push_back(Frame::Log(replica.session_id, slot_id, std::move(log)));
+          frames->push_back(Frame::Log(replica.session_id, slot_id, std::move(log)));
+          ++data_frames;
         }
       }
     }
-    if (!full && (frames.size() >= max_frames || payload_bytes >= kMaxBatchPayloadBytes)) {
+    if (!full && (data_frames >= max_frames || payload_bytes >= kMaxBatchPayloadBytes)) {
       replica.next_slot = (slot_id + 1) % count;
       full = true;
     }
-    if (completed && !state.need_snapshot) completed->emplace_back(slot_id, target);
+    if (!state.need_snapshot) completed->emplace_back(slot_id, target);
   }
-  return frames;
 }
 
 std::vector<Frame> MasterReplicator::Poll(const Frame& hello, std::size_t max_frames) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!engine_ || hello.subcmd != Subcmd::kHello || hello.proto_version != kProtocolVersion ||
-      hello.replica_id.empty())
+      hello.replica_id.empty()) {
     return {};
-  OnHelloUnlocked(hello);
-  auto& replica = *FindReplica(hello.replica_id);
+  }
+  ReplicaSession& replica = *OnHelloUnlocked(hello);
+  std::vector<Frame> frames;
+  frames.push_back(Frame::Begin(replica.session_id, replica.reset));
   std::vector<std::pair<std::size_t, std::uint64_t>> completed;
-  auto frames = BuildFrames(replica, max_frames, &completed);
-  frames.insert(frames.begin(), Frame::Begin(replica.session_id, replica.reset));
+  BuildFrames(replica, max_frames, &frames, &completed);
   frames.push_back(Frame::Done(replica.session_id, std::move(completed)));
   return frames;
 }

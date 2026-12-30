@@ -6,7 +6,6 @@
 #include "repl/master_replicator.h"
 #include "repl/repl_frame.h"
 #include "repl/slave_replicator.h"
-#include "replication_test_access.h"
 #include "resp_test_utils.h"
 #include "test_harness.h"
 
@@ -73,8 +72,9 @@ CACHE_TEST(DelayedReplicaReplayDoesNotRestartTtl) {
   repl::SlaveReplicator replica(&target);
   Run(dispatcher, source, {"SET", "ttl", "v", "EX", "1"});
   const auto slot = common::SlotForKey("ttl");
+  test::Require(replica.EnqueueFrame(repl::Frame::Begin("s", true)), "begin session");
   for (const auto& record : source.SlotById(slot).CopyLogsAfter(0, 10)) {
-    repl::ReplicatorTestAccess::ApplyLog(replica, slot, record, 3'000'000);
+    test::Require(replica.EnqueueFrame(repl::Frame::Log("s", slot, record)), "apply log");
   }
   test::Require(!test::GetObject(target, "ttl", 3'000'000),
                 "replica must not resurrect expired data");
@@ -95,14 +95,7 @@ CACHE_TEST(EmptyReplicationPollMakesSlotsReadable) {
   cache::CacheEngine source, target;
   repl::MasterReplicator master(&source);
   repl::SlaveReplicator replica(&target);
-  const auto slot = common::SlotForKey("empty-slot-key");
-  auto hello = repl::Frame::Hello("replica", repl::kProtocolVersion, "", {{slot, 0}});
-  auto session = repl::ReplicatorTestAccess::Hello(master, hello);
-  replica.EnqueueFrame(repl::Frame::Begin(session, true));
-  for (auto& frame : repl::ReplicatorTestAccess::Frames(master, "replica", 10)) {
-    replica.EnqueueFrame(frame);
-  }
-  replica.EnqueueFrame(repl::Frame::Done(session, {{slot, 0}}));
+  Poll(master, replica, 10);
   test::Require(
       ReadReplica(replica, {"GET", "empty-slot-key"}).type == test::ResponseType::kNullBulkString,
       "empty slots complete synchronization");

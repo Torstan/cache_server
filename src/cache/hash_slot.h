@@ -74,9 +74,6 @@ class alignas(64) HashSlot {
 
   void SetPlainString(std::string_view key, std::string_view value, std::uint64_t now_us,
                       std::uint8_t fp);
-  void SetPlainString(std::string_view key, std::string_view value, std::uint64_t now_us) {
-    SetPlainString(key, value, now_us, compact_slot::FingerprintForKey(key));
-  }
 
   // Visits every non-expired key and its object type without materializing an
   // ObjectMap for compact slots. Callback views are valid only during each call.
@@ -104,8 +101,8 @@ class alignas(64) HashSlot {
   }
 
   template <typename Mutator, typename RecordBuilder>
-  WriteResult MutateKey(std::string_view key, Mutator&& mutator, RecordBuilder&& build_record,
-                        std::uint64_t now_us) {
+  bool MutateKey(std::string_view key, Mutator&& mutator, RecordBuilder&& build_record,
+                 std::uint64_t now_us) {
     std::lock_guard<std::mutex> write_lock(write_mutex_);
     const SlotRoot* current = root_ptr_->load(std::memory_order_relaxed);
     const bool is_compact = current == nullptr || current->IsCompact();
@@ -134,14 +131,14 @@ class alignas(64) HashSlot {
 
     const bool had_existing = live != nullptr;
     MutationResult mutation = mutator(live);
-    if (!mutation.changed) return WriteResult{false, false, slot_seq_};
+    if (!mutation.changed) return false;
 
     const std::uint64_t next_seq = slot_seq_ + 1;
     const std::uint64_t deadline_us = mutation.object ? mutation.object->DeadlineUs() : 0;
     UniqueSlotRoot next_root;
     if (is_compact) {
       if (!mutation.object.has_value()) {
-        if (!had_existing) return WriteResult{false, false, slot_seq_};
+        if (!had_existing) return false;
         next_root.reset(compact_slot::EraseAt(current, next_seq, compact_idx));
       } else {
         if (const PackedString* str = mutation.object->StringValue(); str != nullptr) {
@@ -161,7 +158,7 @@ class alignas(64) HashSlot {
         next_map = tree->map.SetAs(key, std::move(*mutation.object));
       } else {
         auto erased = had_existing ? tree->map.EraseAs(key) : std::nullopt;
-        if (!erased) return WriteResult{false, false, slot_seq_};
+        if (!erased) return false;
         next_map = std::move(*erased);
       }
       next_root.reset(new TreeSlotRoot(std::move(next_map), next_seq));
@@ -171,9 +168,8 @@ class alignas(64) HashSlot {
     if (log_writes_) {
       record = mutation.record ? std::move(*mutation.record) : build_record();
     }
-    const std::uint64_t committed =
-        CommitRootUnlocked(std::move(next_root), next_seq, std::move(record), now_us, deadline_us);
-    return WriteResult{true, !had_existing && mutation.object.has_value(), committed};
+    CommitRootUnlocked(std::move(next_root), next_seq, std::move(record), now_us, deadline_us);
+    return true;
   }
 
   bool HasExpiringKeys(std::uint64_t now_us) const noexcept {
@@ -181,7 +177,7 @@ class alignas(64) HashSlot {
     return min_dl != 0 && now_us >= min_dl;
   }
 
-  WriteResult Del(std::string_view key, std::uint64_t now_us);
+  bool Del(std::string_view key, std::uint64_t now_us);
   std::size_t DeleteExpired(std::size_t max_keys, std::uint64_t now_us);
   bool Expire(std::string_view key, std::int64_t seconds, std::uint64_t now_us);
   SlotSnapshot Snapshot() const;
@@ -201,14 +197,13 @@ class alignas(64) HashSlot {
  private:
   EbrDomain& Domain() const noexcept { return *ebr_; }
   void PublishRootUnlocked(const SlotRoot* next_root);
-  std::uint64_t FinalizeCommitUnlocked(UniqueSlotRoot next_root, std::uint64_t next_seq,
-                                       std::uint64_t deadline_us);
-  std::uint64_t CommitRootUnlocked(UniqueSlotRoot next_root, std::uint64_t next_seq,
-                                   BinlogRecord record, std::uint64_t now_us,
-                                   std::uint64_t deadline_us);
-  std::uint64_t CommitRootWithViewsUnlocked(UniqueSlotRoot next_root, std::uint64_t next_seq,
-                                            const std::string_view* log_views, std::size_t argc,
-                                            std::uint64_t now_us, std::uint64_t deadline_us);
+  void FinalizeCommitUnlocked(UniqueSlotRoot next_root, std::uint64_t next_seq,
+                              std::uint64_t deadline_us);
+  void CommitRootUnlocked(UniqueSlotRoot next_root, std::uint64_t next_seq, BinlogRecord record,
+                          std::uint64_t now_us, std::uint64_t deadline_us);
+  void CommitRootWithViewsUnlocked(UniqueSlotRoot next_root, std::uint64_t next_seq,
+                                   const std::string_view* log_views, std::size_t argc,
+                                   std::uint64_t now_us, std::uint64_t deadline_us);
   void RecordDeadlineUnlocked(std::uint64_t deadline_us) noexcept;
   void RefreshMinDeadlineUnlocked() noexcept;
 
