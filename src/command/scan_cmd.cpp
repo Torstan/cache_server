@@ -1,3 +1,4 @@
+#include <array>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -96,10 +97,9 @@ void ExecuteScan(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t
 
   const std::size_t next_cursor = slot >= engine.SlotCount() ? 0 : slot;
   protocol::AppendArrayHeaderFast(2, out);
-  char cursor_buf[32];
-  protocol::AppendBulkStringFast(common::FormatInt64ToBuffer(static_cast<std::int64_t>(next_cursor),
-                                                             cursor_buf, sizeof(cursor_buf)),
-                                 out);
+  std::array<char, 32> cursor_buf;
+  protocol::AppendBulkStringFast(
+      common::FormatInt64ToBuffer(static_cast<std::int64_t>(next_cursor), cursor_buf), out);
   protocol::AppendArrayHeaderFast(keys.size(), out);
   for (const std::string& key : keys) {
     protocol::AppendBulkStringFast(key, out);

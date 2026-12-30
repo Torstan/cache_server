@@ -1,10 +1,12 @@
 #include "common/parse_utils.h"
 
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -47,6 +49,10 @@ CACHE_TEST(ParseRedisDoubleValid) {
   test::Require(common::ParseRedisDouble("inf", &v) && std::isinf(v) && v > 0, "inf");
   test::Require(common::ParseRedisDouble("+inf", &v) && std::isinf(v) && v > 0, "+inf");
   test::Require(common::ParseRedisDouble("-inf", &v) && std::isinf(v) && v < 0, "-inf");
+  test::Require(common::ParseRedisDouble("+3.14", &v) && std::abs(v - 3.14) < 0.001, "+3.14");
+  test::Require(common::ParseRedisDouble(".5", &v) && v == 0.5, ".5");
+  test::Require(common::ParseRedisDouble("0x1.8p1", &v) && v == 3.0, "hex float");
+  test::Require(common::ParseRedisDouble("-0x1.8p1", &v) && v == -3.0, "negative hex float");
 }
 
 CACHE_TEST(ParseRedisDoubleInvalid) {
@@ -57,26 +63,27 @@ CACHE_TEST(ParseRedisDoubleInvalid) {
   test::Require(!common::ParseRedisDouble("1e309", &v), "overflow");
   test::Require(!common::ParseRedisDouble("1e-400", &v), "underflow to zero");
   test::Require(!common::ParseRedisDouble(" 1.5", &v), "leading whitespace");
+  test::Require(!common::ParseRedisDouble("++1", &v), "double sign");
+  test::Require(!common::ParseRedisDouble("0xinf", &v), "hex inf");
+  test::Require(!common::ParseRedisDouble("0x", &v), "bare hex prefix");
   test::Require(!common::ParseRedisDouble(std::string_view("3.14\0x", 6), &v), "embedded nul");
 }
 
 CACHE_TEST(FormatToBufferHandlesEdgeValues) {
-  char buf[64];
-  test::RequireEqual(common::FormatInt64ToBuffer(0, buf, sizeof(buf)), "0", "int 0");
-  test::RequireEqual(common::FormatInt64ToBuffer(-1, buf, sizeof(buf)), "-1", "int -1");
-  test::RequireEqual(
-      common::FormatInt64ToBuffer(std::numeric_limits<std::int64_t>::min(), buf, sizeof(buf)),
-      "-9223372036854775808", "int min");
-  test::RequireEqual(
-      common::FormatInt64ToBuffer(std::numeric_limits<std::int64_t>::max(), buf, sizeof(buf)),
-      "9223372036854775807", "int max");
-  test::RequireEqual(common::FormatDoubleToBuffer(-0.0, buf, sizeof(buf)), "0", "double -0");
-  test::RequireEqual(
-      common::FormatDoubleToBuffer(std::numeric_limits<double>::infinity(), buf, sizeof(buf)),
-      "inf", "double +inf");
-  test::RequireEqual(
-      common::FormatDoubleToBuffer(-std::numeric_limits<double>::infinity(), buf, sizeof(buf)),
-      "-inf", "double -inf");
+  std::array<char, 64> buf{};
+  test::RequireEqual(common::FormatInt64ToBuffer(0, buf), "0", "int 0");
+  test::RequireEqual(common::FormatInt64ToBuffer(-1, buf), "-1", "int -1");
+  test::RequireEqual(common::FormatInt64ToBuffer(std::numeric_limits<std::int64_t>::min(), buf),
+                     "-9223372036854775808", "int min");
+  test::RequireEqual(common::FormatInt64ToBuffer(std::numeric_limits<std::int64_t>::max(), buf),
+                     "9223372036854775807", "int max");
+  test::RequireEqual(common::FormatUint64ToBuffer(std::numeric_limits<std::uint64_t>::max(), buf),
+                     "18446744073709551615", "uint max");
+  test::RequireEqual(common::FormatDoubleToBuffer(-0.0, buf), "0", "double -0");
+  test::RequireEqual(common::FormatDoubleToBuffer(std::numeric_limits<double>::infinity(), buf),
+                     "inf", "double +inf");
+  test::RequireEqual(common::FormatDoubleToBuffer(-std::numeric_limits<double>::infinity(), buf),
+                     "-inf", "double -inf");
 
   // Exact integers, fractions, scientific notation, and subnormals must match "%.17g".
   const double samples[] = {
@@ -111,7 +118,7 @@ CACHE_TEST(FormatToBufferHandlesEdgeValues) {
     char expected[64];
     const int n = std::snprintf(expected, sizeof(expected), "%.17g", v);
     test::Require(n > 0 && static_cast<std::size_t>(n) < sizeof(expected), "snprintf reference");
-    const std::string_view actual = common::FormatDoubleToBuffer(v, buf, sizeof(buf));
+    const std::string_view actual = common::FormatDoubleToBuffer(v, buf);
     test::RequireEqual(actual, std::string_view(expected, static_cast<std::size_t>(n)),
                        "FormatDoubleToBuffer matches %.17g");
     double parsed = 0.0;
@@ -119,11 +126,17 @@ CACHE_TEST(FormatToBufferHandlesEdgeValues) {
                   "FormatDoubleToBuffer round-trips losslessly");
   }
 
-  // Tight buffer fails safely with empty view.
-  char tiny[2];
-  test::Require(common::FormatDoubleToBuffer(12345.0, tiny, sizeof(tiny)).empty(),
+  // Empty and tight buffers fail safely with empty view.
+  test::Require(common::FormatInt64ToBuffer(42, std::span<char>{}).empty(),
+                "FormatInt64ToBuffer rejects empty span");
+  test::Require(common::FormatUint64ToBuffer(42, std::span<char>{}).empty(),
+                "FormatUint64ToBuffer rejects empty span");
+  test::Require(common::FormatDoubleToBuffer(1.25, std::span<char>{}).empty(),
+                "FormatDoubleToBuffer rejects empty span");
+  std::array<char, 2> tiny{};
+  test::Require(common::FormatDoubleToBuffer(12345.0, tiny).empty(),
                 "integer fast path rejects too-small buffer");
-  test::Require(common::FormatDoubleToBuffer(1.23456, tiny, sizeof(tiny)).empty(),
+  test::Require(common::FormatDoubleToBuffer(1.23456, tiny).empty(),
                 "float path rejects too-small buffer");
 }
 
@@ -133,17 +146,17 @@ CACHE_TEST(FormatDoubleToBufferConcurrentThreadsAreConsistent) {
   threads.reserve(4);
   for (int t = 0; t < 4; ++t) {
     threads.emplace_back([&, t]() {
-      char buf[64];
+      std::array<char, 64> buf{};
       for (int i = 0; i < 5000; ++i) {
         const double iv = static_cast<double>(i * 17 - 40000 + t);
-        const std::string_view is = common::FormatDoubleToBuffer(iv, buf, sizeof(buf));
+        const std::string_view is = common::FormatDoubleToBuffer(iv, buf);
         double back = 0.0;
         if (!common::ParseRedisDouble(is, &back) || back != iv) {
           failed.store(true, std::memory_order_relaxed);
           return;
         }
         const double fv = static_cast<double>(i) * 0.125 + 0.03125 + static_cast<double>(t) * 1e-4;
-        const std::string_view fs = common::FormatDoubleToBuffer(fv, buf, sizeof(buf));
+        const std::string_view fs = common::FormatDoubleToBuffer(fv, buf);
         if (!common::ParseRedisDouble(fs, &back) || back != fv) {
           failed.store(true, std::memory_order_relaxed);
           return;

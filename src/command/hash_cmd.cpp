@@ -1,3 +1,4 @@
+#include <array>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -180,8 +181,8 @@ void ExecHIncrBy(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t
           error = kOverflowError;
           return {false, std::nullopt};
         }
-        char buf[32];
-        const std::string_view encoded = common::FormatInt64ToBuffer(result, buf, sizeof(buf));
+        std::array<char, 32> buf;
+        const std::string_view encoded = common::FormatInt64ToBuffer(result, buf);
         return {true,
                 WithOptionalDeadline(
                     cache::RedisObject::MakeHash(current->SetView(args[2], encoded)), deadline_us)};

@@ -3,11 +3,11 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
-#include <vector>
 
 #include "cache/binlog.h"
 #include "cache/cache_engine.h"
@@ -24,7 +24,7 @@ inline constexpr const char* kSyntaxError = "ERR syntax error";
 inline constexpr const char* kIntegerError = "ERR value is not an integer or out of range";
 inline constexpr const char* kOverflowError = "ERR increment or decrement would overflow";
 
-inline cache::BinlogRecord MakeRecord(const std::vector<std::string_view>& args) {
+inline cache::BinlogRecord MakeRecord(std::span<const std::string_view> args) {
   cache::BinlogRecord record;
   if (args.empty()) return record;
   record.args.reserve(args.size());
@@ -51,7 +51,7 @@ void VisitTyped(cache::CacheEngine& engine, std::string_view key, std::uint64_t 
 }
 
 template <typename Getter>
-void CollectionSize(const std::vector<std::string_view>& args, cache::CacheEngine& engine,
+void CollectionSize(std::span<const std::string_view> args, cache::CacheEngine& engine,
                     std::uint64_t now_us, Getter getter, std::string* out) {
   VisitTyped(engine, args[1], now_us, getter, out, [out](const auto* col) {
     protocol::AppendIntegerFast(col ? static_cast<std::int64_t>(col->Size()) : 0, out);
@@ -59,7 +59,7 @@ void CollectionSize(const std::vector<std::string_view>& args, cache::CacheEngin
 }
 
 template <typename Getter>
-void CollectionContains(const std::vector<std::string_view>& args, cache::CacheEngine& engine,
+void CollectionContains(std::span<const std::string_view> args, cache::CacheEngine& engine,
                         std::uint64_t now_us, Getter getter, std::string* out) {
   VisitTyped(engine, args[1], now_us, getter, out, [&](const auto* col) {
     protocol::AppendIntegerFast(col && col->ContainsAs(args[2]) ? 1 : 0, out);
@@ -78,7 +78,7 @@ auto CurrentOrEmpty(const cache::RedisObject* existing, Getter getter, std::uint
 }
 
 template <typename Getter, typename Maker>
-void EraseCollectionMembers(const std::vector<std::string_view>& args, cache::CacheEngine& engine,
+void EraseCollectionMembers(std::span<const std::string_view> args, cache::CacheEngine& engine,
                             std::uint64_t now_us, Getter getter, Maker maker, std::string* out) {
   std::int64_t removed = 0;
   bool wrong_type = false;

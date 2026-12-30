@@ -267,7 +267,7 @@ int RunChaosTest(int argc, char** argv) {
     for (const auto& k : keys) batch_keys.emplace_back(k);
     while (!stop.load(std::memory_order_relaxed)) {
       const std::uint64_t now = common::NowMicros();
-      master_engine.GetBatchVisit(batch_keys.data(), batch_keys.size(), now,
+      master_engine.GetBatchVisit(batch_keys, now,
                                   [&](std::size_t, cache::StringLookupStatus, std::string_view) {
                                     read_ops.fetch_add(1, std::memory_order_relaxed);
                                   });

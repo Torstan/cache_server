@@ -193,8 +193,12 @@ target_include_directories(conn_util SYSTEM PUBLIC
 add_library(cache_core STATIC ${CACHE_CORE_SRCS})
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-  set_source_files_properties(src/repl/repl_frame.cpp PROPERTIES
-    COMPILE_OPTIONS "-Wunsafe-buffer-usage")
+  set_source_files_properties(
+    src/repl/repl_frame.cpp
+    src/cache/binlog.cpp
+    src/common/parse_utils.cpp
+    src/common/glob_match.cpp
+    PROPERTIES COMPILE_OPTIONS "-Wunsafe-buffer-usage")
 endif()
 
 target_include_directories(cache_core PUBLIC

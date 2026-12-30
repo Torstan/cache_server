@@ -83,19 +83,19 @@ static_assert(CommandsSorted(), "kCommands must be strictly sorted by upper_name
 
 const CommandSpec* FindCommand(std::string_view raw_name) {
   if (raw_name.size() > 32) return nullptr;
-  char buf[32];
+  std::array<char, 32> buf;
   for (std::size_t i = 0; i < raw_name.size(); ++i) {
     const unsigned char ch = static_cast<unsigned char>(raw_name[i]);
     buf[i] = ch >= 'a' && ch <= 'z' ? static_cast<char>(ch - 'a' + 'A') : static_cast<char>(ch);
   }
-  const std::string_view key(buf, raw_name.size());
+  const std::string_view key(buf.data(), raw_name.size());
   const auto it = std::lower_bound(
       kCommands.begin(), kCommands.end(), key,
       [](const CommandSpec& spec, std::string_view name) { return spec.upper_name < name; });
   return (it != kCommands.end() && it->upper_name == key) ? &*it : nullptr;
 }
 
-const CommandSpec* ResolveCommand(const std::vector<std::string_view>& args, bool read_only,
+const CommandSpec* ResolveCommand(std::span<const std::string_view> args, bool read_only,
                                   std::string* out) {
   if (args.empty()) {
     protocol::AppendErrorFast("ERR empty command", out);
@@ -127,7 +127,7 @@ bool CommandDispatcher::IsWriteCommand(std::string_view command) const {
   return spec != nullptr && spec->write_cmd;
 }
 
-void CommandDispatcher::ExecuteReadOnly(const std::vector<std::string_view>& args,
+void CommandDispatcher::ExecuteReadOnly(std::span<const std::string_view> args,
                                         cache::CacheEngine& engine, std::uint64_t now_us,
                                         const std::function<bool(std::size_t)>& can_read,
                                         std::string* out) const {
@@ -147,9 +147,8 @@ void CommandDispatcher::ExecuteReadOnly(const std::vector<std::string_view>& arg
   spec->handler(args, engine, now_us, out);
 }
 
-void CommandDispatcher::Execute(const std::vector<std::string_view>& args,
-                                cache::CacheEngine& engine, std::uint64_t now_us,
-                                std::string* out) const {
+void CommandDispatcher::Execute(std::span<const std::string_view> args, cache::CacheEngine& engine,
+                                std::uint64_t now_us, std::string* out) const {
   const CommandSpec* spec = ResolveCommand(args, false, out);
   if (spec == nullptr) return;
   spec->handler(args, engine, now_us, out);

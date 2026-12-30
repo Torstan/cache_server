@@ -1,4 +1,6 @@
+#include <array>
 #include <atomic>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -301,8 +303,8 @@ CACHE_TEST(BinlogBufferAppendViewsCompactsAndPreservesRecords) {
   std::size_t expected_bytes = 0;
   for (std::size_t i = 1; i <= kTotal; ++i) {
     const std::string val = "val-" + std::to_string(i);
-    const std::string_view views[3] = {"SET", "hotkey", val};
-    buffer.AppendViews(cache::BinlogRecordMeta{i, 1000 + i, i % 2 == 0 ? 5000 + i : 0}, views, 3);
+    const std::array<std::string_view, 3> views = {"SET", "hotkey", val};
+    buffer.AppendViews(cache::BinlogRecordMeta{i, 1000 + i, i % 2 == 0 ? 5000 + i : 0}, views);
     cache::BinlogRecord sample;
     sample.args = {"SET", "hotkey", val};
     expected_bytes += cache::EstimateBinlogRecordBytes(sample);
@@ -411,7 +413,7 @@ CACHE_TEST(SetPlainStringAndSingleKeyBatchVisitPreserveSemantics) {
 
   auto visit_one = [&](std::string_view key, std::uint64_t now_us, std::string* out) {
     cache::StringLookupStatus status = cache::StringLookupStatus::kNotFound;
-    engine.GetBatchVisit(&key, 1, now_us,
+    engine.GetBatchVisit(std::span<const std::string_view>(&key, 1), now_us,
                          [&](std::size_t, cache::StringLookupStatus st, std::string_view v) {
                            status = st;
                            if (st == cache::StringLookupStatus::kFound) out->assign(v);
@@ -558,9 +560,11 @@ CACHE_TEST(CacheEngineGetBatchVisitHandlesMixedStatusesAndLargeBatches) {
   constexpr std::uint64_t t0 = 1'000'000;
 
   // Empty batch is a no-op.
+  test::Require(engine.CountLiveKeys(std::span<const std::string_view>{}, t0) == 0,
+                "empty CountLiveKeys returns 0");
   bool empty_called = false;
   engine.GetBatchVisit(
-      nullptr, 0, t0,
+      std::span<const std::string_view>{}, t0,
       [&](std::size_t, cache::StringLookupStatus, std::string_view) { empty_called = true; });
   test::Require(!empty_called, "empty GetBatchVisit invokes no callbacks");
 
@@ -589,7 +593,7 @@ CACHE_TEST(CacheEngineGetBatchVisitHandlesMixedStatusesAndLargeBatches) {
 
   // Single-key fast path (count == 1).
   std::size_t single_calls = 0;
-  engine.GetBatchVisit(views.data(), 1, t0 + 2'000'000,
+  engine.GetBatchVisit(std::span<const std::string_view>(views).first(1), t0 + 2'000'000,
                        [&](std::size_t idx, cache::StringLookupStatus st, std::string_view val) {
                          ++single_calls;
                          test::Require(
@@ -600,7 +604,7 @@ CACHE_TEST(CacheEngineGetBatchVisitHandlesMixedStatusesAndLargeBatches) {
 
   // Full multi-chunk batch (> 32 keys).
   std::size_t seen = 0;
-  engine.GetBatchVisit(views.data(), views.size(), t0 + 2'000'000,
+  engine.GetBatchVisit(views, t0 + 2'000'000,
                        [&](std::size_t idx, cache::StringLookupStatus st, std::string_view val) {
                          test::Require(idx == seen, "GetBatchVisit preserves strict request order");
                          ++seen;
@@ -657,7 +661,7 @@ CACHE_TEST(CacheEngineConcurrentLockFreeReadsWritesAndSnapshots) {
 
   std::thread batch_reader([&]() {
     while (!done.load(std::memory_order_acquire)) {
-      engine.GetBatchVisit(key_views.data(), key_views.size(), t0,
+      engine.GetBatchVisit(key_views, t0,
                            [&](std::size_t, cache::StringLookupStatus st, std::string_view val) {
                              if (st != cache::StringLookupStatus::kFound || val.empty()) {
                                failed.store(true, std::memory_order_relaxed);

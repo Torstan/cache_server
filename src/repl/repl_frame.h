@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -41,6 +42,6 @@ struct Frame {
 void PackUintBulk(std::uint64_t value, std::string* out);
 std::string EncodeFrame(const Frame& frame);
 std::optional<Frame> DecodeFrame(std::string_view wire);
-std::optional<Frame> DecodeFrame(const std::vector<std::string_view>& args);
+std::optional<Frame> DecodeFrame(std::span<const std::string_view> args);
 
 }  // namespace repl

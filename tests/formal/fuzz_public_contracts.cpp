@@ -287,8 +287,7 @@ void FuzzBinlogAndReplica(const uint8_t* data, size_t size) {
       const uint64_t seq = next_seq++;
       const uint64_t written_at = 1000ULL + seq;
       const uint64_t deadline = (seq & 1U) ? (written_at + 5000ULL) : 0ULL;
-      buf.AppendViews(cache::BinlogRecordMeta{seq, written_at, deadline}, arg_views.data(),
-                      arg_views.size());
+      buf.AppendViews(cache::BinlogRecordMeta{seq, written_at, deadline}, arg_views);
       oracle.push_back(cache::BinlogRecord{seq, std::move(owned_args), written_at, deadline});
     } else if (op == 2 && pos < size) {
       const uint64_t ack_seq = (data[pos++] % (next_seq + 1));

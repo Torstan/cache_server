@@ -42,7 +42,7 @@ const char* TypeName(cache::RedisObjectType type) {
 
 void ExecExists(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
                 std::string* out) {
-  protocol::AppendIntegerFast(engine.CountLiveKeys(args.data() + 1, args.size() - 1, now_us), out);
+  protocol::AppendIntegerFast(engine.CountLiveKeys(args.subspan(1), now_us), out);
 }
 
 void ExecType(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,

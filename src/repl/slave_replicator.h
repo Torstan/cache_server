@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -18,7 +19,7 @@ class SlaveReplicator {
  public:
   explicit SlaveReplicator(cache::CacheEngine* engine);
   bool EnqueueFrame(const Frame& frame);
-  void ExecuteReadViews(const std::vector<std::string_view>& args, std::uint64_t now_us,
+  void ExecuteReadViews(std::span<const std::string_view> args, std::uint64_t now_us,
                         bool reads_enabled, std::string* out);
   std::string CurrentSessionId() const;
   std::vector<std::pair<std::size_t, std::uint64_t>> Positions() const;

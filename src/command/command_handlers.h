@@ -3,15 +3,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <span>
 #include <string>
 #include <string_view>
-#include <vector>
 
 #include "cache/cache_engine.h"
 
 namespace command {
 
-using CommandArgsView = const std::vector<std::string_view>&;
+using CommandArgsView = std::span<const std::string_view>;
 using CommandHandler = void (*)(CommandArgsView, cache::CacheEngine&, std::uint64_t, std::string*);
 
 // String commands

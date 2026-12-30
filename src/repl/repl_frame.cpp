@@ -23,14 +23,14 @@ void PackPositions(const std::vector<std::pair<std::size_t, std::uint64_t>>& slo
 
 bool ParseSlot(std::string_view text, std::size_t* out) {
   std::uint64_t slot = 0;
-  if (!common::ParseUint64(text, &slot) || slot > std::numeric_limits<std::size_t>::max()) {
+  if (!common::ParseUint64(text, &slot) || !std::in_range<std::size_t>(slot)) {
     return false;
   }
   *out = static_cast<std::size_t>(slot);
   return true;
 }
 
-bool ParsePositions(const std::vector<std::string_view>& args, std::size_t start,
+bool ParsePositions(std::span<const std::string_view> args, std::size_t start,
                     std::vector<std::pair<std::size_t, std::uint64_t>>* out) {
   std::uint64_t count = 0;
   if (start >= args.size() || !common::ParseUint64(args[start], &count) ||
@@ -53,7 +53,7 @@ bool ParsePositions(const std::vector<std::string_view>& args, std::size_t start
 
 void PackUintBulk(std::uint64_t value, std::string* out) {
   std::array<char, 32> buf{};
-  protocol::AppendBulkStringFast(common::FormatUint64ToBuffer(value, buf.data(), buf.size()), out);
+  protocol::AppendBulkStringFast(common::FormatUint64ToBuffer(value, buf), out);
 }
 
 Frame Frame::Hello(std::string replica_id, std::uint64_t proto_version,
@@ -150,7 +150,7 @@ std::string EncodeFrame(const Frame& frame) {
   return out;
 }
 
-std::optional<Frame> DecodeFrame(const std::vector<std::string_view>& args) {
+std::optional<Frame> DecodeFrame(std::span<const std::string_view> args) {
   if (args.size() < 3 || args[0] != "CACHE.REPL") return std::nullopt;
   Frame frame;
   if (args[1] == "HELLO") {

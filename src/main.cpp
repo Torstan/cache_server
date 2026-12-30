@@ -24,6 +24,13 @@
 
 namespace {
 
+bool StripPrefix(std::string_view text, std::string_view prefix, std::string_view* rest) noexcept {
+  if (!text.starts_with(prefix)) return false;
+  text.remove_prefix(prefix.size());
+  *rest = text;
+  return true;
+}
+
 bool ParseCliIntInRange(std::string_view text, std::int64_t min_val, std::int64_t max_val,
                         std::int64_t* out) noexcept {
   std::int64_t value = 0;
@@ -71,28 +78,29 @@ int main(int argc, char** argv) {
 
   for (int i = 4; i < argc; ++i) {
     std::string_view arg(argv[i]);
+    std::string_view rest;
     if (arg == "--replica") {
       config.role = net::ServerRole::kReplica;
     } else if (arg == "--replica-reads") {
       config.replica_reads = true;
-    } else if (arg.rfind("--master=", 0) == 0) {
-      std::string value(arg.substr(9));
+    } else if (StripPrefix(arg, "--master=", &rest)) {
+      std::string value(rest);
       conn_util::Endpoint endpoint;
       if (conn_util::Endpoint::parse(value, &endpoint)) {
         master_host = endpoint.host();
         master_port = endpoint.port();
       }
-    } else if (arg.rfind("--binlog-budget=", 0) == 0) {
+    } else if (StripPrefix(arg, "--binlog-budget=", &rest)) {
       std::int64_t bytes = 0;
-      if (!common::ParseInt64(arg.substr(16), &bytes) || bytes < 0) return 2;
+      if (!common::ParseInt64(rest, &bytes) || bytes < 0) return 2;
       binlog_budget_bytes = static_cast<std::size_t>(bytes);
-    } else if (arg.rfind("--replica-id=", 0) == 0) {
-      replica_id = std::string(arg.substr(13));
+    } else if (StripPrefix(arg, "--replica-id=", &rest)) {
+      replica_id = std::string(rest);
     } else if (arg == "--pin-cores") {
       config.pin_cores = true;
-    } else if (arg.rfind("--busy-poll-us=", 0) == 0) {
+    } else if (StripPrefix(arg, "--busy-poll-us=", &rest)) {
       std::int64_t us = 0;
-      if (!common::ParseInt64(arg.substr(15), &us) || us < 0 || us > 10'000) return 2;
+      if (!common::ParseInt64(rest, &us) || us < 0 || us > 10'000) return 2;
       config.busy_poll_us = static_cast<int>(us);
     }
   }

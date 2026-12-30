@@ -1,6 +1,7 @@
 #include "repl/snapshot_codec.h"
 
 #include <algorithm>
+#include <array>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -100,13 +101,13 @@ std::string EncodeSnapshotPayload(const cache::ObjectMap& map) {
         const auto* zset = object.ZSet();
         protocol::AppendBulkStringFast("zset", &out);
         PackUintBulk(zset->Size() * 2, &out);
-        char score_buf[64];
+        std::array<char, 64> score_buf;
         PackOrdered<cache::ZSetValue, std::pair<std::string_view, double>>(
             *zset, [](std::string_view m, double s) { return std::pair{m, s}; },
             [&](const auto& item) {
               protocol::AppendBulkStringFast(item.first, &out);
-              protocol::AppendBulkStringFast(
-                  common::FormatDoubleToBuffer(item.second, score_buf, sizeof(score_buf)), &out);
+              protocol::AppendBulkStringFast(common::FormatDoubleToBuffer(item.second, score_buf),
+                                             &out);
             });
         break;
       }

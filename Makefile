@@ -117,6 +117,7 @@ test-sanitizers:
 	fi
 
 FUZZ_CXX ?= $(shell if [ -x /opt/homebrew/opt/llvm/bin/clang++ ]; then echo /opt/homebrew/opt/llvm/bin/clang++; else echo clang++; fi)
+FUZZ_LDFLAGS ?= $(shell if [ "$(FUZZ_CXX)" = "/opt/homebrew/opt/llvm/bin/clang++" ] && [ -d /opt/homebrew/opt/llvm/lib/c++ ]; then echo "-L/opt/homebrew/opt/llvm/lib/c++ -Wl,-rpath,/opt/homebrew/opt/llvm/lib/c++"; fi)
 FUZZ_TIME ?= 20
 FUZZ_SRCS := $(filter-out src/repl/replication_link.cpp,$(sort $(wildcard src/cache/*.cpp src/command/*.cpp src/common/*.cpp src/protocol/*.cpp src/repl/*.cpp)))
 
@@ -145,7 +146,7 @@ spec-fuzz:
 		-isystem thirdparty/cpp_util/immutable_container/include \
 		-isystem thirdparty/cpp_util/conn_util/include \
 		tests/formal/fuzz_public_contracts.cpp $(FUZZ_SRCS) \
-		-pthread -o /tmp/cache_server_fuzz
+		$(FUZZ_LDFLAGS) -pthread -o /tmp/cache_server_fuzz
 	ASAN_OPTIONS="$(ASAN_PURE_OPTIONS)" UBSAN_OPTIONS="$(UBSAN_OPTIONS)" \
 		/tmp/cache_server_fuzz -max_total_time=$(FUZZ_TIME) -print_final_stats=1
 	rm -f /tmp/cache_server_fuzz

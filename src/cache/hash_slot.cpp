@@ -1,5 +1,6 @@
 #include "cache/hash_slot.h"
 
+#include <array>
 #include <limits>
 #include <memory>
 #include <string>
@@ -102,10 +103,12 @@ void HashSlot::CommitRootUnlocked(UniqueSlotRoot next_root, std::uint64_t next_s
 }
 
 void HashSlot::CommitRootWithViewsUnlocked(UniqueSlotRoot next_root, std::uint64_t next_seq,
-                                           const std::string_view* log_views, std::size_t argc,
+                                           std::span<const std::string_view> log_views,
                                            std::uint64_t now_us, std::uint64_t deadline_us) {
   if (log_writes_) {
-    binlog_buffer_.AppendViews(BinlogRecordMeta{next_seq, now_us, deadline_us}, log_views, argc);
+    binlog_buffer_.AppendViews(
+        BinlogRecordMeta{.seq = next_seq, .written_at_us = now_us, .deadline_us = deadline_us},
+        log_views);
     retained_log_bytes_.store(binlog_buffer_.RetainedBytes(), std::memory_order_release);
   }
   FinalizeCommitUnlocked(std::move(next_root), next_seq, deadline_us);
@@ -131,8 +134,8 @@ void HashSlot::SetPlainString(std::string_view key, std::string_view value, std:
     next_root.reset(new TreeSlotRoot(std::move(next_map), next_seq));
   }
 
-  const std::string_view views[3] = {"SET", key, value};
-  CommitRootWithViewsUnlocked(std::move(next_root), next_seq, views, 3, now_us, 0);
+  const std::array<std::string_view, 3> views = {"SET", key, value};
+  CommitRootWithViewsUnlocked(std::move(next_root), next_seq, views, now_us, 0);
 }
 
 bool HashSlot::Del(std::string_view key, std::uint64_t now_us) {
@@ -156,8 +159,8 @@ bool HashSlot::Del(std::string_view key, std::uint64_t now_us) {
     next_root.reset(new TreeSlotRoot(std::move(*erased), next_seq));
   }
 
-  const std::string_view views[2] = {"DEL", key};
-  CommitRootWithViewsUnlocked(std::move(next_root), next_seq, views, 2, now_us, 0);
+  const std::array<std::string_view, 2> views = {"DEL", key};
+  CommitRootWithViewsUnlocked(std::move(next_root), next_seq, views, now_us, 0);
   return true;
 }
 
@@ -217,8 +220,8 @@ std::size_t HashSlot::DeleteExpired(std::size_t max_keys, std::uint64_t now_us) 
       if (!erased) continue;
       next_root.reset(new TreeSlotRoot(std::move(*erased), next_seq));
     }
-    const std::string_view views[2] = {"DEL", key_view};
-    CommitRootWithViewsUnlocked(std::move(next_root), next_seq, views, 2, now_us, 0);
+    const std::array<std::string_view, 2> views = {"DEL", key_view};
+    CommitRootWithViewsUnlocked(std::move(next_root), next_seq, views, now_us, 0);
     ++deleted;
   }
   if (expired_keys.size() < max_keys) {

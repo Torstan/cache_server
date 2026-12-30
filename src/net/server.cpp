@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -22,6 +23,7 @@
 #include <sched.h>
 #endif
 #include <memory>
+#include <span>
 #include <stack>
 #include <string_view>
 #include <thread>
@@ -119,7 +121,7 @@ void ApplyWorkerThreadHints(int worker_id, bool pin_cores) noexcept {
 #endif
 }
 
-bool IsCacheReplCommand(const std::vector<std::string_view>& args) {
+bool IsCacheReplCommand(std::span<const std::string_view> args) {
   return !args.empty() && common::EqualsIgnoreCaseAscii(args[0], "CACHE.REPL");
 }
 
@@ -463,7 +465,7 @@ class Worker {
     if (!is_replica) {
       const std::uint64_t batch_now_us = common::NowMicros();
       std::size_t pending_ok_runs = 0;
-      std::string_view get_keys[kMaxFastGetBatch];
+      std::array<std::string_view, kMaxFastGetBatch> get_keys;
       std::size_t get_count = 0;
       auto flush_ok_runs = [&]() {
         if (pending_ok_runs > 0) {
@@ -474,7 +476,7 @@ class Worker {
       auto flush_gets = [&]() {
         if (get_count == 0) return;
         engine_->GetBatchVisit(
-            get_keys, get_count, batch_now_us,
+            std::span<const std::string_view>(get_keys).first(get_count), batch_now_us,
             [out](std::size_t, cache::StringLookupStatus st, std::string_view val) {
               if (st == cache::StringLookupStatus::kFound) {
                 protocol::AppendBulkStringFast(val, out);

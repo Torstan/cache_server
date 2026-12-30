@@ -115,7 +115,7 @@ bool SlaveReplicator::ApplySnapshot(const Frame& frame) {
   return true;
 }
 
-void SlaveReplicator::ExecuteReadViews(const std::vector<std::string_view>& args, std::uint64_t now,
+void SlaveReplicator::ExecuteReadViews(std::span<const std::string_view> args, std::uint64_t now,
                                        bool enabled, std::string* out) {
   common::SharedMutexReadLock lock(mutex_);
   if (!engine_) {
@@ -130,12 +130,11 @@ void SlaveReplicator::ExecuteReadViews(const std::vector<std::string_view>& args
     protocol::AppendErrorFast("READONLY replica reads are disabled", out);
     return;
   }
-  const SlotApplyState* slots_data = slots_.data();
-  const std::size_t slot_count = slots_.size();
+  const std::span<const SlotApplyState> slots_view(slots_);
   dispatcher_.ExecuteReadOnly(
       args, *engine_, now,
-      [slots_data, slot_count](std::size_t slot) {
-        return slot < slot_count && slots_data[slot].state == SlotState::kOnline;
+      [slots_view](std::size_t slot) {
+        return slot < slots_view.size() && slots_view[slot].state == SlotState::kOnline;
       },
       out);
 }

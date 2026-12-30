@@ -1,5 +1,6 @@
 #include "common/checked_int.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -14,6 +15,26 @@
 #include "test_harness.h"
 
 namespace {
+
+template <typename To, typename From>
+concept CanCheckedCast = requires(From v) { common::CheckedCast<To>(v); };
+
+template <typename T>
+concept CanCheckedAdd = requires(T a, T b) { common::CheckedAdd(a, b); };
+
+template <typename T>
+concept CanCheckedMul = requires(T a, T b) { common::CheckedMul(a, b); };
+
+static_assert(CanCheckedCast<std::uint32_t, std::size_t>);
+static_assert(!CanCheckedCast<bool, int>);
+static_assert(!CanCheckedCast<int, bool>);
+static_assert(!CanCheckedCast<int, double>);
+static_assert(CanCheckedAdd<std::size_t>);
+static_assert(!CanCheckedAdd<bool>);
+static_assert(!CanCheckedAdd<std::int64_t>);
+static_assert(CanCheckedMul<std::uint32_t>);
+static_assert(!CanCheckedMul<bool>);
+static_assert(!CanCheckedMul<int>);
 
 template <typename Fn>
 bool ThrowsOverflow(Fn&& fn) {
@@ -184,8 +205,8 @@ CACHE_TEST(ScoreBTreeInsertSplitEraseMergePreservesOrderAndCounts) {
 
 CACHE_TEST(BinlogBufferAppendViewsRoundTripsAfterCheckedGuards) {
   cache::BinlogBuffer buf;
-  const std::string_view args[3] = {"SET", "k", "value"};
-  buf.AppendViews(cache::BinlogRecordMeta{1, 1000, 2000}, args, 3);
+  const std::array<std::string_view, 3> args = {"SET", "k", "value"};
+  buf.AppendViews(cache::BinlogRecordMeta{1, 1000, 2000}, args);
   const auto records = buf.CopyAfter(0, 10);
   test::Require(records.size() == 1 && records[0].args.size() == 3 && records[0].args[2] == "value",
                 "binlog AppendViews round-trips cleanly");

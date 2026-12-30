@@ -203,7 +203,7 @@ class alignas(64) HashSlot {
                           std::uint64_t now_us, std::uint64_t deadline_us)
       CACHE_REQUIRES(write_mutex_);
   void CommitRootWithViewsUnlocked(UniqueSlotRoot next_root, std::uint64_t next_seq,
-                                   const std::string_view* log_views, std::size_t argc,
+                                   std::span<const std::string_view> log_views,
                                    std::uint64_t now_us, std::uint64_t deadline_us)
       CACHE_REQUIRES(write_mutex_);
   void RecordDeadlineUnlocked(std::uint64_t deadline_us) noexcept CACHE_REQUIRES(write_mutex_);

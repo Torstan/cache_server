@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -13,12 +14,12 @@ bool ParseInt64(std::string_view text, std::int64_t* out) noexcept;
 bool ParseUint64(std::string_view text, std::uint64_t* out) noexcept;
 bool ParseRedisDouble(std::string_view text, double* out);
 // Zero-allocation formatting into caller-owned stack buffer (recommended >= 32 B).
-std::string_view FormatInt64ToBuffer(std::int64_t value, char* buf CACHE_LIFETIMEBOUND,
-                                     std::size_t cap) noexcept;
-std::string_view FormatUint64ToBuffer(std::uint64_t value, char* buf CACHE_LIFETIMEBOUND,
-                                      std::size_t cap) noexcept;
-std::string_view FormatDoubleToBuffer(double value, char* buf CACHE_LIFETIMEBOUND,
-                                      std::size_t cap) noexcept;
+std::string_view FormatInt64ToBuffer(std::int64_t value,
+                                     std::span<char> buf CACHE_LIFETIMEBOUND) noexcept;
+std::string_view FormatUint64ToBuffer(std::uint64_t value,
+                                      std::span<char> buf CACHE_LIFETIMEBOUND) noexcept;
+std::string_view FormatDoubleToBuffer(double value,
+                                      std::span<char> buf CACHE_LIFETIMEBOUND) noexcept;
 std::string ToUpperAscii(std::string_view text);
 
 // Case-insensitive comparison of `text` against an uppercase ASCII literal.

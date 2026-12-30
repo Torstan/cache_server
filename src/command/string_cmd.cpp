@@ -1,3 +1,4 @@
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -105,8 +106,8 @@ void ExecIntegerMutation(CommandArgsView args, cache::CacheEngine& engine, std::
           error = kOverflowError;
           return {false, std::nullopt};
         }
-        char buf[32];
-        const std::string_view encoded = common::FormatInt64ToBuffer(next_value, buf, sizeof(buf));
+        std::array<char, 32> buf;
+        const std::string_view encoded = common::FormatInt64ToBuffer(next_value, buf);
         return {true, WithOptionalDeadline(cache::RedisObject::MakeString(encoded), deadline_us)};
       },
       [&]() { return MakeRecord(args); }, now_us);
@@ -194,9 +195,9 @@ void ExecGet(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now
 
 void ExecMGet(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
               std::string* out) {
-  const std::size_t count = args.size() - 1;
-  protocol::AppendArrayHeaderFast(count, out);
-  engine.GetBatchVisit(args.data() + 1, count, now_us,
+  const auto keys = args.subspan(1);
+  protocol::AppendArrayHeaderFast(keys.size(), out);
+  engine.GetBatchVisit(keys, now_us,
                        [out](std::size_t, cache::StringLookupStatus st, std::string_view val) {
                          if (st == cache::StringLookupStatus::kFound) {
                            protocol::AppendBulkStringFast(val, out);

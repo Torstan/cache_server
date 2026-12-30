@@ -1,9 +1,11 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -88,23 +90,22 @@ class CacheEngine {
   }
 
   // Single-guard existence check across multiple keys (used by EXISTS).
-  std::int64_t CountLiveKeys(const std::string_view* keys, std::size_t count,
-                             std::uint64_t now_us) const {
-    if (count == 0) return 0;
+  std::int64_t CountLiveKeys(std::span<const std::string_view> keys, std::uint64_t now_us) const {
+    if (keys.empty()) return 0;
     EbrGuard guard(ebr_);
     std::int64_t live = 0;
-    for (std::size_t i = 0; i < count; ++i) {
-      const std::uint64_t h = common::Fnva64(keys[i]);
+    for (std::string_view key : keys) {
+      const std::uint64_t h = common::Fnva64(key);
       const SlotRoot* root = hot_roots_[static_cast<std::size_t>(h % common::kSlotCount)].load(
           std::memory_order_acquire);
       if (root == nullptr) continue;
       if (root->IsCompact()) {
-        if (compact_slot::FindLiveIndex(root, keys[i], compact_slot::Fingerprint(h), now_us) !=
+        if (compact_slot::FindLiveIndex(root, key, compact_slot::Fingerprint(h), now_us) !=
             compact_slot::kNotFoundIdx) {
           ++live;
         }
       } else {
-        const RedisObject* found = static_cast<const TreeSlotRoot*>(root)->map.FindAs(keys[i]);
+        const RedisObject* found = static_cast<const TreeSlotRoot*>(root)->map.FindAs(key);
         if (found != nullptr && !found->IsExpired(now_us)) ++live;
       }
     }
@@ -115,8 +116,8 @@ class CacheEngine {
   // prefetches the L2-resident hot_roots_ array and SlotRoot headers across a
   // 32-key window to overlap memory latency before probing slots in order.
   template <typename Fn>
-  void GetBatchVisit(const std::string_view* keys, std::size_t count, std::uint64_t now_us,
-                     Fn&& fn) const {
+  void GetBatchVisit(std::span<const std::string_view> keys, std::uint64_t now_us, Fn&& fn) const {
+    const std::size_t count = keys.size();
     if (count == 0) return;
     EbrGuard guard(ebr_);
     if (count == 1) {
@@ -133,9 +134,9 @@ class CacheEngine {
     }
 
     constexpr std::size_t kChunk = 32;
-    std::size_t slot_ids[kChunk];
-    std::uint8_t fps[kChunk];
-    const SlotRoot* roots[kChunk];
+    std::array<std::size_t, kChunk> slot_ids;
+    std::array<std::uint8_t, kChunk> fps;
+    std::array<const SlotRoot*, kChunk> roots;
 
     for (std::size_t base = 0; base < count; base += kChunk) {
       const std::size_t n = std::min(kChunk, count - base);

@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -31,7 +32,7 @@ std::size_t EstimateBinlogRecordBytes(const BinlogRecord& record);
 class BinlogBuffer {
  public:
   void Append(const BinlogRecord& record);
-  void AppendViews(BinlogRecordMeta meta, const std::string_view* args, std::size_t argc);
+  void AppendViews(BinlogRecordMeta meta, std::span<const std::string_view> args);
 
   std::vector<BinlogRecord> CopyAfter(
       std::uint64_t seq, std::size_t limit,
