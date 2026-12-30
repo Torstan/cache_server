@@ -1,4 +1,4 @@
-.PHONY: all init update update-jemalloc update-libco update-cpp_util clean status help configure build format lint test test-fast test-linux test-redis build-asan test-asan build-ubsan test-ubsan build-asan-ubsan test-asan-ubsan build-tsan test-tsan build-integer test-integer build-debug-stl test-debug-stl build-trap test-trap test-sanitizers spec-proof spec-chaos spec-chaos-asan spec-chaos-asan-ubsan spec-chaos-tsan build-fuzz spec-fuzz spec-genmc spec-diff-redis install-hooks
+.PHONY: all init update update-jemalloc update-libco update-cpp_util clean status help configure build format lint test test-fast test-linux test-redis build-asan test-asan build-ubsan test-ubsan build-asan-ubsan test-asan-ubsan build-tsan test-tsan build-integer test-integer build-debug-stl test-debug-stl build-trap test-trap test-sanitizers build-cov coverage spec-proof spec-chaos spec-chaos-asan spec-chaos-asan-ubsan spec-chaos-tsan build-fuzz spec-fuzz spec-genmc spec-diff-redis install-hooks
 
 ASAN_OPTIONS ?= halt_on_error=1:abort_on_error=0:detect_stack_use_after_return=0
 ASAN_PURE_OPTIONS ?= halt_on_error=1:abort_on_error=0:detect_stack_use_after_return=1
@@ -112,6 +112,44 @@ build-trap:
 test-trap: build-trap
 	cd build-trap && ctest --output-on-failure -j $(CTEST_JOBS)
 
+build-cov:
+	$(call ensure_cmake,build-cov,-DCMAKE_BUILD_TYPE=RelWithDebInfo -DCACHE_SERVER_HARDEN=OFF -DCACHE_SERVER_COVERAGE=ON)
+	cmake --build build-cov -j $(BUILD_JOBS)
+
+coverage: build-cov
+	@bash -euo pipefail -c '\
+		CXX_DIR="$$(dirname "$$(sed -n "s/^CMAKE_CXX_COMPILER:FILEPATH=//p" build-cov/CMakeCache.txt | head -n 1)" 2>/dev/null || true)"; \
+		find_tool() { \
+			local name="$$1" env_val="$$2"; \
+			if [ -n "$$env_val" ] && [ -x "$$env_val" ]; then printf "%s\n" "$$env_val"; return 0; fi; \
+			for cand in \
+				"$${CXX_DIR:+$$CXX_DIR/$$name}" \
+				"$$(xcrun -f "$$name" 2>/dev/null || true)" \
+				"$$(command -v "$$name" 2>/dev/null || true)" \
+				"/opt/homebrew/opt/llvm/bin/$$name" \
+				"/usr/local/opt/llvm/bin/$$name"; do \
+				if [ -n "$$cand" ] && [ -x "$$cand" ]; then \
+					printf "%s\n" "$$cand"; return 0; \
+				fi; \
+			done; \
+			echo "Error: $$name not found." >&2; return 1; \
+		}; \
+		PROFDATA=$$(find_tool llvm-profdata "$${LLVM_PROFDATA:-}"); \
+		LLVM_COV=$$(find_tool llvm-cov "$${LLVM_COV:-}"); \
+		rm -rf build-cov/prof build-cov/merged.profdata build-cov/coverage.txt; \
+		mkdir -p build-cov/prof; \
+		(cd build-cov && LLVM_PROFILE_FILE="$(CURDIR)/build-cov/prof/%c%p-%m.profraw" \
+			ctest --output-on-failure -j $(CTEST_JOBS)); \
+		"$$PROFDATA" merge -sparse build-cov/prof/*.profraw -o build-cov/merged.profdata; \
+		BINS=(build-cov/cache_tests build-cov/cache_server build-cov/server_lifecycle_test); \
+		OBJ_ARGS=(); \
+		for b in "$${BINS[@]:1}"; do OBJ_ARGS+=(-object "$$b"); done; \
+		"$$LLVM_COV" report "$${BINS[0]}" "$${OBJ_ARGS[@]}" \
+			-instr-profile=build-cov/merged.profdata \
+			-ignore-filename-regex="(thirdparty/|tests/)" \
+			| tee build-cov/coverage.txt; \
+		echo "Saved coverage report to build-cov/coverage.txt"'
+
 test-sanitizers:
 	$(MAKE) test-asan-ubsan
 	$(MAKE) test-tsan
@@ -167,9 +205,15 @@ spec-chaos-asan-ubsan: build-asan-ubsan
 spec-chaos-tsan: build-tsan
 	TSAN_OPTIONS="$(TSAN_OPTIONS)" ./build-tsan/repl_expire_chaos_test
 
+FUZZ_CORPUS_DIR := tests/formal/fuzz_corpus
+
 spec-fuzz: build-fuzz
-	ASAN_OPTIONS="$(ASAN_PURE_OPTIONS)" UBSAN_OPTIONS="$(UBSAN_OPTIONS)" \
-		$(FUZZ_BIN) -max_total_time=$(FUZZ_TIME) -print_final_stats=1
+	@bash -euo pipefail -c '\
+		work=$$(mktemp -d "$${TMPDIR:-/tmp}/cache_server_fuzz_work.XXXXXX"); \
+		trap "rm -rf \"$$work\"" EXIT; \
+		ASAN_OPTIONS="$(ASAN_PURE_OPTIONS)" UBSAN_OPTIONS="$(UBSAN_OPTIONS)" \
+			$(FUZZ_BIN) -max_total_time=$(FUZZ_TIME) -print_final_stats=1 \
+			"$$work" "$(FUZZ_CORPUS_DIR)"'
 
 REDIS_DIFF_IMAGE ?= redis:7.0-alpine
 REDIS_DIFF_STEPS ?= 3000
@@ -211,7 +255,7 @@ install-hooks:
 
 clean:
 	@echo "Removing build directories..."
-	rm -rf build build-asan build-ubsan build-asan-ubsan build-tsan build-integer build-debug-stl build-trap build-fuzz
+	rm -rf build build-asan build-ubsan build-asan-ubsan build-tsan build-integer build-debug-stl build-trap build-fuzz build-cov
 
 status:
 	@echo "Submodule status:"
@@ -235,6 +279,7 @@ help:
 	@echo "  make test-debug-stl"
 	@echo "  make test-trap"
 	@echo "  make test-sanitizers"
+	@echo "  make coverage          (Clang llvm-cov coverage snapshot in build-cov/)"
 	@echo "  make test-redis"
 	@echo "  make spec-proof"
 	@echo "  make spec-chaos"

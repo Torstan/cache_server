@@ -190,7 +190,11 @@ def build_host_tracks(ncpu: int, has_clang: bool) -> tuple[Track, list[Track], i
     phase2.append(Track("test-integer", [["MAKE", "test-integer"]], p2_env))
   phase2.extend([
       Track("test-debug-stl", [["MAKE", "test-debug-stl"]], p2_env),
-      Track("spec-chaos", [["MAKE", "spec-chaos"]], p2_env),
+      Track(
+          "spec-chaos+diff-redis",
+          [["MAKE", "spec-chaos"], ["MAKE", "spec-diff-redis"]],
+          p2_env,
+      ),
       Track("spec-proof", [["MAKE", "spec-proof"]]),
   ])
 

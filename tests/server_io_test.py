@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import pathlib
 import socket
+import struct
 import subprocess
 import sys
+import threading
 import time
 
 
@@ -80,6 +82,11 @@ class RespConn:
       trailer = self._read_exact(2)
       assert trailer == b"\r\n", f"bad bulk trailer: {trailer!r}"
       return ("$", payload)
+    if prefix == b"*":
+      count = int(body)
+      if count == -1:
+        return ("*", None)
+      return ("*", [self.read_reply() for _ in range(count)])
     raise AssertionError(f"unexpected RESP reply line: {line!r}")
 
   def execute(self, *args: bytes | str):
@@ -228,6 +235,154 @@ def test_cli_rejects_invalid_positional_args(server_bin: pathlib.Path) -> None:
     assert res.returncode == 2, f"expected rc=2 for args {args!r}, got {res.returncode}"
 
 
+def test_slow_client_backpressure_does_not_block_healthy_clients(port: int) -> None:
+  # Server runs 1 worker with 2 coroutines. Saturate the TCP send/recv buffers on
+  # one connection by pipelining large GET responses without reading, and confirm
+  # a second client on the same worker continues completing requests promptly.
+  big_payload = b"z" * (128 * 1024)
+  with RespConn(port) as setup:
+    assert setup.execute("SET", "bp:big", big_payload) == ("+", "OK")
+
+  slow = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+  try:
+    slow.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
+    slow.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16384)
+    slow.settimeout(0.5)
+    req_burst = pack_cmd("GET", "bp:big") * 48
+    sent = 0
+    while sent < len(req_burst):
+      try:
+        n = slow.send(req_burst[sent:])
+        if n <= 0:
+          break
+        sent += n
+      except (BlockingIOError, socket.timeout):
+        break
+
+    # Give the worker a brief moment to start filling the slow client's socket buffer.
+    time.sleep(0.05)
+
+    with RespConn(port, timeout=3.0) as healthy:
+      for i in range(20):
+        key = f"bp:ok:{i}"
+        val = f"val:{i}"
+        assert healthy.execute("SET", key, val) == ("+", "OK")
+        assert healthy.execute("GET", key) == ("$", val.encode("ascii"))
+  finally:
+    # Abruptly drop the stalled reader without draining its responses.
+    slow.close()
+
+  # Confirm the worker cleanly reclaimed the stalled connection's coroutine slot.
+  with RespConn(port, timeout=3.0) as after:
+    assert after.execute("GET", "bp:ok:19") == ("$", b"val:19")
+
+
+def test_multi_worker_concurrency_and_disconnects(server_bin: pathlib.Path) -> None:
+  port = pick_port()
+  proc = subprocess.Popen(
+      [str(server_bin), str(port), "4", "8", "--binlog-budget=0"],
+      stdout=subprocess.DEVNULL,
+      stderr=subprocess.PIPE,
+  )
+  try:
+    wait_for_port(port, proc)
+
+    healthy_threads = 12
+    iters_per_thread = 30
+    churn_threads = 4
+    errors: list[str] = []
+    err_lock = threading.Lock()
+    start_barrier = threading.Barrier(healthy_threads + churn_threads)
+
+    def record_error(msg: str) -> None:
+      with err_lock:
+        errors.append(msg)
+
+    def run_healthy(tid: int) -> None:
+      try:
+        start_barrier.wait(timeout=10.0)
+        with RespConn(port, timeout=10.0) as conn:
+          for i in range(iters_per_thread):
+            key = f"mw:{tid}:{i}"
+            val = f"v:{tid}:{i}".encode("ascii")
+            cnt_key = f"mw:cnt:{tid}"
+            batch = (
+                pack_cmd("SET", key, val)
+                + pack_cmd("GET", key)
+                + pack_cmd("INCRBY", cnt_key, "1")
+                + pack_cmd("MGET", key, "mw:missing")
+            )
+            conn.sock.sendall(batch)
+            r_set = conn.read_reply()
+            r_get = conn.read_reply()
+            r_incr = conn.read_reply()
+            r_mget = conn.read_reply()
+            if r_set != ("+", "OK"):
+              raise AssertionError(f"tid={tid} i={i} bad SET reply: {r_set!r}")
+            if r_get != ("$", val):
+              raise AssertionError(f"tid={tid} i={i} bad GET reply: {r_get!r}")
+            if r_incr != (":", i + 1):
+              raise AssertionError(f"tid={tid} i={i} bad INCRBY reply: {r_incr!r}")
+            if r_mget != ("*", [("$", val), ("$", None)]):
+              raise AssertionError(f"tid={tid} i={i} bad MGET reply: {r_mget!r}")
+      except Exception as exc:  # noqa: BLE001
+        record_error(f"healthy-{tid}: {exc!r}")
+
+    def run_churn(tid: int) -> None:
+      try:
+        start_barrier.wait(timeout=10.0)
+        for i in range(24):
+          s = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+          try:
+            if i % 2 == 0:
+              # Send truncated command and force RST via SO_LINGER(1, 0).
+              s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+              s.sendall(b"*3\r\n$3\r\nSET\r\n$4\r\npart")
+            else:
+              # Send full command and close immediately without reading reply.
+              s.sendall(pack_cmd("GET", f"mw:churn:{tid}:{i}"))
+          except OSError:
+            pass
+          finally:
+            s.close()
+      except Exception as exc:  # noqa: BLE001
+        record_error(f"churn-{tid}: {exc!r}")
+
+    threads: list[threading.Thread] = []
+    for tid in range(healthy_threads):
+      threads.append(threading.Thread(target=run_healthy, args=(tid,)))
+    for tid in range(churn_threads):
+      threads.append(threading.Thread(target=run_churn, args=(tid,)))
+    for t in threads:
+      t.start()
+    for t in threads:
+      t.join(timeout=30.0)
+      assert not t.is_alive(), "multi-worker client thread timed out"
+
+    assert not errors, f"multi-worker concurrency errors: {errors[:5]}"
+
+    with RespConn(port, timeout=5.0) as verify:
+      for tid in range(healthy_threads):
+        assert verify.execute("GET", f"mw:cnt:{tid}") == (
+            "$",
+            str(iters_per_thread).encode("ascii"),
+        )
+        last_i = iters_per_thread - 1
+        assert verify.execute("GET", f"mw:{tid}:{last_i}") == (
+            "$",
+            f"v:{tid}:{last_i}".encode("ascii"),
+        )
+  finally:
+    proc.terminate()
+    try:
+      proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+      proc.kill()
+      proc.wait(timeout=5)
+    if proc.stderr:
+      proc.stderr.close()
+
+
 def main() -> int:
   server_bin = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path("build/cache_server")
   if not server_bin.is_file():
@@ -249,8 +404,7 @@ def main() -> int:
     test_half_close_with_buffered_request(port)
     test_large_payload_exceeding_read_buffer(port)
     test_protocol_error_returns_error_and_reclaims_slot(port)
-    print("server_io_test PASSED")
-    return 0
+    test_slow_client_backpressure_does_not_block_healthy_clients(port)
   finally:
     proc.terminate()
     try:
@@ -260,6 +414,10 @@ def main() -> int:
       proc.wait(timeout=5)
     if proc.stderr:
       proc.stderr.close()
+
+  test_multi_worker_concurrency_and_disconnects(server_bin)
+  print("server_io_test PASSED")
+  return 0
 
 
 if __name__ == "__main__":

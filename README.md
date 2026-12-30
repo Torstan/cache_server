@@ -101,7 +101,7 @@ make test
 
 `make test` 通过 [`scripts/run_test_gate.py`](scripts/run_test_gate.py) 按**快失败分层并发**强制执行以下全部提交前检查（先跑阶段 1 `test-fast`，通过后并发执行阶段 2 全部本机与 Linux 轨道；任一阶段失败即中止其余任务并输出根因日志，不静默跳过；可传 `TEST_SERIAL=1` 退回串行模式）：
 
-1. **`make test-fast`**（阶段 1 快失败门禁）：以严格编译器告警（`-Werror`，Clang 额外启用 `-Wthread-safety`、`-Wdangling`、`-Wdangling-gsl`、`-Wshorten-64-to-32` 及 `repl_frame.cpp`·`binlog.cpp`·`parse_utils.cpp`·`glob_match.cpp` `-Wunsafe-buffer-usage`，隔离 `thirdparty/`）与默认生产加固（`CACHE_SERVER_HARDEN=ON`）构建项目并生成 `build/compile_commands.json`，通过并发 CTest（`ctest -j`）运行全部 14 项用例（C++ 单测、`server_lifecycle_test`、Lint 自测、Redis 兼容用例、网络 I/O 用例、复制集成用例、数据比对工具单测及已注册 libco 用例），随后运行 `scripts/lint.sh all build`（`.clang-format` 与带精确传递头文件内容哈希增量缓存的 `.clang-tidy`，含 `tests/formal/fuzz_public_contracts.cpp`；可传 `LINT_NO_CACHE=1` 强制全量重扫）。
+1. **`make test-fast`**（阶段 1 快失败门禁）：以严格编译器告警（`-Werror`，Clang 额外启用 `-Wthread-safety`、`-Wdangling`、`-Wdangling-gsl`、`-Wshorten-64-to-32` 及 `repl_frame.cpp`·`binlog.cpp`·`parse_utils.cpp`·`glob_match.cpp` `-Wunsafe-buffer-usage`，隔离 `thirdparty/`）与默认生产加固（`CACHE_SERVER_HARDEN=ON`）构建项目并生成 `build/compile_commands.json`，通过并发 CTest（`ctest -j`）运行全部 15 项用例（C++ 单测、`server_lifecycle_test`、Lint 自测、Redis 兼容用例、网络 I/O 与多 Worker/慢客户端回压用例、复制集成用例、黑盒复制故障与 `--binlog-budget=0` 快照同步用例、数据比对工具单测及已注册 libco 用例），随后运行 `scripts/lint.sh all build`（`.clang-format` 与带精确传递头文件内容哈希增量缓存的 `.clang-tidy`，含 `tests/formal/fuzz_public_contracts.cpp`；可传 `LINT_NO_CACHE=1` 强制全量重扫）。
 2. **`make test-debug-stl`**：Debug STL 模式（`build-debug-stl`，libc++ DEBUG / libstdc++ `_GLIBCXX_DEBUG`）运行 `cache_tests`。
 3. **`make test-trap`**：`Release` + `CACHE_SERVER_HARDEN=ON` + `CACHE_SERVER_TRAP_UB=ON`（`build-trap`）并发运行全量二进制 CTest（与构建无关的脚本自测仅在 `test-fast` 执行）。
 4. **`make spec-proof`**：单文件 Lean 4 校验 `CACHE.REPL` 复制协议不变量（`0 sorry`）。
@@ -110,8 +110,9 @@ make test
 7. **Sanitizer 全套（`make test-sanitizers` / 并发轨道）**：运行合并的 `test-asan-ubsan`（`build-asan-ubsan`，同时启用 ASan + UBSan，`cache_tests` 启用栈 UAR 检测）、`test-tsan`（`build-tsan`），以及 Clang 下的 `test-integer`（`build-integer`）。注：Linux 下仅第三方子模块测试 `thirdparty/libco` 的 `test_runtime_boundaries` 在 ASan/UBSan/TSan 中禁用，其余全部 `cache_server` 测试满血运行；仍保留独立 `make test-asan` / `make test-ubsan` / `make spec-chaos-asan` 供按需单跑与 CI 使用。
 8. **`make spec-chaos-asan-ubsan`**：ASan（含栈 UAR 检测）+ UBSan 混沌收敛检验。
 9. **`make spec-chaos-tsan`**：TSan 混沌收敛检验。
-10. **`make spec-fuzz`**：在持久化增量目录 `build-fuzz/` 并行编译并运行 LLVM libFuzzer + ASan/UBSan/Integer 黑盒契约模糊测试（默认 `FUZZ_TIME=20`，可覆写）。
-11. **`make test-linux`**（非 Linux 宿主机在阶段 2 与本机轨道并发触发）：通过 [`scripts/test_linux_docker.sh`](scripts/test_linux_docker.sh) 在本地 Ubuntu 24.04 Clang + libstdc++ Docker 容器中（只读挂载源码 + 持久化增量构建卷，不污染宿主机 `build*/`）以受控并发复跑 Linux 全套检查（`test-fast`、`test-debug-stl`、`test-trap`、`spec-chaos`、`test-asan-ubsan` + `spec-chaos-asan-ubsan`、`test-tsan` + `spec-chaos-tsan`、`test-integer`、`spec-fuzz`），验证 Linux 专有路径（`_FORTIFY_SOURCE=3`、`_GLIBCXX_ASSERTIONS`/`_GLIBCXX_DEBUG`、`SYS_membarrier`、`TCP_QUICKACK`）。可单独运行 `make test-linux`（支持 `LINUX_TEST_PLATFORM=linux/amd64` 测 x86_64、`LINUX_TEST_CLEAN=1` 清空容器构建卷）。
+10. **`make spec-fuzz`**：在持久化增量目录 `build-fuzz/` 并行编译并运行 LLVM libFuzzer + ASan/UBSan/Integer 黑盒契约模糊测试（加载只读版本化种子库 [`tests/formal/fuzz_corpus/`](tests/formal/fuzz_corpus/)，默认 `FUZZ_TIME=20`，可覆写）。
+11. **`make spec-diff-redis`**：以官方 Docker Redis（默认 `redis:7.0-alpine`）作为外部黑盒 Oracle，对边界探针、晋升集合与有状态随机命令流做全量 RESP2 差分校验（同样在 GitHub CI 中运行）。
+12. **`make test-linux`**（非 Linux 宿主机在阶段 2 与本机轨道并发触发）：通过 [`scripts/test_linux_docker.sh`](scripts/test_linux_docker.sh) 在本地 Ubuntu 24.04 Clang + libstdc++ Docker 容器中（只读挂载源码 + 持久化增量构建卷，不污染宿主机 `build*/`）以受控并发复跑 Linux 全套检查（`test-fast`、`test-debug-stl`、`test-trap`、`spec-chaos`、`test-asan-ubsan` + `spec-chaos-asan-ubsan`、`test-tsan` + `spec-chaos-tsan`、`test-integer`、`spec-fuzz`），验证 Linux 专有路径（`_FORTIFY_SOURCE=3`、`_GLIBCXX_ASSERTIONS`/`_GLIBCXX_DEBUG`、`SYS_membarrier`、`TCP_QUICKACK`）。可单独运行 `make test-linux`（支持 `LINUX_TEST_PLATFORM=linux/amd64` 测 x86_64、`LINUX_TEST_CLEAN=1` 清空容器构建卷）。
 
 安装仓库自带的 Git `pre-commit` 钩子（[`scripts/hooks/pre-commit`](scripts/hooks/pre-commit)，通过 `git config core.hooksPath scripts/hooks` 在每次 `git commit` 前自动运行 `make test`）：
 
@@ -122,7 +123,7 @@ make install-hooks
 开发编码期需要快速自测时，可运行轻量入口或单独格式化/静态检查（不替代提交前的 `make test`）：
 
 ```sh
-make test-fast  # 仅 Release Hardened 14 项 CTest + lint（数秒级）
+make test-fast  # 仅 Release Hardened 15 项 CTest + lint（数秒级）
 make format
 make lint
 ```
@@ -138,6 +139,7 @@ make test-integer     # 仅 Clang：-fsanitize=integer（含无符号回绕与�
 make test-debug-stl   # Debug STL 模式（libc++ DEBUG / libstdc++ _GLIBCXX_DEBUG）
 make test-trap        # Release + HARDEN + CACHE_SERVER_TRAP_UB=ON
 make test-sanitizers
+make coverage         # Clang llvm-cov 覆盖率快照（输出至 build-cov/coverage.txt）
 ```
 
 复制集成测试默认自动分配空闲临时端口（支持多套测试并发运行），如需固定端口，可通过 `CACHE_SERVER_MASTER_PORT`、`CACHE_SERVER_REPLICA_A_PORT` 和 `CACHE_SERVER_REPLICA_B_PORT` 显式指定。
@@ -158,7 +160,7 @@ python3 -B tests/compare_cache_servers_test.py
 
 ### 形式化协议证明与黑盒寻错检验
 
-除 `make spec-diff-redis`（外部 Redis 容器差分校验）外，下列形式化证明、混沌压测与模糊测试目标均已纳入提交前强制门禁 `make test`，也可按需单独执行：
+下列形式化证明、混沌压测、模糊测试与外部 Redis 差分目标均已纳入提交前强制门禁 `make test`，也可按需单独执行：
 
 ```sh
 make spec-proof       # 单文件 Lean 4.33.1 校验 CACHE.REPL 协议不变量（0 sorry，无 Lake 工程）

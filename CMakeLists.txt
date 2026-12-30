@@ -18,6 +18,7 @@ option(CACHE_SERVER_WERROR "Treat compiler warnings as errors on project targets
 option(CACHE_SERVER_HARDEN "Enable low-overhead production stdlib hardening and stack zero-init" ON)
 option(CACHE_SERVER_TRAP_UB "Enable deterministic traps on selected UB checks in Release builds" OFF)
 option(CACHE_SERVER_DEBUG_STL "Enable Debug STL checks (iterator invalidation and comparators)" OFF)
+option(CACHE_SERVER_COVERAGE "Enable Clang source-based code coverage" OFF)
 set(CACHE_SERVER_SANITIZER "none" CACHE STRING
   "Sanitizer mode: none, asan, ubsan, asan_ubsan, tsan, integer")
 set_property(CACHE CACHE_SERVER_SANITIZER PROPERTY STRINGS
@@ -81,6 +82,23 @@ if(NOT CACHE_SERVER_SANITIZER STREQUAL "none")
     add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:${san_flag}>)
   endforeach()
   add_link_options(${CACHE_SANITIZER_FLAGS})
+endif()
+
+if(CACHE_SERVER_COVERAGE)
+  if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    message(FATAL_ERROR "CACHE_SERVER_COVERAGE=ON requires Clang.")
+  endif()
+  if(NOT CACHE_SERVER_SANITIZER STREQUAL "none")
+    message(FATAL_ERROR
+      "CACHE_SERVER_COVERAGE=ON cannot be combined with CACHE_SERVER_SANITIZER=${CACHE_SERVER_SANITIZER}.")
+  endif()
+  if(CACHE_SERVER_DEBUG_STL)
+    message(FATAL_ERROR
+      "CACHE_SERVER_COVERAGE=ON cannot be combined with CACHE_SERVER_DEBUG_STL=ON.")
+  endif()
+  add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-fprofile-instr-generate>
+                      $<$<COMPILE_LANGUAGE:C,CXX>:-fcoverage-mapping>)
+  add_link_options(-fprofile-instr-generate -fcoverage-mapping)
 endif()
 
 add_library(cache_warnings INTERFACE)
@@ -281,7 +299,8 @@ if(NOT BASH_EXECUTABLE)
   message(FATAL_ERROR "bash is required to run shell integration tests")
 endif()
 set(_cache_is_base_build FALSE)
-if(CACHE_SERVER_SANITIZER STREQUAL "none" AND NOT CACHE_SERVER_TRAP_UB AND NOT CACHE_SERVER_DEBUG_STL)
+if(CACHE_SERVER_SANITIZER STREQUAL "none" AND NOT CACHE_SERVER_TRAP_UB AND
+   NOT CACHE_SERVER_DEBUG_STL AND NOT CACHE_SERVER_COVERAGE)
   set(_cache_is_base_build TRUE)
 endif()
 if(_cache_is_base_build AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/lint_self_test.sh")
@@ -305,6 +324,12 @@ if(TARGET cache_server AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/replication
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/replication_integration_test.sh"
                    "$<TARGET_FILE:cache_server>")
 endif()
+if(TARGET cache_server AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/replication_fault_test.py")
+  add_test(NAME replication_fault_test
+           COMMAND python3 -B
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/replication_fault_test.py"
+                   "$<TARGET_FILE:cache_server>")
+endif()
 if(_cache_is_base_build)
   add_test(NAME compare_cache_servers_test
            COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/compare_cache_servers_test.py")
@@ -314,7 +339,7 @@ if(CACHE_SERVER_SANITIZER STREQUAL "asan" OR CACHE_SERVER_SANITIZER STREQUAL "as
   # Pure C++ unit tests do not perform libco assembly stack switches and keep UAR detection enabled.
   set_tests_properties(cache_tests PROPERTIES
     ENVIRONMENT "ASAN_OPTIONS=halt_on_error=1:abort_on_error=0:detect_stack_use_after_return=1")
-  foreach(libco_test server_lifecycle_test redis_unit_tests server_io_test replication_integration)
+  foreach(libco_test server_lifecycle_test redis_unit_tests server_io_test replication_integration replication_fault_test)
     if(TEST ${libco_test})
       set_tests_properties(${libco_test} PROPERTIES
         ENVIRONMENT "ASAN_OPTIONS=halt_on_error=1:abort_on_error=0:detect_stack_use_after_return=0")

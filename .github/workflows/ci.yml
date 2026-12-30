@@ -110,3 +110,20 @@ jobs:
           curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain "$(cat spec/lean/lean-toolchain)"
           export PATH="$HOME/.elan/bin:$PATH"
           make spec-proof
+
+  redis-differential:
+    name: Black-Box Redis Differential Check
+    runs-on: ubuntu-24.04
+    env:
+      CC: clang
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build python3
+      - name: Run RESP2 differential test against Docker Redis
+        run: make spec-diff-redis
