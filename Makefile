@@ -138,7 +138,7 @@ spec-chaos-tsan:
 	TSAN_OPTIONS="$(TSAN_OPTIONS)" ./build-tsan/repl_expire_chaos_test
 
 spec-fuzz:
-	$(FUZZ_CXX) -std=c++17 -O1 -g -fno-omit-frame-pointer \
+	$(FUZZ_CXX) -std=c++20 -O1 -g -fno-omit-frame-pointer \
 		-fsanitize=fuzzer,address,undefined,integer -fno-sanitize-recover=all \
 		-fsanitize-ignorelist=scripts/sanitizer_integer_ignorelist.txt \
 		-Isrc -Itests -isystem thirdparty/cpp_util/redis/include \

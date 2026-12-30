@@ -36,8 +36,8 @@ bool ParseDoubleNullTerminated(const char* cstr, std::size_t len, double* out) n
   return true;
 }
 
-// Detect floating-point std::to_chars directly via SFINAE: Apple libc++ implements
-// lock-free float to_chars in C++17 without defining __cpp_lib_to_chars.
+// Detect floating-point std::to_chars directly via SFINAE: Apple libc++ provides
+// lock-free float to_chars even when __cpp_lib_to_chars is not defined.
 template <typename T, typename = void>
 struct HasFloatToChars : std::false_type {};
 

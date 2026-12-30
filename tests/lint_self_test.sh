@@ -48,7 +48,7 @@ fi
 # 2. Verify compiler warning flags reject violations and accept clean code.
 CXX_BIN="${CXX:-c++}"
 WARN_FLAGS=(
-  -std=c++17
+  -std=c++20
   -fsyntax-only
   -Wall
   -Wextra
@@ -143,7 +143,7 @@ if "$CXX_BIN" "${WARN_FLAGS[@]}" "$BAD_OLD_CAST" >/dev/null 2>&1; then
   fail "compiler warnings unexpectedly accepted C-style cast"
 fi
 
-if "$CXX_BIN" -std=c++17 -fsyntax-only -Wcast-qual -Werror "$BAD_CAST_QUAL" >/dev/null 2>&1; then
+if "$CXX_BIN" -std=c++20 -fsyntax-only -Wcast-qual -Werror "$BAD_CAST_QUAL" >/dev/null 2>&1; then
   fail "compiler warnings unexpectedly accepted cast dropping const qualifier"
 fi
 
@@ -221,16 +221,16 @@ struct TwoLocks {
 };
 EOF
 
-  if "$CXX_BIN" -std=c++17 -fsyntax-only -I"$REPO_ROOT/src" -Wthread-safety -Werror "$BAD_TSA_UNGUARDED" >/dev/null 2>&1; then
+  if "$CXX_BIN" -std=c++20 -fsyntax-only -I"$REPO_ROOT/src" -Wthread-safety -Werror "$BAD_TSA_UNGUARDED" >/dev/null 2>&1; then
     fail "Clang -Wthread-safety unexpectedly accepted unguarded CACHE_GUARDED_BY access"
   fi
-  if "$CXX_BIN" -std=c++17 -fsyntax-only -I"$REPO_ROOT/src" -Wthread-safety -Werror "$BAD_TSA_REQUIRES" >/dev/null 2>&1; then
+  if "$CXX_BIN" -std=c++20 -fsyntax-only -I"$REPO_ROOT/src" -Wthread-safety -Werror "$BAD_TSA_REQUIRES" >/dev/null 2>&1; then
     fail "Clang -Wthread-safety unexpectedly accepted missing CACHE_REQUIRES lock"
   fi
-  if "$CXX_BIN" -std=c++17 -fsyntax-only -I"$REPO_ROOT/src" -Wthread-safety -Werror "$BAD_TSA_EXCLUDES" >/dev/null 2>&1; then
+  if "$CXX_BIN" -std=c++20 -fsyntax-only -I"$REPO_ROOT/src" -Wthread-safety -Werror "$BAD_TSA_EXCLUDES" >/dev/null 2>&1; then
     fail "Clang -Wthread-safety unexpectedly accepted violated CACHE_EXCLUDES lock order"
   fi
-  if ! "$CXX_BIN" -std=c++17 -fsyntax-only -I"$REPO_ROOT/src" -Wthread-safety -Werror "$GOOD_TSA" >/dev/null 2>&1; then
+  if ! "$CXX_BIN" -std=c++20 -fsyntax-only -I"$REPO_ROOT/src" -Wthread-safety -Werror "$GOOD_TSA" >/dev/null 2>&1; then
     fail "Clang -Wthread-safety unexpectedly rejected valid lock-annotated code"
   fi
 
@@ -280,13 +280,13 @@ std::size_t GoodLifetime(const Holder& h) {
 }
 EOF
 
-  if "$CXX_BIN" -std=c++17 -fsyntax-only -I"$REPO_ROOT/src" -Wdangling -Wdangling-gsl -Werror "$BAD_DANGLING_VIEW" >/dev/null 2>&1; then
+  if "$CXX_BIN" -std=c++20 -fsyntax-only -I"$REPO_ROOT/src" -Wdangling -Wdangling-gsl -Werror "$BAD_DANGLING_VIEW" >/dev/null 2>&1; then
     fail "Clang -Wdangling-gsl unexpectedly accepted dangling std::string_view"
   fi
-  if "$CXX_BIN" -std=c++17 -fsyntax-only -I"$REPO_ROOT/src" -Wdangling -Wdangling-gsl -Werror "$BAD_LIFETIMEBOUND" >/dev/null 2>&1; then
+  if "$CXX_BIN" -std=c++20 -fsyntax-only -I"$REPO_ROOT/src" -Wdangling -Wdangling-gsl -Werror "$BAD_LIFETIMEBOUND" >/dev/null 2>&1; then
     fail "Clang -Wdangling unexpectedly accepted dangling CACHE_LIFETIMEBOUND reference"
   fi
-  if ! "$CXX_BIN" -std=c++17 -fsyntax-only -I"$REPO_ROOT/src" -Wdangling -Wdangling-gsl -Werror "$GOOD_LIFETIME" >/dev/null 2>&1; then
+  if ! "$CXX_BIN" -std=c++20 -fsyntax-only -I"$REPO_ROOT/src" -Wdangling -Wdangling-gsl -Werror "$GOOD_LIFETIME" >/dev/null 2>&1; then
     fail "Clang -Wdangling unexpectedly rejected valid lifetime-annotated code"
   fi
 fi
@@ -329,22 +329,22 @@ cat >"$FAKE_BUILD/compile_commands.json" <<EOF
 [
   {
     "directory": "$TMP_DIR",
-    "command": "$CXX_BIN -std=c++17 -c $BAD_TIDY",
+    "command": "$CXX_BIN -std=c++20 -c $BAD_TIDY",
     "file": "$BAD_TIDY"
   },
   {
     "directory": "$TMP_DIR",
-    "command": "$CXX_BIN -std=c++17 -c $GOOD_TIDY",
+    "command": "$CXX_BIN -std=c++20 -c $GOOD_TIDY",
     "file": "$GOOD_TIDY"
   },
   {
     "directory": "$TMP_DIR",
-    "command": "$CXX_BIN -std=c++17 -c $BAD_WIDEN",
+    "command": "$CXX_BIN -std=c++20 -c $BAD_WIDEN",
     "file": "$BAD_WIDEN"
   },
   {
     "directory": "$TMP_DIR",
-    "command": "$CXX_BIN -std=c++17 -c $GOOD_WIDEN",
+    "command": "$CXX_BIN -std=c++20 -c $GOOD_WIDEN",
     "file": "$GOOD_WIDEN"
   }
 ]

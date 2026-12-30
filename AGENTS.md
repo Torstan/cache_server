@@ -1,6 +1,6 @@
 # cache_server 仓库指南
 
-本仓库是 C++17 内存键值缓存服务，通过本地 TCP（`127.0.0.1`）提供 Redis RESP2 命令子集，支持字符串、哈希、集合、有序集合、过期、扫描和异步主从复制。每个进程从空缓存启动，主节点是写入事实来源，副本维护自己的内存副本。
+本仓库是 C++20 内存键值缓存服务，通过本地 TCP（`127.0.0.1`）提供 Redis RESP2 命令子集，支持字符串、哈希、集合、有序集合、过期、扫描和异步主从复制。每个进程从空缓存启动，主节点是写入事实来源，副本维护自己的内存副本。
 
 - [中文架构图](architecture.html) 展示分层总图、客户端请求、槽内发布、过期和主从复制，并链接各条链路的源码。
 - [README.md](README.md) 维护对外公开的命令子集、启动参数、构建和运行验证入口。
@@ -10,7 +10,7 @@
 
 | 路径 | 角色与归属 |
 | --- | --- |
-| `src/` | 核心 C++17 实现：`net/`、`protocol/`、`command/`、`cache/`、`expire/`、`repl/`、`common/`、`main.cpp` |
+| `src/` | 核心 C++20 实现：`net/`、`protocol/`、`command/`、`cache/`、`expire/`、`repl/`、`common/`、`main.cpp` |
 | `tests/` | C++ 单测（`*_test.cpp`）、Redis 6.2 兼容测试（`tests/redis/`）、网络 I/O 与主从复制集成测试、实例比对工具及可选黑盒/形式化验证（`tests/formal/`） |
 | `spec/lean/` | 单文件 Lean 4 复制协议规范（[`ReplSpec.lean`](spec/lean/ReplSpec.lean)，无 Lake 工程） |
 | `scripts/` | 格式化与静态分析入口（[`lint.sh`](scripts/lint.sh)）、本地 Linux Docker 验证脚本（[`test_linux_docker.sh`](scripts/test_linux_docker.sh)）及受版本控制的 Git 钩子（[`hooks/pre-commit`](scripts/hooks/pre-commit)） |

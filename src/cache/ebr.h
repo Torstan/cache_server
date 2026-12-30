@@ -24,7 +24,7 @@ inline constexpr std::size_t kCacheLineSize = 64;
 // is available, reader Enter() executes only a relaxed store plus compiler
 // fence, pushing the hardware barrier onto the infrequent background advance.
 // On macOS, TSan, or restricted kernels, Enter() pairs a seq_cst store with a
-// seq_cst fence to guarantee strict C++17/ARMv8.3 StoreLoad ordering.
+// seq_cst fence to guarantee strict C++20/ARMv8.3 StoreLoad ordering.
 //
 // Writers append retired pointers into their own bounded lock-free SPSC ring
 // (zero heap allocation, zero mutex, zero destructor work, and zero membarrier
