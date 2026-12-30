@@ -70,11 +70,13 @@ std::string EncodeSnapshotPayload(const cache::ObjectMap& map) {
     protocol::AppendBulkStringFast(key.View(), &out);
     PackUintBulk(object.DeadlineUs(), &out);
     switch (object.Type()) {
-      case cache::RedisObjectType::kString:
+      case cache::RedisObjectType::kString: {
+        const auto* str = object.StringValue();
         protocol::AppendBulkStringFast("string", &out);
         protocol::AppendBulkStringFast("1", &out);
-        protocol::AppendBulkStringFast(object.StringValue()->View(), &out);
+        protocol::AppendBulkStringFast(str != nullptr ? str->View() : std::string_view{}, &out);
         break;
+      }
       case cache::RedisObjectType::kHash: {
         const auto* hash = object.Hash();
         protocol::AppendBulkStringFast("hash", &out);

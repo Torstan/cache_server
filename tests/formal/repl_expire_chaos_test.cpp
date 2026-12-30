@@ -140,10 +140,10 @@ int RunChaosTest(int argc, char** argv) {
   // collections).
   std::vector<std::thread> threads;
   threads.reserve(11);
-  for (int tid = 0; tid < 4; ++tid) {
+  for (std::uint64_t tid = 0; tid < 4; ++tid) {
     threads.emplace_back([&, tid]() {
       command::CommandDispatcher local_disp;
-      std::uint64_t st = 0x1000001ULL * static_cast<std::uint64_t>(tid + 1);
+      std::uint64_t st = std::uint64_t{0x1000001} * (tid + 1);
       while (!stop.load(std::memory_order_relaxed)) {
         const std::uint64_t now = common::NowMicros();
         const std::string& k = keys[NextRand(&st) % keys.size()];

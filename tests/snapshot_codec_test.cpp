@@ -40,20 +40,20 @@ CACHE_TEST(SnapshotCodecRoundTripsAllObjectTypes) {
   test::Require(decoded.has_value(), "snapshot payload decodes");
 
   const cache::RedisObject* str = decoded->Find(cache::PackedString("str"));
-  test::Require(str != nullptr, "string key decoded");
+  test::Require(str != nullptr && str->StringValue() != nullptr, "string key decoded");
   test::Require(str->DeadlineUs() == 5000, "deadline preserved");
   test::RequireEqual(str->StringValue()->ToString(), "value", "string value");
 
   const cache::RedisObject* hash = decoded->Find(cache::PackedString("hash"));
-  test::Require(hash != nullptr, "hash key decoded");
+  test::Require(hash != nullptr && hash->Hash() != nullptr, "hash key decoded");
   test::Require(hash->Hash()->FindView(std::string_view("field")) == "hvalue", "hash field value");
 
   const cache::RedisObject* set = decoded->Find(cache::PackedString("set"));
-  test::Require(set != nullptr, "set key decoded");
+  test::Require(set != nullptr && set->Set() != nullptr, "set key decoded");
   test::Require(set->Set()->Contains(cache::PackedString("member")), "set member decoded");
 
   const cache::RedisObject* zset = decoded->Find(cache::PackedString("zset"));
-  test::Require(zset != nullptr, "zset key decoded");
+  test::Require(zset != nullptr && zset->ZSet() != nullptr, "zset key decoded");
   const double* score = zset->ZSet()->FindAs("zmember");
   test::Require(score != nullptr && *score == 1.5, "zset score decoded");
 }
@@ -163,9 +163,12 @@ CACHE_TEST(SnapshotPreservesScientificNotationZSetScores) {
   test::Require(decoded.has_value(), "scientific scores decode");
   const auto* obj = decoded->Find("z");
   test::Require(obj != nullptr && obj->ZSet() != nullptr, "zset present");
-  test::Require(*obj->ZSet()->FindAs("big") == 1.5e20, "1.5e20 preserved");
-  test::Require(*obj->ZSet()->FindAs("small") == 1.5e-10, "1.5e-10 preserved");
-  test::Require(*obj->ZSet()->FindAs("huge") == 1.25e100, "1.25e100 preserved");
+  const double* big = obj->ZSet()->FindAs("big");
+  const double* small = obj->ZSet()->FindAs("small");
+  const double* huge = obj->ZSet()->FindAs("huge");
+  test::Require(big != nullptr && *big == 1.5e20, "1.5e20 preserved");
+  test::Require(small != nullptr && *small == 1.5e-10, "1.5e-10 preserved");
+  test::Require(huge != nullptr && *huge == 1.25e100, "1.25e100 preserved");
 }
 
 CACHE_TEST(SnapshotCodecDecodesMoreThanOneMillionElements) {

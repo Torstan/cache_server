@@ -181,6 +181,11 @@ if(UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND
     "cmake_language(DEFER CALL _cache_fix_libco_linker_flags)\n")
   set(CMAKE_PROJECT_libco_INCLUDE "${_libco_clang_fix}")
 endif()
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  # thirdparty/libco headers trigger GCC 13 -Wshadow / -Wnull-dereference under its own -Werror;
+  # keep project targets at full -Werror while isolating the thirdparty submodule.
+  set(LIBCO_WERROR OFF CACHE BOOL "Disable thirdparty/libco -Werror under GCC" FORCE)
+endif()
 add_subdirectory(thirdparty/libco)
 
 foreach(_libco_unused

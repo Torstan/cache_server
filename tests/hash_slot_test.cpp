@@ -131,9 +131,9 @@ CACHE_TEST(CacheEngineInstallsReplicaSnapshotBySlot) {
   engine.InstallSlotReplicaSnapshot(slot_id, std::move(snapshot_map), 9);
 
   auto fresh = test::GetObject(engine, "fresh", 1000);
-  test::Require(fresh.has_value(), "engine snapshot value exists");
-  test::RequireEqual(fresh.value().StringValue()->ToString(), "from-engine",
-                     "engine snapshot value");
+  test::Require(fresh.has_value() && fresh->StringValue() != nullptr,
+                "engine snapshot value exists");
+  test::RequireEqual(fresh->StringValue()->ToString(), "from-engine", "engine snapshot value");
   test::Require(engine.SlotById(slot_id).Snapshot().published_seq == 9,
                 "engine publishes snapshot seq");
 }
@@ -216,9 +216,9 @@ CACHE_TEST(HashSlotSetOverwritingExpiredKeyTreatsExpiredAsMissing) {
       [&]() { return std::move(r2); }, 300);
   test::Require(second && slot.PublishedSeq() == 2, "overwriting expired key commits");
   const auto updated = fixture.Get("k", 300);
-  test::Require(
-      updated.has_value() && updated->DeadlineUs() == 0 && updated->StringValue()->View() == "v2",
-      "overwritten key has new value without stale deadline");
+  test::Require(updated.has_value() && updated->DeadlineUs() == 0 &&
+                    updated->StringValue() != nullptr && updated->StringValue()->View() == "v2",
+                "overwritten key has new value without stale deadline");
 }
 
 CACHE_TEST(BinlogBufferReleasesBackingMemoryWhenEmptied) {
@@ -700,13 +700,17 @@ CACHE_TEST(CompactSlotRootHandlesLifecyclePromotionAndSeqPreservation) {
   BoundSlotFixture fixture;
   cache::HashSlot& slot = fixture.slot;
   constexpr std::uint64_t t0 = 1'000'000;
+  auto require_string = [&](std::string_view key, std::string_view expected, std::string_view msg) {
+    const auto got = fixture.Get(key, t0);
+    test::Require(got.has_value() && got->StringValue() != nullptr, msg);
+    test::RequireEqual(got->StringValue()->ToString(), expected, msg);
+  };
 
   // Single string write stays compact.
   slot.SetPlainString("k1", "value-larger-than-14-bytes", t0,
                       cache::compact_slot::FingerprintForKey("k1"));
   test::Require(slot.PublishedSeq() == 1, "first compact string write advances seq");
-  test::RequireEqual(fixture.Get("k1", t0)->StringValue()->ToString(), "value-larger-than-14-bytes",
-                     "first compact string write stores value");
+  require_string("k1", "value-larger-than-14-bytes", "first compact string write stores value");
   test::Require(fixture.root.load()->IsCompact(), "single-key string slot uses CompactSlotRoot");
   test::Require(!fixture.root.load()->HasDeadlines(), "no deadlines keeps compact header tight");
 
@@ -729,10 +733,8 @@ CACHE_TEST(CompactSlotRootHandlesLifecyclePromotionAndSeqPreservation) {
   const std::string huge(5000, 'H');
   slot.SetPlainString("huge", huge, t0, cache::compact_slot::FingerprintForKey("huge"));
   test::Require(!fixture.root.load()->IsCompact(), "oversized value promotes to TreeSlotRoot");
-  test::RequireEqual(fixture.Get("small", t0)->StringValue()->ToString(), "tiny",
-                     "existing key preserved on promotion");
-  test::RequireEqual(fixture.Get("huge", t0)->StringValue()->ToString(), huge,
-                     "oversized value readable after promotion");
+  require_string("small", "tiny", "existing key preserved on promotion");
+  require_string("huge", huge, "oversized value readable after promotion");
 
   // Replica snapshot of pure strings installs directly as CompactSlotRoot.
   cache::ObjectMap snap_map;

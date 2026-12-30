@@ -770,10 +770,10 @@ CACHE_TEST(DirectWireEncodingMatchesResp2AcrossHotCommands) {
   command::CommandDispatcher dispatcher;
   constexpr std::uint64_t t0 = 2'000'000;
 
-  auto exec_wire = [&](std::initializer_list<std::string_view> raw, std::uint64_t now_us = t0) {
+  auto exec_wire = [&](std::initializer_list<std::string_view> raw, std::uint64_t now_us = 0) {
     const std::vector<std::string_view> args(raw);
     std::string wire;
-    dispatcher.Execute(args, engine, now_us, &wire);
+    dispatcher.Execute(args, engine, now_us == 0 ? t0 : now_us, &wire);
     test::Require(!wire.empty(), std::string("non-empty RESP wire for ") + std::string(args[0]));
     (void)test::DecodeResp(wire);
     return wire;
@@ -931,7 +931,7 @@ CACHE_TEST(IndexedZSetMaintainsScoreBTreeParityAcrossChurnAndSnapshot) {
     // Rank range <= 64 (stack path) and > 64 (heap path), forward & reverse.
     for (bool is_rev : {false, true}) {
       const auto& ref = is_rev ? rev : fwd;
-      for (const auto [lo, hi] :
+      for (const auto& [lo, hi] :
            std::initializer_list<std::pair<int, int>>{{0, 9}, {10, 25}, {5, 85}}) {
         std::vector<std::string> cmd = {"ZRANGE", "book", std::to_string(lo), std::to_string(hi)};
         if (is_rev) cmd.push_back("REV");

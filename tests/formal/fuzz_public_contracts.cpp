@@ -200,7 +200,7 @@ void FuzzCommands(const uint8_t* data, size_t size) {
   std::string packed;
   std::vector<std::string> touched_keys;
   for (int step = 0; step < 32 && pos < size; ++step) {
-    const uint8_t cmd_idx = data[pos++] % kCmds.size();
+    const uint8_t cmd_idx = static_cast<uint8_t>(data[pos++] % kCmds.size());
     const size_t nargs = (pos < size) ? (data[pos++] % 7U) : 0U;
     std::vector<std::string> args;
     args.reserve(1 + nargs);

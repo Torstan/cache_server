@@ -127,3 +127,28 @@ jobs:
           sudo apt-get install -y clang cmake ninja-build python3
       - name: Run RESP2 differential test against Docker Redis
         run: make spec-diff-redis
+
+  build-test-gcc:
+    name: Build & Test (GCC Release, Trap, Debug STL, Chaos)
+    runs-on: ubuntu-24.04
+    env:
+      CC: gcc
+      CXX: g++
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ cmake ninja-build tcl lsof python3
+      - name: Build & run Release Hardened CTest under GCC
+        run: |
+          make build
+          cd build && ctest --output-on-failure -E '^lint_self_test$' -j "$(nproc)"
+      - name: Run UB Trap CTest suite under GCC
+        run: make test-trap
+      - name: Run Debug STL unit tests under GCC
+        run: make test-debug-stl
+      - name: Run Release chaos convergence check under GCC
+        run: make spec-chaos
