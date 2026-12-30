@@ -54,7 +54,7 @@ class alignas(64) HashSlot {
     if (root->IsCompact()) {
       const std::size_t idx = compact_slot::FindLiveIndex(root, key, fp, now_us);
       if (idx == compact_slot::kNotFoundIdx) return StringLookupStatus::kNotFound;
-      const std::uint16_t* offs = compact_slot::Offsets(root);
+      const auto offs = compact_slot::Offsets(root);
       const char* arena = compact_slot::Arena(root);
       const std::uint16_t v0 = offs[2 * idx + 1];
       const std::uint16_t v1 = offs[2 * idx + 2];
@@ -86,9 +86,9 @@ class alignas(64) HashSlot {
       if (root == nullptr) return;
       if (root->IsCompact()) {
         const std::size_t n = compact_slot::Count(root);
-        const std::uint64_t* dls = compact_slot::Deadlines(root);
+        const auto dls = compact_slot::Deadlines(root);
         for (std::size_t i = 0; i < n; ++i) {
-          if (dls != nullptr && dls[i] != 0 && now_us >= dls[i]) continue;
+          if (!dls.empty() && dls[i] != 0 && now_us >= dls[i]) continue;
           visitor(compact_slot::EntryAt(root, i).key, RedisObjectType::kString);
         }
         return;

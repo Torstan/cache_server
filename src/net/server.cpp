@@ -579,18 +579,17 @@ class Worker {
             wait_before_read = false;
           }
 
-          char* read_ptr = nullptr;
-          std::size_t read_cap = 0;
-          if (!codec.PrepareReadBuffer(kReadChunkBytes, &read_ptr, &read_cap)) {
+          const std::span<char> read_buf = codec.PrepareReadBuffer(kReadChunkBytes);
+          if (read_buf.empty()) {
             out.clear();
             protocol::AppendErrorFast("ERR " + codec.ProtocolError(), &out);
             WriteAll(task->fd, &watcher, out);
             CloseTask(task, &watcher);
             break;
           }
-          const ssize_t ret = RawRead(task->fd, read_ptr, read_cap);
+          const ssize_t ret = RawRead(task->fd, read_buf.data(), read_buf.size());
           if (ret > 0) {
-            const bool filled = static_cast<std::size_t>(ret) == read_cap;
+            const bool filled = static_cast<std::size_t>(ret) == read_buf.size();
             codec.CommitReadBytes(static_cast<std::size_t>(ret));
 
             out.clear();

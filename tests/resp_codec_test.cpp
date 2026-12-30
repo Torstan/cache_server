@@ -331,11 +331,10 @@ CACHE_TEST(RespCodecPrepareAndCommitZeroCopyReadMatchesAppendBytes) {
   auto feed_zero_copy = [](RespCodec* codec, std::string_view chunk) -> bool {
     std::size_t off = 0;
     while (off < chunk.size()) {
-      char* ptr = nullptr;
-      std::size_t cap = 0;
-      if (!codec->PrepareReadBuffer(chunk.size() - off, &ptr, &cap)) return false;
-      const std::size_t take = std::min(cap, chunk.size() - off);
-      std::memcpy(ptr, chunk.data() + off, take);
+      const std::span<char> buf = codec->PrepareReadBuffer(chunk.size() - off);
+      if (buf.empty()) return false;
+      const std::size_t take = std::min(buf.size(), chunk.size() - off);
+      std::memcpy(buf.data(), chunk.data() + off, take);
       codec->CommitReadBytes(take);
       off += take;
     }
@@ -381,8 +380,6 @@ CACHE_TEST(RespCodecPrepareAndCommitZeroCopyReadMatchesAppendBytes) {
 
   const std::string oversized_partial(24, 'a');
   test::Require(feed_zero_copy(&bounded, oversized_partial), "fills stream up to limit");
-  char* ptr = nullptr;
-  std::size_t cap = 0;
-  test::Require(!bounded.PrepareReadBuffer(8, &ptr, &cap) && bounded.HasProtocolError(),
+  test::Require(bounded.PrepareReadBuffer(8).empty() && bounded.HasProtocolError(),
                 "PrepareReadBuffer rejects stream once max_stream_bytes_ is full");
 }

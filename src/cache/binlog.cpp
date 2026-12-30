@@ -94,12 +94,11 @@ std::vector<BinlogRecord> BinlogBuffer::CopyAfter(std::uint64_t seq, std::size_t
                                                   std::size_t max_bytes) const {
   std::vector<BinlogRecord> result;
   if (limit == 0 || Empty()) return result;
-  auto begin_it = index_.begin() + static_cast<std::ptrdiff_t>(head_idx_);
-  auto it = std::upper_bound(begin_it, index_.end(), seq,
-                             [](std::uint64_t s, const EntryMeta& m) { return s < m.seq; });
-  result.reserve(std::min<std::size_t>(limit, static_cast<std::size_t>(index_.end() - it)));
+  const auto active = std::span<const EntryMeta>(index_).subspan(head_idx_);
+  auto it = std::ranges::upper_bound(active, seq, {}, &EntryMeta::seq);
+  result.reserve(std::min<std::size_t>(limit, static_cast<std::size_t>(active.end() - it)));
   std::size_t copied_bytes = 0;
-  for (; it != index_.end(); ++it) {
+  for (; it != active.end(); ++it) {
     const std::size_t bytes = it->estimated_bytes;
     // Include one oversized record so a small budget cannot stall progress.
     if (!result.empty() && bytes > max_bytes - copied_bytes) break;

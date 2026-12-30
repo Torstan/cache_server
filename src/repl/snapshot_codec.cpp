@@ -28,12 +28,11 @@ void PackOrdered(const Collection& col, Collect&& collect, PackItem&& pack_item)
   std::vector<Item> items;
   items.reserve(col.Size());
   col.ForEachView([&](auto&&... args) { items.push_back(collect(args...)); });
-  std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
-    if constexpr (std::is_same_v<Item, std::string_view>)
-      return a < b;
-    else
-      return a.first < b.first;
-  });
+  if constexpr (std::is_same_v<Item, std::string_view>) {
+    std::ranges::sort(items);
+  } else {
+    std::ranges::sort(items, {}, &Item::first);
+  }
   for (const Item& item : items) pack_item(item);
 }
 
@@ -119,8 +118,10 @@ std::string EncodeSnapshotPayload(const cache::ObjectMap& map) {
 std::optional<cache::ObjectMap> DecodeSnapshotPayload(std::string_view payload) {
   std::vector<std::string_view> elems;
   const std::size_t max_elems = std::max<std::size_t>(kMaxSnapshotElements, payload.size() / 6);
-  const auto parsed =
-      protocol::UnpackBulkArray(payload, &elems, redis::RespLimits{payload.size(), max_elems, 1});
+  const auto parsed = protocol::UnpackBulkArray(
+      payload, &elems,
+      redis::RespLimits{
+          .max_bulk_bytes = payload.size(), .max_array_elements = max_elems, .max_depth = 1});
   if (parsed.status != redis::RespStatus::kOk || parsed.consumed != payload.size() ||
       elems.size() < 2 || elems[0] != kMagic) {
     return std::nullopt;

@@ -118,7 +118,9 @@ class CacheEngine {
   template <typename Fn>
   void GetBatchVisit(std::span<const std::string_view> keys, std::uint64_t now_us, Fn&& fn) const {
     const std::size_t count = keys.size();
-    if (count == 0) return;
+    if (count == 0) [[unlikely]] {
+      return;
+    }
     EbrGuard guard(ebr_);
     if (count == 1) {
       const std::uint64_t h = common::Fnva64(keys[0]);
@@ -127,7 +129,7 @@ class CacheEngine {
       const auto status = HashSlot::VisitStringInRoot(
           root, keys[0], compact_slot::Fingerprint(h), now_us,
           [&](std::string_view val) { fn(std::size_t{0}, StringLookupStatus::kFound, val); });
-      if (status != StringLookupStatus::kFound) {
+      if (status != StringLookupStatus::kFound) [[unlikely]] {
         fn(std::size_t{0}, status, std::string_view{});
       }
       return;
@@ -183,7 +185,7 @@ class CacheEngine {
         const auto status = HashSlot::VisitStringInRoot(
             roots[j], keys[idx], fps[j], now_us,
             [&](std::string_view val) { fn(idx, StringLookupStatus::kFound, val); });
-        if (status != StringLookupStatus::kFound) {
+        if (status != StringLookupStatus::kFound) [[unlikely]] {
           fn(idx, status, std::string_view{});
         }
       }

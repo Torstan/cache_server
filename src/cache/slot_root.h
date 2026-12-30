@@ -1,11 +1,13 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <new>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <utility>
 
@@ -102,16 +104,20 @@ struct EntryView {
 
 inline std::size_t Count(const SlotRoot* root) noexcept { return root->compact_count; }
 
-inline const std::uint64_t* Deadlines(const SlotRoot* root CACHE_LIFETIMEBOUND) noexcept {
-  return root->HasDeadlines() ? Region<std::uint64_t>(root, DeadlinesOffset()) : nullptr;
+inline std::span<const std::uint64_t> Deadlines(const SlotRoot* root CACHE_LIFETIMEBOUND) noexcept {
+  if (!root->HasDeadlines()) return {};
+  return {Region<std::uint64_t>(root, DeadlinesOffset()), root->compact_count};
 }
 
-inline const std::uint16_t* Offsets(const SlotRoot* root CACHE_LIFETIMEBOUND) noexcept {
-  return Region<std::uint16_t>(root, OffsetsOffset(root->compact_count, root->HasDeadlines()));
+inline std::span<const std::uint16_t> Offsets(const SlotRoot* root CACHE_LIFETIMEBOUND) noexcept {
+  return {Region<std::uint16_t>(root, OffsetsOffset(root->compact_count, root->HasDeadlines())),
+          std::size_t{2} * root->compact_count + 1};
 }
 
-inline const std::uint8_t* Fingerprints(const SlotRoot* root CACHE_LIFETIMEBOUND) noexcept {
-  return Region<std::uint8_t>(root, FingerprintsOffset(root->compact_count, root->HasDeadlines()));
+inline std::span<const std::uint8_t> Fingerprints(
+    const SlotRoot* root CACHE_LIFETIMEBOUND) noexcept {
+  return {Region<std::uint8_t>(root, FingerprintsOffset(root->compact_count, root->HasDeadlines())),
+          root->compact_count};
 }
 
 inline const char* Arena(const SlotRoot* root CACHE_LIFETIMEBOUND) noexcept {
@@ -119,15 +125,16 @@ inline const char* Arena(const SlotRoot* root CACHE_LIFETIMEBOUND) noexcept {
 }
 
 inline EntryView EntryAt(const SlotRoot* root CACHE_LIFETIMEBOUND, std::size_t i) noexcept {
-  const std::uint16_t* offs = Offsets(root);
+  const auto offs = Offsets(root);
   const char* arena = Arena(root);
   const std::uint16_t k0 = offs[2 * i];
   const std::uint16_t k1 = offs[2 * i + 1];
   const std::uint16_t v1 = offs[2 * i + 2];
   const std::uint64_t dl = root->HasDeadlines() ? Deadlines(root)[i] : 0;
-  return EntryView{std::string_view(arena + k0, static_cast<std::size_t>(k1 - k0)),
-                   std::string_view(arena + k1, static_cast<std::size_t>(v1 - k1)), dl,
-                   Fingerprints(root)[i]};
+  return EntryView{.key = std::string_view(arena + k0, static_cast<std::size_t>(k1 - k0)),
+                   .value = std::string_view(arena + k1, static_cast<std::size_t>(v1 - k1)),
+                   .deadline_us = dl,
+                   .fp = Fingerprints(root)[i]};
 }
 
 // Returns matching index or `kNotFoundIdx` if absent.
@@ -136,8 +143,8 @@ inline constexpr std::size_t kNotFoundIdx = std::numeric_limits<std::size_t>::ma
 inline std::size_t FindIndex(const SlotRoot* root, std::string_view key, std::uint8_t fp) noexcept {
   const std::size_t n = root->compact_count;
   if (n == 0) return kNotFoundIdx;
-  const std::uint8_t* fps = Fingerprints(root);
-  const std::uint16_t* offs = Offsets(root);
+  const auto fps = Fingerprints(root);
+  const auto offs = Offsets(root);
   const char* arena = Arena(root);
   const std::size_t klen = key.size();
   for (std::size_t i = 0; i < n; ++i) {
@@ -163,8 +170,9 @@ inline std::size_t FindLiveIndex(const SlotRoot* root, std::string_view key, std
   return idx;
 }
 
-inline SlotRoot* Allocate(std::uint64_t seq, const EntryView* entries, std::size_t count,
+inline SlotRoot* Allocate(std::uint64_t seq, std::span<const EntryView> entries,
                           std::size_t arena_bytes, bool has_deadlines) {
+  const std::size_t count = entries.size();
   const auto bytes = AllocationBytes(count, arena_bytes, has_deadlines);
   if (!bytes) return nullptr;
   void* raw = ::operator new(*bytes, std::align_val_t{alignof(SlotRoot)});
@@ -198,24 +206,25 @@ inline SlotRoot* Allocate(std::uint64_t seq, const EntryView* entries, std::size
   return root;
 }
 
-inline SlotRoot* AllocateEmpty(std::uint64_t seq) { return Allocate(seq, nullptr, 0, 0, false); }
+inline SlotRoot* AllocateEmpty(std::uint64_t seq) { return Allocate(seq, {}, 0, false); }
 
 inline SlotRoot* CloneWithSeq(const SlotRoot* src, std::uint64_t seq) {
-  EntryView entries[kMaxEntries];
+  std::array<EntryView, kMaxEntries> entries;
   const std::size_t n = src->compact_count;
   std::size_t arena_bytes = 0;
   for (std::size_t i = 0; i < n; ++i) {
     entries[i] = EntryAt(src, i);
     arena_bytes += entries[i].key.size() + entries[i].value.size();
   }
-  return Allocate(seq, entries, n, arena_bytes, src->HasDeadlines());
+  return Allocate(seq, std::span<const EntryView>(entries).first(n), arena_bytes,
+                  src->HasDeadlines());
 }
 
 // Attempts to build a new CompactSlotRoot with (key -> value, deadline_us) upserted.
 // Returns nullptr if the resulting slot exceeds compact limits (caller promotes to TreeSlotRoot).
 inline SlotRoot* TryUpsert(const SlotRoot* current, std::uint64_t seq, std::string_view key,
                            std::string_view value, std::uint64_t deadline_us, std::uint8_t fp) {
-  EntryView entries[kMaxEntries];
+  std::array<EntryView, kMaxEntries> entries;
   std::size_t count = 0;
   std::size_t arena_bytes = 0;
   bool has_deadlines = deadline_us != 0;
@@ -226,7 +235,8 @@ inline SlotRoot* TryUpsert(const SlotRoot* current, std::uint64_t seq, std::stri
     for (std::size_t i = 0; i < cur_n; ++i) {
       EntryView e = EntryAt(current, i);
       if (!replaced && e.fp == fp && e.key == key) {
-        entries[count++] = EntryView{key, value, deadline_us, fp};
+        entries[count++] =
+            EntryView{.key = key, .value = value, .deadline_us = deadline_us, .fp = fp};
         arena_bytes += key.size() + value.size();
         replaced = true;
       } else {
@@ -238,14 +248,15 @@ inline SlotRoot* TryUpsert(const SlotRoot* current, std::uint64_t seq, std::stri
   }
   if (!replaced) {
     if (count >= kMaxEntries) return nullptr;
-    entries[count++] = EntryView{key, value, deadline_us, fp};
+    entries[count++] = EntryView{.key = key, .value = value, .deadline_us = deadline_us, .fp = fp};
     arena_bytes += key.size() + value.size();
   }
-  return Allocate(seq, entries, count, arena_bytes, has_deadlines);
+  return Allocate(seq, std::span<const EntryView>(entries).first(count), arena_bytes,
+                  has_deadlines);
 }
 
 inline SlotRoot* EraseAt(const SlotRoot* current, std::uint64_t seq, std::size_t erase_idx) {
-  EntryView entries[kMaxEntries];
+  std::array<EntryView, kMaxEntries> entries;
   std::size_t count = 0;
   std::size_t arena_bytes = 0;
   bool has_deadlines = false;
@@ -257,7 +268,8 @@ inline SlotRoot* EraseAt(const SlotRoot* current, std::uint64_t seq, std::size_t
     arena_bytes += e.key.size() + e.value.size();
     if (e.deadline_us != 0) has_deadlines = true;
   }
-  return Allocate(seq, entries, count, arena_bytes, has_deadlines);
+  return Allocate(seq, std::span<const EntryView>(entries).first(count), arena_bytes,
+                  has_deadlines);
 }
 
 inline ObjectMap ToObjectMap(const SlotRoot* root) {
@@ -277,7 +289,7 @@ inline ObjectMap ToObjectMap(const SlotRoot* root) {
 inline SlotRoot* TryFromObjectMap(const ObjectMap& map, std::uint64_t seq) {
   const std::size_t n = map.Size();
   if (n > kMaxEntries) return nullptr;
-  EntryView entries[kMaxEntries];
+  std::array<EntryView, kMaxEntries> entries;
   std::size_t count = 0;
   std::size_t arena_bytes = 0;
   bool has_deadlines = false;
@@ -293,11 +305,13 @@ inline SlotRoot* TryFromObjectMap(const ObjectMap& map, std::uint64_t seq) {
     const std::uint64_t dl = obj.DeadlineUs();
     if (dl != 0) has_deadlines = true;
     arena_bytes += kv.size() + vv.size();
-    entries[count++] = EntryView{kv, vv, dl, FingerprintForKey(kv)};
+    entries[count++] =
+        EntryView{.key = kv, .value = vv, .deadline_us = dl, .fp = FingerprintForKey(kv)};
     return arena_bytes <= kMaxBytes;
   });
   if (!all_strings) return nullptr;
-  return Allocate(seq, entries, count, arena_bytes, has_deadlines);
+  return Allocate(seq, std::span<const EntryView>(entries).first(count), arena_bytes,
+                  has_deadlines);
 }
 
 }  // namespace compact_slot

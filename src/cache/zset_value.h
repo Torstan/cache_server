@@ -279,7 +279,7 @@ class ScoreBTree {
     const Node* r = right.child.get();
     const std::uint64_t merged_bytes =
         static_cast<std::uint64_t>(LeafOffsets(l)[l->count]) + LeafOffsets(r)[r->count];
-    return merged_bytes <= std::numeric_limits<std::uint32_t>::max();
+    return std::in_range<std::uint32_t>(merged_bytes);
   }
 
   static NodePtr MakeBranch(ChildRef* kids, std::size_t n) {

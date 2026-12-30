@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <utility>
 
 #include "common/checked_int.h"
 #include "common/parse_utils.h"
@@ -99,8 +100,7 @@ redis::RespStatus ParseBulkElement(std::string_view input, std::size_t pos,
     return redis::RespStatus::kError;
   }
   std::uint64_t bulk_len = 0;
-  if (!common::ParseUint64(len_str, &bulk_len) ||
-      bulk_len > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+  if (!common::ParseUint64(len_str, &bulk_len) || !std::in_range<std::int64_t>(bulk_len)) {
     *error_out = "invalid bulk length";
     return redis::RespStatus::kError;
   }
@@ -236,13 +236,13 @@ bool RespCodec::AppendBytes(std::string_view bytes) {
   return true;
 }
 
-bool RespCodec::PrepareReadBuffer(std::size_t desired_bytes, char** out_ptr, std::size_t* out_cap) {
-  if (protocol_error_) return false;
+std::span<char> RespCodec::PrepareReadBuffer(std::size_t desired_bytes) {
+  if (protocol_error_) return {};
   const std::size_t unread = stream_size_ - read_offset_;
   if (unread >= max_stream_bytes_) {
     protocol_error_ = true;
     protocol_error_text_ = "RESP stream size limit exceeded";
-    return false;
+    return {};
   }
   const std::size_t remaining = max_stream_bytes_ - unread;
   const std::size_t want = std::min(std::max<std::size_t>(desired_bytes, 1), remaining);
@@ -250,9 +250,7 @@ bool RespCodec::PrepareReadBuffer(std::size_t desired_bytes, char** out_ptr, std
   if (want > stream_cap_ - stream_size_) {
     GrowBuffer(stream_size_ + want);
   }
-  *out_ptr = stream_.get() + stream_size_;
-  *out_cap = std::min(stream_cap_ - stream_size_, remaining);
-  return true;
+  return {stream_.get() + stream_size_, std::min(stream_cap_ - stream_size_, remaining)};
 }
 
 void RespCodec::CommitReadBytes(std::size_t bytes_read) noexcept {
@@ -262,7 +260,9 @@ void RespCodec::CommitReadBytes(std::size_t bytes_read) noexcept {
 }
 
 FastCommand RespCodec::TryNextFastCommand() {
-  if (protocol_error_ || limits_.max_bulk_bytes < 3) return {};
+  if (protocol_error_ || limits_.max_bulk_bytes < 3) [[unlikely]] {
+    return {};
+  }
   const char* base = stream_.get() + read_offset_;
   const char* end = stream_.get() + stream_size_;
   const std::size_t rem = static_cast<std::size_t>(end - base);

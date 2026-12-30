@@ -52,14 +52,13 @@ void FuzzRespCodec(const uint8_t* data, size_t size) {
     bool fast_app = true;
     size_t sub = 0;
     while (sub < piece.size()) {
-      char* ptr = nullptr;
-      size_t cap = 0;
-      if (!fast_codec.PrepareReadBuffer(piece.size() - sub, &ptr, &cap)) {
+      const std::span<char> buf = fast_codec.PrepareReadBuffer(piece.size() - sub);
+      if (buf.empty()) {
         fast_app = false;
         break;
       }
-      const size_t take = std::min(cap, piece.size() - sub);
-      std::memcpy(ptr, piece.data() + sub, take);
+      const size_t take = std::min(buf.size(), piece.size() - sub);
+      std::memcpy(buf.data(), piece.data() + sub, take);
       fast_codec.CommitReadBytes(take);
       sub += take;
     }

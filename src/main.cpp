@@ -1,18 +1,19 @@
 #include <signal.h>
-#include <unistd.h>
 
-#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 #include "cache/cache_engine.h"
+#include "common/checked_int.h"
 #include "common/parse_utils.h"
 #include "common/time.h"
 #include "conn_util/endpoint.h"
@@ -31,15 +32,56 @@ bool StripPrefix(std::string_view text, std::string_view prefix, std::string_vie
   return true;
 }
 
-bool ParseCliIntInRange(std::string_view text, std::int64_t min_val, std::int64_t max_val,
-                        std::int64_t* out) noexcept {
+template <common::NonBoolIntegral T>
+bool ParseCliInt(std::string_view text, T min_val, T* out) noexcept {
   std::int64_t value = 0;
-  if (!common::ParseInt64(text, &value) || value < min_val || value > max_val) {
+  if (!common::ParseInt64(text, &value) || !std::in_range<T>(value)) {
     return false;
   }
-  *out = value;
+  const auto typed = static_cast<T>(value);
+  if (typed < min_val) return false;
+  *out = typed;
   return true;
 }
+
+class BackgroundLoop {
+ public:
+  BackgroundLoop() = default;
+  BackgroundLoop(const BackgroundLoop&) = delete;
+  BackgroundLoop& operator=(const BackgroundLoop&) = delete;
+  ~BackgroundLoop() { Stop(); }
+
+  template <typename Fn>
+  void Start(Fn&& fn) {
+    thread_ = std::thread(std::forward<Fn>(fn), this);
+  }
+
+  void Stop() {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      stopped_ = true;
+    }
+    cv_.notify_all();
+    if (thread_.joinable()) thread_.join();
+  }
+
+  bool StopRequested() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return stopped_;
+  }
+
+  template <typename Duration>
+  void SleepFor(Duration duration) {
+    std::unique_lock<std::mutex> lock(mu_);
+    cv_.wait_for(lock, duration, [this] { return stopped_; });
+  }
+
+ private:
+  mutable std::mutex mu_;
+  std::condition_variable cv_;
+  bool stopped_ = false;
+  std::thread thread_;
+};
 
 }  // namespace
 
@@ -52,28 +94,22 @@ int main(int argc, char** argv) {
   std::string replica_id;
   std::size_t binlog_budget_bytes = std::size_t{64} * 1024 * 1024;
   if (argc >= 2) {
-    std::int64_t port = 0;
-    if (!ParseCliIntInRange(argv[1], 0, std::numeric_limits<std::uint16_t>::max(), &port)) {
+    if (!ParseCliInt<std::uint16_t>(argv[1], 0, &config.port)) {
       std::fprintf(stderr, "invalid port '%s': expected integer in [0, 65535]\n", argv[1]);
       return 2;
     }
-    config.port = static_cast<std::uint16_t>(port);
   }
   if (argc >= 3) {
-    std::int64_t workers = 0;
-    if (!ParseCliIntInRange(argv[2], 1, std::numeric_limits<int>::max(), &workers)) {
+    if (!ParseCliInt<int>(argv[2], 1, &config.worker_count)) {
       std::fprintf(stderr, "invalid worker count '%s': expected integer >= 1\n", argv[2]);
       return 2;
     }
-    config.worker_count = static_cast<int>(workers);
   }
   if (argc >= 4) {
-    std::int64_t coros = 0;
-    if (!ParseCliIntInRange(argv[3], 1, std::numeric_limits<int>::max(), &coros)) {
+    if (!ParseCliInt<int>(argv[3], 1, &config.coroutine_count_per_worker)) {
       std::fprintf(stderr, "invalid coroutine count '%s': expected integer >= 1\n", argv[3]);
       return 2;
     }
-    config.coroutine_count_per_worker = static_cast<int>(coros);
   }
 
   for (int i = 4; i < argc; ++i) {
@@ -112,15 +148,14 @@ int main(int argc, char** argv) {
     slave = std::make_unique<repl::SlaveReplicator>(&engine);
   }
   std::unique_ptr<repl::MasterReplicator> master;
-  std::atomic<bool> stopping{false};
-  std::thread background;
+  BackgroundLoop background;
   if (config.role == net::ServerRole::kMaster) {
     master = std::make_unique<repl::MasterReplicator>(&engine);
     master->SetGlobalBinlogBudget(binlog_budget_bytes);
-    background = std::thread([&engine, &stopping, master_ptr = master.get()]() {
+    background.Start([&engine, master_ptr = master.get()](BackgroundLoop* loop) {
       expire::ExpireSweeper sweeper(&engine, 1000);
       unsigned ticks = 0;
-      while (!stopping.load(std::memory_order_relaxed)) {
+      while (!loop->StopRequested()) {
         engine.ReclaimStep();
         if (ticks % 5 == 0 && engine.HasAnyExpiringKeys()) {
           sweeper.SweepOnce(common::NowMicros());
@@ -129,25 +164,24 @@ int main(int argc, char** argv) {
           master_ptr->Maintain();
           ticks = 0;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        loop->SleepFor(std::chrono::milliseconds(2));
       }
     });
   }
 
   if (config.role == net::ServerRole::kReplica && slave != nullptr) {
-    background = std::thread(
-        [&master_host, master_port, &replica_id, &engine, &stopping, slave_ptr = slave.get()]() {
-          while (!stopping.load()) {
-            repl::PollReplicaOnce(master_host, master_port, replica_id, slave_ptr);
-            engine.TryReclaim();
-            sleep(1);
-          }
-        });
+    background.Start([&master_host, master_port, &replica_id, &engine,
+                      slave_ptr = slave.get()](BackgroundLoop* loop) {
+      while (!loop->StopRequested()) {
+        repl::PollReplicaOnce(master_host, master_port, replica_id, slave_ptr);
+        engine.TryReclaim();
+        loop->SleepFor(std::chrono::seconds(1));
+      }
+    });
   }
 
   net::Server server(config, &engine, slave.get(), master.get());
   const int result = server.Run();
-  stopping.store(true);
-  if (background.joinable()) background.join();
+  background.Stop();
   return result;
 }

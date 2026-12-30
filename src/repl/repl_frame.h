@@ -18,15 +18,15 @@ enum class Subcmd : std::uint8_t { kHello, kSnapshot, kLog, kBegin, kDone };
 
 struct Frame {
   Subcmd subcmd = Subcmd::kHello;
-  std::string replica_id;
-  std::string session_id;
+  std::string replica_id{};
+  std::string session_id{};
   std::uint64_t proto_version = kProtocolVersion;
   bool reset = false;
   std::size_t slot_id = 0;
   std::uint64_t base_seq = 0;
-  std::string snapshot_payload;
-  cache::BinlogRecord record;
-  std::vector<std::pair<std::size_t, std::uint64_t>> slot_positions;
+  std::string snapshot_payload{};
+  cache::BinlogRecord record{};
+  std::vector<std::pair<std::size_t, std::uint64_t>> slot_positions{};
 
   static Frame Hello(std::string replica_id, std::uint64_t proto_version,
                      std::string previous_session_id,

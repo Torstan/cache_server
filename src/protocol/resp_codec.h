@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -44,9 +45,9 @@ class RespCodec {
 
   bool AppendBytes(std::string_view bytes);
   // Prepares writable tail space in the internal stream for zero-copy socket
-  // reads (up to `max_stream_bytes_` minus unread bytes). Returns false and
-  // sets a protocol error when the stream limit is already full.
-  bool PrepareReadBuffer(std::size_t desired_bytes, char** out_ptr, std::size_t* out_cap);
+  // reads (up to `max_stream_bytes_` minus unread bytes). Returns an empty span
+  // and sets a protocol error when the stream limit is already full.
+  std::span<char> PrepareReadBuffer(std::size_t desired_bytes) CACHE_LIFETIMEBOUND;
   // Commits `bytes_read` bytes written into the buffer returned by
   // PrepareReadBuffer().
   void CommitReadBytes(std::size_t bytes_read) noexcept;

@@ -60,13 +60,8 @@ void HashSlot::RefreshMinDeadlineUnlocked() noexcept {
   std::uint64_t min_dl = 0;
   if (current != nullptr) {
     if (current->IsCompact()) {
-      if (current->HasDeadlines()) {
-        const std::uint64_t* dls = compact_slot::Deadlines(current);
-        const std::size_t n = compact_slot::Count(current);
-        for (std::size_t i = 0; i < n; ++i) {
-          const std::uint64_t dl = dls[i];
-          if (dl != 0 && (min_dl == 0 || dl < min_dl)) min_dl = dl;
-        }
+      for (std::uint64_t dl : compact_slot::Deadlines(current)) {
+        if (dl != 0 && (min_dl == 0 || dl < min_dl)) min_dl = dl;
       }
     } else {
       static_cast<const TreeSlotRoot*>(current)->map.ForEach(
@@ -174,13 +169,10 @@ std::size_t HashSlot::DeleteExpired(std::size_t max_keys, std::uint64_t now_us) 
     const SlotRoot* root = root_ptr_->load(std::memory_order_acquire);
     if (root != nullptr) {
       if (root->IsCompact()) {
-        if (root->HasDeadlines()) {
-          const std::size_t n = compact_slot::Count(root);
-          const std::uint64_t* dls = compact_slot::Deadlines(root);
-          for (std::size_t i = 0; i < n && expired_keys.size() < max_keys; ++i) {
-            if (dls[i] != 0 && now_us >= dls[i]) {
-              expired_keys.emplace_back(compact_slot::EntryAt(root, i).key);
-            }
+        const auto dls = compact_slot::Deadlines(root);
+        for (std::size_t i = 0; i < dls.size() && expired_keys.size() < max_keys; ++i) {
+          if (dls[i] != 0 && now_us >= dls[i]) {
+            expired_keys.emplace_back(compact_slot::EntryAt(root, i).key);
           }
         }
       } else {

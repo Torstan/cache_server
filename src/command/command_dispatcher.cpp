@@ -89,9 +89,7 @@ const CommandSpec* FindCommand(std::string_view raw_name) {
     buf[i] = ch >= 'a' && ch <= 'z' ? static_cast<char>(ch - 'a' + 'A') : static_cast<char>(ch);
   }
   const std::string_view key(buf.data(), raw_name.size());
-  const auto it = std::lower_bound(
-      kCommands.begin(), kCommands.end(), key,
-      [](const CommandSpec& spec, std::string_view name) { return spec.upper_name < name; });
+  const auto it = std::ranges::lower_bound(kCommands, key, {}, &CommandSpec::upper_name);
   return (it != kCommands.end() && it->upper_name == key) ? &*it : nullptr;
 }
 

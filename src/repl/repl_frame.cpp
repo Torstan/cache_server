@@ -59,49 +59,37 @@ void PackUintBulk(std::uint64_t value, std::string* out) {
 Frame Frame::Hello(std::string replica_id, std::uint64_t proto_version,
                    std::string previous_session_id,
                    std::vector<std::pair<std::size_t, std::uint64_t>> slots) {
-  Frame f;
-  f.subcmd = Subcmd::kHello;
-  f.replica_id = std::move(replica_id);
-  f.proto_version = proto_version;
-  f.session_id = std::move(previous_session_id);
-  f.slot_positions = std::move(slots);
-  return f;
+  return Frame{.subcmd = Subcmd::kHello,
+               .replica_id = std::move(replica_id),
+               .session_id = std::move(previous_session_id),
+               .proto_version = proto_version,
+               .slot_positions = std::move(slots)};
 }
 
 Frame Frame::Snapshot(std::string session, std::size_t slot, std::uint64_t seq,
                       std::string payload) {
-  Frame f;
-  f.subcmd = Subcmd::kSnapshot;
-  f.session_id = std::move(session);
-  f.slot_id = slot;
-  f.base_seq = seq;
-  f.snapshot_payload = std::move(payload);
-  return f;
+  return Frame{.subcmd = Subcmd::kSnapshot,
+               .session_id = std::move(session),
+               .slot_id = slot,
+               .base_seq = seq,
+               .snapshot_payload = std::move(payload)};
 }
 
 Frame Frame::Log(std::string session, std::size_t slot, cache::BinlogRecord record) {
-  Frame f;
-  f.subcmd = Subcmd::kLog;
-  f.session_id = std::move(session);
-  f.slot_id = slot;
-  f.record = std::move(record);
-  return f;
+  return Frame{.subcmd = Subcmd::kLog,
+               .session_id = std::move(session),
+               .slot_id = slot,
+               .record = std::move(record)};
 }
 
 Frame Frame::Begin(std::string session, bool reset) {
-  Frame f;
-  f.subcmd = Subcmd::kBegin;
-  f.session_id = std::move(session);
-  f.reset = reset;
-  return f;
+  return Frame{.subcmd = Subcmd::kBegin, .session_id = std::move(session), .reset = reset};
 }
 
 Frame Frame::Done(std::string session, std::vector<std::pair<std::size_t, std::uint64_t>> slots) {
-  Frame f;
-  f.subcmd = Subcmd::kDone;
-  f.session_id = std::move(session);
-  f.slot_positions = std::move(slots);
-  return f;
+  return Frame{.subcmd = Subcmd::kDone,
+               .session_id = std::move(session),
+               .slot_positions = std::move(slots)};
 }
 
 std::string EncodeFrame(const Frame& frame) {
@@ -201,8 +189,10 @@ std::optional<Frame> DecodeFrame(std::span<const std::string_view> args) {
 
 std::optional<Frame> DecodeFrame(std::string_view wire) {
   std::vector<std::string_view> args;
-  const auto parsed =
-      protocol::UnpackBulkArray(wire, &args, redis::RespLimits{wire.size(), kMaxFrameElements, 1});
+  const auto parsed = protocol::UnpackBulkArray(
+      wire, &args,
+      redis::RespLimits{
+          .max_bulk_bytes = wire.size(), .max_array_elements = kMaxFrameElements, .max_depth = 1});
   if (parsed.status != redis::RespStatus::kOk || parsed.consumed != wire.size()) {
     return std::nullopt;
   }
