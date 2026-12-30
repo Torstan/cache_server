@@ -151,7 +151,33 @@ if(CACHE_SERVER_TRAP_UB AND CACHE_SERVER_SANITIZER STREQUAL "none")
   endif()
 endif()
 
+if(UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND
+   CMAKE_VERSION VERSION_GREATER_EQUAL "3.19")
+  # thirdparty/libco appends GCC-style -export-dynamic on Linux; Clang requires -rdynamic.
+  set(_libco_clang_fix "${CMAKE_CURRENT_BINARY_DIR}/libco_clang_link_fix.cmake")
+  file(WRITE "${_libco_clang_fix}"
+    "function(_cache_fix_libco_linker_flags)\n"
+    "  string(REPLACE \"-export-dynamic\" \"-rdynamic\" CMAKE_EXE_LINKER_FLAGS \"\${CMAKE_EXE_LINKER_FLAGS}\")\n"
+    "  set(CMAKE_EXE_LINKER_FLAGS \"\${CMAKE_EXE_LINKER_FLAGS}\" PARENT_SCOPE)\n"
+    "endfunction()\n"
+    "cmake_language(DEFER CALL _cache_fix_libco_linker_flags)\n")
+  set(CMAKE_PROJECT_libco_INCLUDE "${_libco_clang_fix}")
+endif()
 add_subdirectory(thirdparty/libco)
+
+if(UNIX AND NOT APPLE AND
+   CACHE_SERVER_SANITIZER MATCHES "^(asan|asan_ubsan|ubsan|tsan)$" AND
+   TARGET test_runtime_boundaries)
+  # thirdparty/libco's internal test_runtime_boundaries is incompatible with Linux
+  # ASan/UBSan/TSan (un-annotated assembly fiber stacks during exception unwinding,
+  # deliberate nullptr calls against glibc __nonnull, and custom global operator new
+  # colliding with static libclang_rt.tsan_cxx plus close() interposition).
+  # Keep it enabled on Linux Release/Trap/Integer and all macOS builds; exclude only
+  # this thirdparty test target on Linux ASan/UBSan/TSan without weakening any
+  # cache_server target or test.
+  set_target_properties(test_runtime_boundaries PROPERTIES EXCLUDE_FROM_ALL TRUE)
+  set_tests_properties(test_runtime_boundaries DIRECTORY thirdparty/libco PROPERTIES DISABLED TRUE)
+endif()
 
 file(GLOB_RECURSE CACHE_CORE_SRCS CONFIGURE_DEPENDS src/*.cpp)
 list(FILTER CACHE_CORE_SRCS EXCLUDE REGEX ".*/main\\.cpp$")

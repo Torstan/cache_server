@@ -99,7 +99,7 @@ python3 tests/compare_cache_servers.py 127.0.0.1:7401 127.0.0.1:7402
 make test
 ```
 
-`make test` 按快失败顺序串行强制执行以下全部 10 项检查（任一阶段失败即中止，不静默跳过）：
+`make test` 按快失败顺序串行强制执行以下全部提交前检查（任一阶段失败即中止，不静默跳过）：
 
 1. **`make test-fast`**：以严格编译器告警（`-Werror`，Clang 额外启用 `-Wthread-safety`、`-Wdangling`、`-Wdangling-gsl`、`-Wshorten-64-to-32` 及 `repl_frame.cpp` 专属 `-Wunsafe-buffer-usage`，隔离 `thirdparty/`）与默认生产加固（`CACHE_SERVER_HARDEN=ON`）构建项目并生成 `build/compile_commands.json`，通过 CTest 运行全部 14 项用例（C++ 单测、`server_lifecycle_test`、Lint 自测、Redis 兼容用例、网络 I/O 用例、复制集成用例、数据比对工具单测及已注册 libco 用例），随后运行 `scripts/lint.sh all build`（`.clang-format` 与 `.clang-tidy`，含 `tests/formal/fuzz_public_contracts.cpp`）。
 2. **`make test-debug-stl`**：Debug STL 模式（`build-debug-stl`，libc++ DEBUG / libstdc++ `_GLIBCXX_DEBUG`）运行 `cache_tests`。
@@ -107,10 +107,11 @@ make test
 4. **`make spec-proof`**：单文件 Lean 4 校验 `CACHE.REPL` 复制协议不变量（`0 sorry`）。
 5. **`make spec-genmc`**：Docker GenMC 在 RC11 与 ARMv8 弱内存模型下穷尽检验 EBR 槽读协议与 SPSC 退休环/退出交接模型。
 6. **`make spec-chaos`**：Release 多线程主从复制 + 过期清理 + 动态 binlog 预算混沌收敛检验。
-7. **`make test-sanitizers`**：依次运行 `test-asan`（`cache_tests` 启用栈 UAR 检测）、`test-ubsan`、`test-tsan`，以及 Clang 下的 `test-integer`。
+7. **`make test-sanitizers`**：依次运行 `test-asan`（`cache_tests` 启用栈 UAR 检测）、`test-ubsan`、`test-tsan`，以及 Clang 下的 `test-integer`（注：Linux 下仅第三方子模块测试 `thirdparty/libco` 的 `test_runtime_boundaries` 在 ASan/UBSan/TSan 中禁用，其余 13 项含全部 `cache_server` 测试满血运行；Linux Release/Trap/Integer 与 macOS 全模式运行全部 14 项）。
 8. **`make spec-chaos-asan`**：ASan（含栈 UAR 检测）混沌收敛检验。
 9. **`make spec-chaos-tsan`**：TSan 混沌收敛检验。
 10. **`make spec-fuzz`**：LLVM libFuzzer + ASan/UBSan/Integer 黑盒契约模糊测试（默认 `FUZZ_TIME=20`，可覆写）。
+11. **`make test-linux`**（仅非 Linux 宿主机自动触发）：通过 [`scripts/test_linux_docker.sh`](scripts/test_linux_docker.sh) 在本地 Ubuntu 24.04 Clang + libstdc++ Docker 容器中（只读挂载源码 + 持久化增量构建卷，不污染宿主机 `build*/`）复跑 Linux 全套检查（`test-fast`、`test-debug-stl`、`test-trap`、`spec-chaos`、`test-sanitizers`、`spec-chaos-asan`、`spec-chaos-tsan`、`spec-fuzz`），验证 Linux 专有路径（`_FORTIFY_SOURCE=3`、`_GLIBCXX_ASSERTIONS`/`_GLIBCXX_DEBUG`、`SYS_membarrier`、`TCP_QUICKACK`）。可单独运行 `make test-linux`（支持 `LINUX_TEST_PLATFORM=linux/amd64` 测 x86_64、`LINUX_TEST_CLEAN=1` 清空容器构建卷）。
 
 安装仓库自带的 Git `pre-commit` 钩子（[`scripts/hooks/pre-commit`](scripts/hooks/pre-commit)，通过 `git config core.hooksPath scripts/hooks` 在每次 `git commit` 前自动运行 `make test`）：
 

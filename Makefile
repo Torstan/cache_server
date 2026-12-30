@@ -1,4 +1,4 @@
-.PHONY: all init update update-jemalloc update-libco update-cpp_util clean status help configure build format lint test test-fast test-redis build-asan test-asan build-ubsan test-ubsan build-tsan test-tsan build-integer test-integer build-debug-stl test-debug-stl build-trap test-trap test-sanitizers spec-proof spec-chaos spec-chaos-asan spec-chaos-tsan spec-fuzz spec-genmc spec-diff-redis install-hooks
+.PHONY: all init update update-jemalloc update-libco update-cpp_util clean status help configure build format lint test test-fast test-linux test-redis build-asan test-asan build-ubsan test-ubsan build-tsan test-tsan build-integer test-integer build-debug-stl test-debug-stl build-trap test-trap test-sanitizers spec-proof spec-chaos spec-chaos-asan spec-chaos-tsan spec-fuzz spec-genmc spec-diff-redis install-hooks
 
 ASAN_OPTIONS ?= halt_on_error=1:abort_on_error=0:detect_stack_use_after_return=0
 ASAN_PURE_OPTIONS ?= halt_on_error=1:abort_on_error=0:detect_stack_use_after_return=1
@@ -43,6 +43,9 @@ test-fast: build
 	cd build && ctest --output-on-failure
 	bash scripts/lint.sh all build
 
+test-linux:
+	bash scripts/test_linux_docker.sh
+
 test:
 	$(MAKE) test-fast
 	$(MAKE) test-debug-stl
@@ -54,6 +57,9 @@ test:
 	$(MAKE) spec-chaos-asan
 	$(MAKE) spec-chaos-tsan
 	$(MAKE) spec-fuzz
+	@if [ "$$(uname -s)" != "Linux" ]; then \
+		$(MAKE) test-linux; \
+	fi
 
 test-redis: build
 	bash tests/redis/run_local_unit_tests.sh
@@ -183,6 +189,7 @@ help:
 	@echo "  make lint"
 	@echo "  make test            (mandatory full pre-commit gate)"
 	@echo "  make test-fast       (Release Hardened CTest + lint)"
+	@echo "  make test-linux      (Ubuntu 24.04 Docker full Linux gate)"
 	@echo "  make test-asan"
 	@echo "  make test-ubsan"
 	@echo "  make test-tsan"

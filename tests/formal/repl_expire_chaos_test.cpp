@@ -2,7 +2,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -23,15 +25,20 @@
 namespace {
 
 #if defined(__clang__)
-__attribute__((no_sanitize("unsigned-integer-overflow")))
+#define CHAOS_ALLOW_UNSIGNED_WRAP __attribute__((no_sanitize("unsigned-integer-overflow")))
+#else
+#define CHAOS_ALLOW_UNSIGNED_WRAP
 #endif
-std::uint64_t NextRand(std::uint64_t* state) noexcept {
+
+CHAOS_ALLOW_UNSIGNED_WRAP std::uint64_t NextRand(std::uint64_t* state) noexcept {
   *state += 0x9E3779B97F4A7C15ULL;
   std::uint64_t z = *state;
   z = (z ^ (z >> 30U)) * 0xBF58476D1CE4E5B9ULL;
   z = (z ^ (z >> 27U)) * 0x94D049BB133111EBULL;
   return z ^ (z >> 31U);
 }
+
+#undef CHAOS_ALLOW_UNSIGNED_WRAP
 
 std::string CanonicalKeyState(command::CommandDispatcher& disp, cache::CacheEngine& eng,
                               const std::string& key, std::uint64_t now_us) {
@@ -78,9 +85,7 @@ std::string CanonicalKeyState(command::CommandDispatcher& disp, cache::CacheEngi
   return out;
 }
 
-}  // namespace
-
-int main(int argc, char** argv) {
+int RunChaosTest(int argc, char** argv) {
   int storm_ms = 2000;
   if (argc >= 2) {
     char* end = nullptr;
@@ -360,4 +365,18 @@ int main(int argc, char** argv) {
             << " reads=" << read_ops.load() << " polls=" << poll_rounds.load()
             << " — master, rep_a, and rep_b converged identically\n";
   return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  try {
+    return RunChaosTest(argc, argv);
+  } catch (const std::exception& ex) {
+    std::fprintf(stderr, "[FAIL] repl_expire_chaos_test exception: %s\n", ex.what());
+    return 1;
+  } catch (...) {
+    std::fprintf(stderr, "[FAIL] repl_expire_chaos_test unknown exception\n");
+    return 1;
+  }
 }

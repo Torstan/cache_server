@@ -49,7 +49,7 @@ jobs:
       - name: Install toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang clang-format clang-tidy cmake tcl lsof python3
+          sudo apt-get install -y clang clang-format clang-tidy cmake libclang-rt-18-dev tcl lsof python3
       - name: Run ${{ matrix.san }} tests
         run: make test-${{ matrix.san }}
       - name: Run chaos stress under ${{ matrix.san }}
@@ -100,7 +100,7 @@ jobs:
       - name: Install LLVM fuzzer toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang
+          sudo apt-get install -y clang libclang-rt-18-dev
       - name: Run libFuzzer black-box contracts
         run: make spec-fuzz FUZZ_CXX=clang++ FUZZ_TIME=30
       - name: Run GenMC weak-memory EBR proofs (RC11 & ARMv8)

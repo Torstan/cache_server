@@ -167,7 +167,7 @@ bool WriteAllBlockingPoll(int fd, std::string_view bytes, const std::atomic<bool
           *fatal_revents = POLLERR;
           return 1;
         }
-        struct pollfd pfd{};
+        pollfd pfd{};
         pfd.fd = fd;
         pfd.events = POLLOUT;
         const int prc = ::poll(&pfd, 1, kReplWritePollTimeoutMs);

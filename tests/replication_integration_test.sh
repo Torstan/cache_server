@@ -180,24 +180,40 @@ expect "master EXPIRE k1"     "1"  "$(cli_master EXPIRE k1 200)"
 expect "master SET disposable" "OK" "$(cli_master SET disposable bye)"
 expect "master DEL disposable" "1"  "$(cli_master DEL disposable)"
 
-# Wait for asynchronous replication (link reconnects every ~1s). Poll
-# sentinels from the verified final state so we do not read before trailing
-# slot logs, such as SET+DEL, have both applied.
+# Wait for asynchronous replication (link reconnects every ~1s). Replication is
+# asynchronous per slot, so poll terminal states across all mutated slots rather
+# than only k4/disposable (a poll midway through writes can observe k4=111 and
+# disposable=0 before later slots such as z1/ttlkey have been written).
 wait_for_convergence() {
   local port="$1"
   local label="$2"
   local deadline=$(( SECONDS + 30 ))
-  local got_k4=""
-  local got_disposable=""
+  local got_k3="" got_k4="" got_ttl_k1="" got_h1_c="" got_h1_b=""
+  local got_s1_m2="" got_s1_m3="" got_z1_m2="" got_z1_m3=""
+  local got_ttlkey="" got_disposable=""
   while (( SECONDS < deadline )); do
+    got_k3="$(redis_command "${port}" GET k3 2>&1 || true)"
     got_k4="$(redis_command "${port}" GET k4 2>&1 || true)"
+    got_ttl_k1="$(redis_command "${port}" TTL k1 2>&1 || true)"
+    got_h1_c="$(redis_command "${port}" HGET h1 c 2>&1 || true)"
+    got_h1_b="$(redis_command "${port}" HEXISTS h1 b 2>&1 || true)"
+    got_s1_m2="$(redis_command "${port}" SISMEMBER s1 m2 2>&1 || true)"
+    got_s1_m3="$(redis_command "${port}" SISMEMBER s1 m3 2>&1 || true)"
+    got_z1_m2="$(redis_command "${port}" ZSCORE z1 m2 2>&1 || true)"
+    got_z1_m3="$(redis_command "${port}" ZSCORE z1 m3 2>&1 || true)"
+    got_ttlkey="$(redis_command "${port}" GET ttlkey 2>&1 || true)"
     got_disposable="$(redis_command "${port}" EXISTS disposable 2>&1 || true)"
-    if [[ "${got_k4}" == "111" && "${got_disposable}" == "0" ]]; then
+    if [[ "${got_k3}" == "hello world" && "${got_k4}" == "111" &&
+          "${got_ttl_k1}" =~ ^[0-9]+$ && "${got_ttl_k1}" -gt 0 &&
+          "${got_h1_c}" == "3" && "${got_h1_b}" == "0" &&
+          "${got_s1_m2}" == "1" && "${got_s1_m3}" == "0" &&
+          "${got_z1_m2}" == "2" && -z "${got_z1_m3}" &&
+          "${got_ttlkey}" == "v" && "${got_disposable}" == "0" ]]; then
       return 0
     fi
     sleep 0.2
   done
-  echo "FAIL [${label}]: timed out waiting for replica convergence (k4='${got_k4}', disposable='${got_disposable}')" >&2
+  echo "FAIL [${label}]: timed out waiting for replica convergence (k3='${got_k3}', k4='${got_k4}', ttl_k1='${got_ttl_k1}', h1_c='${got_h1_c}', s1_m2='${got_s1_m2}', z1_m2='${got_z1_m2}', ttlkey='${got_ttlkey}', disposable='${got_disposable}')" >&2
   exit 1
 }
 

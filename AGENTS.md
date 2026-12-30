@@ -13,7 +13,7 @@
 | `src/` | 核心 C++17 实现：`net/`、`protocol/`、`command/`、`cache/`、`expire/`、`repl/`、`common/`、`main.cpp` |
 | `tests/` | C++ 单测（`*_test.cpp`）、Redis 6.2 兼容测试（`tests/redis/`）、网络 I/O 与主从复制集成测试、实例比对工具及可选黑盒/形式化验证（`tests/formal/`） |
 | `spec/lean/` | 单文件 Lean 4 复制协议规范（[`ReplSpec.lean`](spec/lean/ReplSpec.lean)，无 Lake 工程） |
-| `scripts/` | 格式化与静态分析入口（[`lint.sh`](scripts/lint.sh)）及受版本控制的 Git 钩子（[`hooks/pre-commit`](scripts/hooks/pre-commit)） |
+| `scripts/` | 格式化与静态分析入口（[`lint.sh`](scripts/lint.sh)）、本地 Linux Docker 验证脚本（[`test_linux_docker.sh`](scripts/test_linux_docker.sh)）及受版本控制的 Git 钩子（[`hooks/pre-commit`](scripts/hooks/pre-commit)） |
 | `benchmark/` | 与 `redis-server` 的直连对比压测脚本（[`run_compare.py`](benchmark/run_compare.py)）、原始数据与历史报告 |
 | `thirdparty/` | Git 子模块（`libco`、`cpp_util`、`jemalloc`），与本项目 `-Werror` 及 Lint 隔离 |
 | `.codegraph/` | 本地 CodeGraph 索引（存在时按全局规则优先用于代码定位） |
@@ -32,7 +32,7 @@
 - **内存与并发安全**：禁止引入 UAF、数据竞争或未定义行为；跨线程共享槽根必须经 `EbrDomain` 保护与 `SlotRoot` 原子发布，槽写操作必须受 `write_mutex_` 串行化；关闭 fd 前必须先执行 `co::FdWatcher::detach()`。
 - **复制与过期确定性**：主从重放结果必须确定（如 `SPOP` 记录确定操作而非随机弹出）；副本关闭本地 binlog 并拒绝写命令；未达到批次 `DONE` 目标或仍需快照的槽不得对副本读开放，必须返回 `TRYAGAIN`。
 - **协议与格式兼容**：未经明确决策不得破坏 RESP2 线协议、既有错误语义、`CACHE.REPL` 帧格式或 `CACHE.SNAPSHOT.V1` 编码兼容。
-- **门禁不可降级**：提交前必须通过全量 `make test`（覆盖 `test-fast`、Debug STL、UB Trap、Lean 4、GenMC、Release/ASan/TSan 混沌压测、全套 Sanitizer 与 libFuzzer），可通过 `make install-hooks` 启用 Git `pre-commit` 钩子自动拦截；禁止通过放宽告警/Lint、跳过用例、削弱断言或以 `make test-fast` 替代 `make test` 换取提交通过。
+- **门禁不可降级**：提交前必须通过全量 `make test`（覆盖 `test-fast`、Debug STL、UB Trap、Lean 4、GenMC、Release/ASan/TSan 混沌压测、全套 Sanitizer、libFuzzer，以及非 Linux 宿主机自动执行的 `test-linux` Ubuntu 24.04 Docker 全套验证），可通过 `make install-hooks` 启用 Git `pre-commit` 钩子自动拦截；禁止通过放宽告警/Lint、跳过用例、削弱断言或以 `make test-fast` 替代 `make test` 换取提交通过。
 
 ## 文档写区与规格入口
 
@@ -66,7 +66,7 @@
 
 - 遵循用户目录 `~/.agents/AGENTS.md` 的文件访问边界、设计范围控制、工程流程、复核与提交授权规则。
 - 维护边界时从规则归属处修改：协议改动核对 [`RespCodec`](src/protocol/resp_codec.h)、网络入口与协议集成用例；命令改动核对分派的读写分类、副本读检查与复制重放；存储改动核对槽锁、EBR、序号与过期语义；复制改动核对主节点批次、线协议、副本应用及客户端可见性。
-- 每次提交代码前，必须在仓库根目录运行全量 `make test` 确认全部提交前门禁通过（可通过 `make install-hooks` 安装 [`scripts/hooks/pre-commit`](scripts/hooks/pre-commit) 在 `git commit` 前机械触发）。`make test` 按快失败顺序强制执行：`test-fast`（`-Werror` + Clang `-Wthread-safety`/`-Wdangling`/`-Wdangling-gsl`/`-Wshorten-64-to-32`/`repl_frame.cpp` `-Wunsafe-buffer-usage` + `CACHE_SERVER_HARDEN=ON` + 14 项 CTest + `scripts/lint.sh all build`）、`test-debug-stl`、`test-trap`（`CACHE_SERVER_TRAP_UB=ON`）、`spec-proof`（Lean 4）、`spec-genmc`（Docker RC11 & ARMv8 槽读与 SPSC 退休环双模型）、`spec-chaos`、`test-sanitizers`（ASan / UBSan / TSan / Clang Integer）、`spec-chaos-asan`、`spec-chaos-tsan` 与 `spec-fuzz`（配套并行 CI 配置见 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)）。开发期快速自测可用 `make test-fast`、`make format`、`make lint`，但不替代提交前 `make test`。[构建说明](README.md#构建) · [测试与 Lint 说明](README.md#测试与-lint) · [Redis 6.2 命令兼容范围](tests/redis/unit/manifest.json)
+- 每次提交代码前，必须在仓库根目录运行全量 `make test` 确认全部提交前门禁通过（可通过 `make install-hooks` 安装 [`scripts/hooks/pre-commit`](scripts/hooks/pre-commit) 在 `git commit` 前机械触发）。`make test` 按快失败顺序强制执行：`test-fast`（`-Werror` + Clang `-Wthread-safety`/`-Wdangling`/`-Wdangling-gsl`/`-Wshorten-64-to-32`/`repl_frame.cpp` `-Wunsafe-buffer-usage` + `CACHE_SERVER_HARDEN=ON` + 14 项 CTest + `scripts/lint.sh all build`）、`test-debug-stl`、`test-trap`（`CACHE_SERVER_TRAP_UB=ON`）、`spec-proof`（Lean 4）、`spec-genmc`（Docker RC11 & ARMv8 槽读与 SPSC 退休环双模型）、`spec-chaos`、`test-sanitizers`（ASan / UBSan / TSan / Clang Integer）、`spec-chaos-asan`、`spec-chaos-tsan`、`spec-fuzz`，以及非 Linux 宿主机自动执行的 `test-linux`（[`scripts/test_linux_docker.sh`](scripts/test_linux_docker.sh)，Ubuntu 24.04 Clang + libstdc++ 容器全套验证；Linux ASan/UBSan/TSan 下仅禁用第三方子模块测试 `thirdparty/libco` 的 `test_runtime_boundaries`，其余 13 项含全部 `cache_server` 测试满血执行；配套并行 CI 配置见 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)）。开发期快速自测可用 `make test-fast`、`make format`、`make lint`，但不替代提交前 `make test`。[构建说明](README.md#构建) · [测试与 Lint 说明](README.md#测试与-lint) · [Redis 6.2 命令兼容范围](tests/redis/unit/manifest.json)
 - 复制一致性变更同时核对 [C++ 回归用例](tests/replication_regression_test.cpp) 与 [主从进程集成用例](tests/replication_integration_test.sh)；比对工具单测入口为 `python3 -B tests/compare_cache_servers_test.py`。
 - 上述形式化与黑盒寻错目标均可单独复跑；如需对照真实 Docker Redis 做协议差分，运行 `make spec-diff-redis`（[验证说明](README.md#形式化协议证明与黑盒寻错检验) · [D006](DECISIONS.md#d006-精简-lean-4-形式化证明至单文件复制协议规范并以三类无耦合黑盒工具主攻生产缺陷)）。
 - 热点变更可按 [性能压测](README.md#性能压测) 使用 [`benchmark/run_compare.py`](benchmark/run_compare.py) 对照相同负载。
