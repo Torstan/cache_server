@@ -1,551 +1,1481 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="auto">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="cache_server 的客户端请求、槽内存储、过期与主从复制架构">
-  <title>cache_server · 中文架构图</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='5' fill='%230d1520'/%3E%3Cpath d='M7 9h18v6H7zm0 9h18v6H7z' fill='none' stroke='%237cc0f0' stroke-width='2'/%3E%3C/svg%3E">
+  <meta name="description" content="cache_server 当前实现架构图：分层总图、请求与协程路径、热冷槽与非对称 EBR、过期与维护循环、多路复用主从复制及运行时依赖">
+  <title>cache_server · 系统架构图</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230b1120'/%3E%3Cpath d='M7 9h18v5H7zm0 9h18v5H7z' fill='none' stroke='%2360a5fa' stroke-width='2'/%3E%3C/svg%3E">
   <style>
     :root {
       color-scheme: light dark;
-      --bg: #f2f6fa;
-      --surface: #fff;
-      --grid: #e9eff5;
-      --border: #d6e0ea;
-      --line: #687b8d;
-      --text: #0f1a26;
-      --dim: #4d6074;
-      --accent: #a34700;
-      --info: #145f99;
-      --focus-fill: #e9f3fb;
-      --mono: "IBM Plex Mono", ui-monospace, Menlo, monospace;
-      --sans: "IBM Plex Sans", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
-      --radius: .5rem;
+      --bg: #f5f7fb;
+      --surface: #ffffff;
+      --surface-alt: #f8fafc;
+      --grid: #e8eef6;
+      --border: #d5dfec;
+      --border-strong: #b7c6d9;
+      --line: #5b6e84;
+      --text: #0f172a;
+      --dim: #475569;
+      --muted: #64748b;
+      --primary: #1d4ed8;
+      --primary-fill: #eff6ff;
+      --primary-border: #93c5fd;
+      --teal: #0f766e;
+      --teal-fill: #f0fdfa;
+      --teal-border: #5eead4;
+      --amber: #b45309;
+      --amber-fill: #fffbeb;
+      --amber-border: #fcd34d;
+      --rose: #be123c;
+      --rose-fill: #fff1f2;
+      --rose-border: #fda4af;
+      --mono: "IBM Plex Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
+      --sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+      --radius: 10px;
+      --radius-sm: 6px;
+      --shadow: 0 1px 2px rgba(15, 23, 42, .05), 0 6px 20px rgba(15, 23, 42, .04);
     }
+
     @media (prefers-color-scheme: dark) {
-      :root {
-        --bg: #0d1520;
-        --surface: #132031;
-        --grid: #19283b;
-        --border: #283c55;
-        --line: #8196ae;
-        --text: #e3ecf5;
-        --dim: #adbfd1;
-        --accent: #ffb547;
-        --info: #8bcaf5;
-        --focus-fill: #1b344d;
+      :root[data-theme="auto"] {
+        --bg: #0b1120;
+        --surface: #111c2d;
+        --surface-alt: #0f172a;
+        --grid: #18263b;
+        --border: #24364f;
+        --border-strong: #374f70;
+        --line: #8aa0ba;
+        --text: #e2e8f0;
+        --dim: #b0c2d8;
+        --muted: #8ea4be;
+        --primary: #60a5fa;
+        --primary-fill: #142844;
+        --primary-border: #3b82f6;
+        --teal: #2dd4bf;
+        --teal-fill: #102d30;
+        --teal-border: #14b8a6;
+        --amber: #fbbf24;
+        --amber-fill: #2d2210;
+        --amber-border: #d97706;
+        --rose: #fb7185;
+        --rose-fill: #331522;
+        --rose-border: #e11d48;
+        --shadow: 0 1px 2px rgba(0, 0, 0, .3), 0 8px 24px rgba(0, 0, 0, .25);
       }
     }
-    * { box-sizing: border-box; }
-    html { font-size: 17px; scroll-padding-top: 4.5rem; }
-    body { margin: 0; background: var(--bg); color: var(--text); font: 1rem/1.6 var(--sans); }
-    a { color: var(--info); text-underline-offset: .2em; }
-    a:focus-visible, [tabindex]:focus-visible {
-      outline: 2px solid var(--accent);
-      outline-offset: .2rem;
+
+    :root[data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #0b1120;
+      --surface: #111c2d;
+      --surface-alt: #0f172a;
+      --grid: #18263b;
+      --border: #24364f;
+      --border-strong: #374f70;
+      --line: #8aa0ba;
+      --text: #e2e8f0;
+      --dim: #b0c2d8;
+      --muted: #8ea4be;
+      --primary: #60a5fa;
+      --primary-fill: #142844;
+      --primary-border: #3b82f6;
+      --teal: #2dd4bf;
+      --teal-fill: #102d30;
+      --teal-border: #14b8a6;
+      --amber: #fbbf24;
+      --amber-fill: #2d2210;
+      --amber-border: #d97706;
+      --rose: #fb7185;
+      --rose-fill: #331522;
+      --rose-border: #e11d48;
+      --shadow: 0 1px 2px rgba(0, 0, 0, .3), 0 8px 24px rgba(0, 0, 0, .25);
     }
-    h1, h2, h3, p, figure { margin: 0; }
-    h1 { font-size: clamp(2rem, 4.5vw, 3.5rem); line-height: 1.12; letter-spacing: -.035em; }
-    h1 code { color: var(--text); font-size: .86em; font-weight: 600; }
-    h2 { font-size: 1.65rem; line-height: 1.25; letter-spacing: -.015em; }
-    h3 { font-size: 1rem; }
+
+    :root[data-theme="light"] {
+      color-scheme: light;
+    }
+
+    * { box-sizing: border-box; }
+    html { font-size: 16px; scroll-padding-top: 4.5rem; scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font: 1rem/1.65 var(--sans);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a { color: var(--primary); text-decoration: none; }
+    a:hover { text-decoration: underline; text-underline-offset: .2em; }
+    a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
+      outline: 2px solid var(--amber);
+      outline-offset: 2px;
+    }
+
+    h1, h2, h3, h4, p, figure { margin: 0; }
+    h1 { font-size: clamp(1.75rem, 3.2vw, 2.55rem); line-height: 1.18; letter-spacing: -.03em; font-weight: 700; }
+    h2 { font-size: 1.45rem; line-height: 1.3; letter-spacing: -.015em; font-weight: 700; }
+    h3 { font-size: 1.05rem; line-height: 1.35; font-weight: 650; }
     code, .mono { font-family: var(--mono); }
-    code { font-size: .88em; overflow-wrap: anywhere; }
-    .wrap { max-width: 67rem; margin-inline: auto; padding-inline: 1.5rem; }
-    .topbar { position: sticky; top: 0; z-index: 1; background: var(--bg); border-bottom: 1px solid var(--border); }
-    .topbar .wrap { display: flex; gap: 1.5rem; align-items: center; justify-content: space-between; }
-    .brand { font-size: .88rem; font-weight: 600; color: var(--text); text-decoration: none; }
-    nav { display: flex; gap: .25rem; align-items: stretch; flex-wrap: wrap; }
-    nav a { color: var(--dim); padding: .7rem .6rem .6rem; border-bottom: 2px solid transparent; text-decoration: none; font-size: .82rem; }
-    nav a:hover, nav a[aria-current] { color: var(--accent); border-bottom-color: currentColor; }
-    .lead { padding-top: 1.6rem; }
-    .lead p { max-width: 54rem; margin: .65rem 0 1.2rem; color: var(--dim); }
-    section + section { margin-top: 3.5rem; border-top: 1px solid var(--border); padding-top: 1.6rem; }
-    section > h2 + p { max-width: 52rem; margin: .65rem 0 1rem; color: var(--dim); }
+    code {
+      font-size: .86em;
+      padding: .08em .34em;
+      border-radius: 4px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      overflow-wrap: break-word;
+      word-break: normal;
+    }
+    .nowrap { white-space: nowrap; }
+    h1 code { font-size: .88em; padding: .04em .28em; }
+
+    .wrap { max-width: 74rem; margin-inline: auto; padding-inline: 1.5rem; }
+
+    /* Top bar */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: color-mix(in srgb, var(--bg) 90%, transparent);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+    }
+    .topbar .wrap {
+      display: flex;
+      gap: 1rem;
+      align-items: center;
+      justify-content: space-between;
+      min-height: 3.4rem;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: .5rem;
+      font-size: .92rem;
+      font-weight: 700;
+      color: var(--text);
+      text-decoration: none;
+    }
+    .brand:hover { text-decoration: none; color: var(--primary); }
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 3px;
+      background: var(--primary);
+      display: inline-block;
+    }
+    nav { display: flex; gap: .15rem; align-items: center; flex-wrap: wrap; }
+    nav a {
+      color: var(--dim);
+      padding: .45rem .65rem;
+      border-radius: var(--radius-sm);
+      font-size: .85rem;
+      font-weight: 500;
+      text-decoration: none;
+      transition: background .15s ease, color .15s ease;
+    }
+    nav a:hover { background: var(--surface); color: var(--text); text-decoration: none; }
+    nav a[aria-current="location"] {
+      color: var(--primary);
+      background: var(--primary-fill);
+      font-weight: 600;
+    }
+    .theme-btn {
+      font: 500 .8rem/1 var(--sans);
+      color: var(--dim);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: .45rem .7rem;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: .35rem;
+    }
+    .theme-btn:hover { color: var(--text); border-color: var(--border-strong); }
+
+    /* Sections */
+    main { padding-bottom: 2rem; }
+    .lead { padding-top: 1.75rem; }
+    .lead-summary {
+      max-width: 62rem;
+      margin-top: .65rem;
+      font-size: 1.04rem;
+      color: var(--dim);
+    }
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: .75rem;
+      margin: 1.15rem 0 1.2rem;
+    }
+    .metric {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: .7rem .9rem;
+    }
+    .metric strong {
+      display: block;
+      font-size: .95rem;
+      color: var(--text);
+    }
+    .metric span {
+      display: block;
+      margin-top: .15rem;
+      font-size: .8rem;
+      color: var(--dim);
+    }
+
+    section + section {
+      margin-top: 3.4rem;
+      border-top: 1px solid var(--border);
+      padding-top: 2rem;
+    }
+    .section-head { margin-bottom: 1.1rem; }
+    .section-kicker {
+      display: inline-block;
+      font: 600 .75rem/1 var(--mono);
+      letter-spacing: .04em;
+      text-transform: uppercase;
+      color: var(--primary);
+      margin-bottom: .35rem;
+    }
+    .section-head p {
+      max-width: 62rem;
+      margin-top: .45rem;
+      color: var(--dim);
+      font-size: .96rem;
+    }
+    .io-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: .45rem .9rem;
+      margin-top: .7rem;
+      padding: .55rem .85rem;
+      border-radius: var(--radius-sm);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      font-size: .84rem;
+      color: var(--dim);
+    }
+    .io-strip b { color: var(--text); font-weight: 600; }
+
+    /* Interactive path filter */
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: .6rem 1rem;
+      margin-bottom: .75rem;
+    }
+    .filter-group {
+      display: flex;
+      flex-wrap: wrap;
+      gap: .4rem;
+    }
+    .filter-btn {
+      font: 500 .82rem/1.2 var(--sans);
+      color: var(--dim);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: .38rem .82rem;
+      cursor: pointer;
+      transition: all .15s ease;
+    }
+    .filter-btn:hover { color: var(--text); border-color: var(--border-strong); }
+    .filter-btn[aria-pressed="true"] {
+      color: var(--primary);
+      background: var(--primary-fill);
+      border-color: var(--primary-border);
+      font-weight: 600;
+    }
+    .filter-hint { font-size: .8rem; color: var(--muted); }
+
+    /* Diagram container & SVG styles */
     .diagram {
       overflow-x: auto;
       border: 1px solid var(--border);
       border-radius: var(--radius);
       background-color: var(--surface);
-      background-image: linear-gradient(var(--grid) 1px, transparent 1px), linear-gradient(90deg, var(--grid) 1px, transparent 1px);
+      background-image:
+        linear-gradient(var(--grid) 1px, transparent 1px),
+        linear-gradient(90deg, var(--grid) 1px, transparent 1px);
       background-size: 24px 24px;
+      box-shadow: var(--shadow);
     }
     svg { display: block; width: 100%; height: auto; }
-    .diagram svg { min-width: 62rem; }
-    svg text { fill: var(--text); font: 16px var(--sans); }
-    svg .title { font-size: 18px; font-weight: 600; }
-    svg .copy, svg .edge { font-size: 14px; fill: var(--dim); }
-    svg .edge { paint-order: stroke; stroke: var(--surface); stroke-width: 5px; stroke-linejoin: round; }
+    .diagram svg { min-width: 66rem; }
+    svg text { fill: var(--text); font: 14px var(--sans); }
+    svg .title { font-size: 15.5px; font-weight: 650; }
+    svg .copy { font-size: 12.5px; fill: var(--dim); }
+    svg .edge {
+      font-size: 12.5px;
+      font-weight: 500;
+      fill: var(--text);
+      paint-order: stroke;
+      stroke: var(--surface);
+      stroke-width: 5px;
+      stroke-linejoin: round;
+    }
+    svg .edge-sub {
+      font-size: 11.5px;
+      fill: var(--dim);
+      paint-order: stroke;
+      stroke: var(--surface);
+      stroke-width: 4px;
+      stroke-linejoin: round;
+    }
     svg .technical { font-family: var(--mono); }
-    svg .tier { fill: var(--dim); font-size: 14px; font-weight: 600; }
-    svg .node { fill: var(--surface); stroke: var(--line); stroke-width: 1; rx: 7; }
-    svg .primary { fill: var(--focus-fill); stroke: var(--info); }
-    svg .background { stroke-dasharray: 5 4; }
+    svg .tier { fill: var(--muted); font-size: 12.5px; font-weight: 700; letter-spacing: .02em; }
+    svg .node { fill: var(--surface); stroke: var(--line); stroke-width: 1.3; rx: 8; }
+    svg .node-primary { fill: var(--primary-fill); stroke: var(--primary); stroke-width: 1.6; rx: 8; }
+    svg .node-teal { fill: var(--teal-fill); stroke: var(--teal); stroke-width: 1.5; rx: 8; }
+    svg .node-side { fill: var(--amber-fill); stroke: var(--amber); stroke-width: 1.3; stroke-dasharray: 5 4; rx: 8; }
+    svg .node-replica { fill: var(--surface-alt); stroke: var(--primary-border); stroke-width: 1.4; rx: 8; }
+    svg .zone { fill: var(--surface-alt); fill-opacity: .62; stroke: var(--border-strong); stroke-width: 1.2; stroke-dasharray: 5 4; rx: 10; }
     svg .rule { fill: none; stroke: var(--border); stroke-width: 1; stroke-dasharray: 3 5; }
-    svg .arrow, svg .return { fill: none; stroke: var(--line); stroke-width: 1.7; marker-end: url(#arrow); }
-    svg .return { stroke-dasharray: 2 4; }
-    svg .async { fill: none; stroke: var(--info); stroke-width: 1.7; stroke-dasharray: 6 4; marker-end: url(#async-arrow); }
+    svg .arrow { fill: none; stroke: var(--line); stroke-width: 1.8; marker-end: url(#arrow); }
+    svg .arrow-primary { fill: none; stroke: var(--primary); stroke-width: 2; marker-end: url(#arrow-primary); }
+    svg .arrow-teal { fill: none; stroke: var(--teal); stroke-width: 1.9; marker-end: url(#arrow-teal); }
+    svg .return { fill: none; stroke: var(--line); stroke-width: 1.6; stroke-dasharray: 2 4; marker-end: url(#arrow); }
+    svg .async { fill: none; stroke: var(--amber); stroke-width: 1.8; stroke-dasharray: 6 4; marker-end: url(#arrow-amber); }
+    svg .fault { fill: none; stroke: var(--rose); stroke-width: 1.8; stroke-dasharray: 5 3; marker-end: url(#arrow-rose); }
     svg .arrow-tip { fill: var(--line); }
-    svg .async-tip { fill: var(--info); }
-    svg a:hover .node, svg a:focus-visible .node { stroke: var(--accent); stroke-width: 2; }
-    figcaption { color: var(--dim); font-size: .85rem; margin: .55rem 0 0; }
-    .legend { display: flex; flex-wrap: wrap; gap: .35rem 1.25rem; }
-    .legend span { display: inline-flex; align-items: center; gap: .4rem; }
-    .legend i { width: 1.6rem; border-top: 2px solid var(--line); }
-    .legend .reply { border-top-style: dotted; }
-    .legend .side { border-top: 2px dashed var(--info); }
-    .notes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.5rem; margin-top: 1.15rem; }
-    .notes > div { min-width: 0; padding: .65rem 0 0; border-top: 1px solid var(--border); }
-    .notes p { margin-top: .25rem; color: var(--dim); font-size: .92rem; }
-    .refs { margin-top: .9rem; color: var(--dim); font-size: .82rem; }
-    .refs a { display: inline-block; margin-right: .9rem; }
-    .flow-wrap { overflow-x: auto; }
+    svg .arrow-primary-tip { fill: var(--primary); }
+    svg .arrow-teal-tip { fill: var(--teal); }
+    svg .arrow-amber-tip { fill: var(--amber); }
+    svg .arrow-rose-tip { fill: var(--rose); }
+    svg a { cursor: pointer; }
+    svg a:hover .node, svg a:hover .node-primary, svg a:hover .node-teal, svg a:hover .node-side, svg a:hover .node-replica,
+    svg a:focus-visible .node, svg a:focus-visible .node-primary, svg a:focus-visible .node-teal, svg a:focus-visible .node-side, svg a:focus-visible .node-replica {
+      stroke: var(--amber);
+      stroke-width: 2.4;
+    }
+
+    /* Overview path highlight dim/focus */
+    #svg-overview.filtered .ov-item { opacity: .2; transition: opacity .18s ease; }
+    #svg-overview.filtered .ov-item.is-active { opacity: 1; }
+    #svg-overview .ov-item { transition: opacity .18s ease; }
+
+    figcaption {
+      color: var(--dim);
+      font-size: .84rem;
+      margin-top: .6rem;
+    }
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: .4rem 1.35rem;
+      align-items: center;
+    }
+    .legend span { display: inline-flex; align-items: center; gap: .45rem; }
+    .legend i { width: 1.6rem; border-top: 2px solid var(--line); display: inline-block; }
+    .legend .l-primary { border-top-color: var(--primary); }
+    .legend .l-teal { border-top-color: var(--teal); }
+    .legend .l-reply { border-top-style: dotted; }
+    .legend .l-side { border-top: 2px dashed var(--amber); }
+    .legend .l-fault { border-top: 2px dashed var(--rose); }
+
+    /* Structured HTML flows */
+    .flow-wrap { overflow-x: auto; padding: 1.15rem; }
     .flow {
       display: grid;
       grid-auto-flow: column;
-      grid-auto-columns: minmax(0, 1fr);
-      gap: 1.8rem;
+      grid-auto-columns: minmax(12.2rem, 1fr);
+      gap: 1.55rem;
       align-items: stretch;
       list-style: none;
       margin: 0;
-      padding: 1.3rem;
-      min-width: 53rem;
+      padding: 0;
+      min-width: 66rem;
     }
-    .flow li { position: relative; padding: .75rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
-    .flow li + li::before { content: "→"; position: absolute; color: var(--info); top: 50%; left: -1.45rem; transform: translateY(-50%); }
-    .flow strong { display: block; font-size: .92rem; }
-    .flow small { display: block; margin-top: .3rem; color: var(--dim); font-size: .82rem; line-height: 1.45; }
-    .flow .active { border-color: var(--info); background: var(--focus-fill); }
-    .state-title { margin-top: 1.3rem; margin-bottom: .5rem; }
-    .table-wrap { overflow-x: auto; }
-    table { width: 100%; min-width: 45rem; border-collapse: collapse; background: var(--surface); }
-    th, td { padding: .65rem .8rem; border: 1px solid var(--border); text-align: left; vertical-align: top; }
-    th { font-weight: 600; background: var(--focus-fill); }
-    td:first-child { width: 24%; }
-    footer { border-top: 1px solid var(--border); margin: 3.5rem 0 1.6rem; padding-top: 1rem; font-size: .85rem; }
+    .flow li {
+      position: relative;
+      padding: .85rem .9rem;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      background: var(--surface);
+    }
+    .flow li + li::before {
+      content: "→";
+      position: absolute;
+      color: var(--primary);
+      font-weight: 700;
+      font-size: 1.05rem;
+      top: 50%;
+      left: -1.18rem;
+      transform: translateY(-50%);
+    }
+    .flow .step-num {
+      display: inline-block;
+      font: 700 .72rem/1 var(--mono);
+      color: var(--primary);
+      background: var(--primary-fill);
+      border: 1px solid var(--primary-border);
+      padding: .18rem .42rem;
+      border-radius: 999px;
+      margin-bottom: .45rem;
+    }
+    .flow strong { display: block; font-size: .92rem; color: var(--text); }
+    .flow small {
+      display: block;
+      margin-top: .32rem;
+      color: var(--dim);
+      font-size: .82rem;
+      line-height: 1.5;
+    }
+    .flow li.active {
+      border-color: var(--primary);
+      background: var(--primary-fill);
+    }
+
+    /* Tabs / Dual cards */
+    .branch-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 1rem;
+      margin-top: 1.1rem;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1rem 1.15rem;
+    }
+    .card.accent-primary { border-top: 3px solid var(--primary); }
+    .card.accent-teal { border-top: 3px solid var(--teal); }
+    .card.accent-amber { border-top: 3px solid var(--amber); }
+    .card h3 { display: flex; align-items: center; gap: .5rem; margin-bottom: .5rem; }
+    .badge {
+      font: 600 .72rem/1 var(--mono);
+      padding: .2rem .45rem;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      color: var(--dim);
+    }
+    .badge.primary { color: var(--primary); background: var(--primary-fill); border-color: var(--primary-border); }
+    .badge.teal { color: var(--teal); background: var(--teal-fill); border-color: var(--teal-border); }
+    .badge.amber { color: var(--amber); background: var(--amber-fill); border-color: var(--amber-border); }
+    .badge.rose { color: var(--rose); background: var(--rose-fill); border-color: var(--rose-border); }
+    .card ul {
+      margin: .35rem 0 0;
+      padding-left: 1.15rem;
+      color: var(--dim);
+      font-size: .88rem;
+    }
+    .card li + li { margin-top: .35rem; }
+    .card p { color: var(--dim); font-size: .88rem; margin-top: .35rem; }
+
+    /* Tables */
+    .table-wrap {
+      overflow-x: auto;
+      margin-top: 1.1rem;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--surface);
+    }
+    table {
+      width: 100%;
+      min-width: 48rem;
+      border-collapse: collapse;
+      font-size: .88rem;
+    }
+    th, td {
+      padding: .72rem .9rem;
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+      vertical-align: top;
+    }
+    tr:last-child td { border-bottom: 0; }
+    th {
+      font-weight: 650;
+      font-size: .82rem;
+      color: var(--text);
+      background: var(--surface-alt);
+      white-space: nowrap;
+    }
+    td { color: var(--dim); }
+    td:first-child { color: var(--text); font-weight: 550; }
+    .sub-heading {
+      margin-top: 1.6rem;
+      margin-bottom: .6rem;
+      font-size: 1.05rem;
+    }
+
+    /* Reference links */
+    .refs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: .4rem .85rem;
+      margin-top: 1rem;
+      padding-top: .8rem;
+      border-top: 1px dashed var(--border);
+      font-size: .82rem;
+      color: var(--muted);
+    }
+    .refs::before {
+      content: "源码与契约：";
+      font-weight: 600;
+      color: var(--dim);
+    }
+
+    footer {
+      border-top: 1px solid var(--border);
+      margin: 3.4rem 0 1.6rem;
+      padding-top: 1.1rem;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: .6rem 1.2rem;
+      font-size: .84rem;
+      color: var(--muted);
+    }
+
+    @media (max-width: 900px) {
+      .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .branch-grid { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 560px) {
+      .metrics { grid-template-columns: 1fr; }
+      .wrap { padding-inline: 1rem; }
+    }
   </style>
 </head>
 <body>
   <header class="topbar">
     <div class="wrap">
-      <a class="brand mono" href="#overview">cache_server</a>
-      <nav aria-label="架构导航">
-        <a href="#overview" aria-current="location">总图</a>
-        <a href="#request">请求</a>
-        <a href="#storage">槽存储</a>
-        <a href="#expiry">过期</a>
-        <a href="#replication">复制</a>
+      <a class="brand mono" href="#overview"><span class="brand-dot" aria-hidden="true"></span>cache_server</a>
+      <nav aria-label="架构章节导航">
+        <a href="#overview" aria-current="location">分层总图</a>
+        <a href="#request">请求与协程</a>
+        <a href="#storage">槽存储与 EBR</a>
+        <a href="#expiry">过期与维护</a>
+        <a href="#replication">主从复制</a>
         <a href="#dependencies">运行时依赖</a>
       </nav>
+      <button type="button" class="theme-btn" id="theme-toggle" aria-label="切换页面主题">主题：自动</button>
     </div>
   </header>
 
   <main class="wrap">
+    <!-- ==================== 1. OVERVIEW ==================== -->
     <section id="overview" aria-labelledby="overview-title">
       <div class="lead">
-        <h1 id="overview-title"><code>cache_server</code> 架构图</h1>
-        <p>RESP2 客户端读写进程内缓存。工作线程处理请求，哈希槽保存数据，副本按槽从主节点异步拉取更新。</p>
+        <h1 id="overview-title"><code>cache_server</code> 系统架构图</h1>
+        <p class="lead-summary">
+          面向本地回环（<code>127.0.0.1</code>）的 C++20 纯内存 RESP2 键值缓存服务：工作线程无锁并发读热槽、单槽写锁发布不可变槽根，主节点经独立复制线程与后台维护循环异步驱动多副本收敛、过期回收与离线 EBR 内存释放。
+        </p>
+      </div>
+
+      <div class="metrics" aria-label="关键架构规模与边界">
+        <div class="metric">
+          <strong>100,003 哈希槽</strong>
+          <span><code>FNV-1a 64 % 100003</code> 路由；热根指针表 781 KiB 常驻 L2</span>
+        </div>
+        <div class="metric">
+          <strong>47 条 RESP2 命令</strong>
+          <span>字符串 / 哈希 / 集合 / 有序集合 / 键过期 / <code>SCAN</code>，全路径直写</span>
+        </div>
+        <div class="metric">
+          <strong>无锁读 &amp; 零阻塞快照</strong>
+          <span>读与快照经 <code>EbrGuard</code> 原子捕获 <code>SlotRoot</code>，不碰槽写锁</span>
+        </div>
+        <div class="metric">
+          <strong>纯内存 + 异步复制</strong>
+          <span>重启即空缓存；主写不等待副本，<code>MasterReplicationWorker</code> 隔离慢副本</span>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <div class="filter-group" role="group" aria-label="按链路高亮总图">
+          <button type="button" class="filter-btn" data-filter="all" aria-pressed="true">全部视图</button>
+          <button type="button" class="filter-btn" data-filter="master" aria-pressed="false">主节点读写主链路</button>
+          <button type="button" class="filter-btn" data-filter="replica" aria-pressed="false">副本只读路径</button>
+          <button type="button" class="filter-btn" data-filter="repl" aria-pressed="false">异步主从复制</button>
+          <button type="button" class="filter-btn" data-filter="bg" aria-pressed="false">后台维护旁路</button>
+        </div>
+        <span class="filter-hint">点击任意模块节点可直达下方详图</span>
       </div>
 
       <figure>
-        <div class="diagram" tabindex="0" aria-label="分层总图，可横向滚动">
-          <svg viewBox="0 0 1060 451" role="group" aria-label="分层总图及模块详情链接">
+        <div class="diagram" tabindex="0" aria-label="分层总图，支持横向滚动与点击跳转">
+          <svg id="svg-overview" viewBox="0 0 1120 558" role="group" aria-label="cache_server 分层总图">
             <defs>
               <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
                 <path class="arrow-tip" d="M0 0l8 4-8 4z"/>
               </marker>
-              <marker id="async-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-                <path class="async-tip" d="M0 0l8 4-8 4z"/>
+              <marker id="arrow-primary" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path class="arrow-primary-tip" d="M0 0l8 4-8 4z"/>
+              </marker>
+              <marker id="arrow-teal" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path class="arrow-teal-tip" d="M0 0l8 4-8 4z"/>
+              </marker>
+              <marker id="arrow-amber" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path class="arrow-amber-tip" d="M0 0l8 4-8 4z"/>
+              </marker>
+              <marker id="arrow-rose" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path class="arrow-rose-tip" d="M0 0l8 4-8 4z"/>
               </marker>
             </defs>
 
-            <path class="rule" d="M24 96h1012M24 198h1012M24 316h1012"/>
-            <text class="tier" x="24" y="53">调用方</text>
-            <text class="tier" x="24" y="151">接入</text>
-            <text class="tier" x="24" y="254">命令与复制</text>
-            <text class="tier" x="24" y="373">状态与维护</text>
+            <!-- Layer separators & tier labels -->
+            <g id="layer-guides">
+              <path class="rule" d="M18 112h1084M18 236h1084M18 370h1084"/>
+              <text class="tier" x="20" y="58">调用方 / 对端</text>
+              <text class="tier" x="20" y="178">接入与调度</text>
+              <text class="tier" x="20" y="308">命令与复制控制</text>
+              <text class="tier" x="20" y="454">状态与后台维护</text>
+            </g>
 
-            <path class="arrow" d="M213 76v41"/>
-            <text class="edge" x="225" y="103">TCP 命令</text>
-            <path class="return" d="M442 117V76"/>
-            <text class="edge" x="455" y="103">RESP2 响应</text>
-            <path class="arrow" d="M336 175v48"/>
-            <text class="edge" x="348" y="207">已解码参数</text>
-            <path class="return" d="M203 223v-48"/>
-            <text class="edge" x="214" y="207">直写 RESP2</text>
-            <path class="arrow" d="M336 282v61"/>
-            <text class="edge" x="350" y="316">按键或槽读写</text>
+            <!-- Edges -->
+            <g id="edges-overview">
+              <!-- Client <-> Server -->
+              <g class="ov-item" data-paths="master replica">
+                <path class="arrow-primary" d="M250 86v52"/>
+                <text class="edge" x="260" y="117">TCP RESP2 命令</text>
+                <path class="return" d="M480 138V86"/>
+                <text class="edge" x="490" y="117">按序直写响应</text>
+              </g>
 
-            <path class="async" d="M715 76v56H548"/>
-            <text class="edge technical" x="560" y="124">CACHE.REPL HELLO</text>
-            <path class="async" d="M548 154h369V76"/>
-            <text class="edge technical" x="738" y="147">BEGIN → 数据帧 → DONE</text>
-            <path class="async" d="M548 174h72v77h79"/>
-            <text class="edge" x="632" y="244">规划批次</text>
-            <path class="async" d="M699 268h-46v91H548"/>
-            <text class="edge" x="560" y="351">取日志或快照</text>
-            <path class="async" d="M907 343v-61"/>
-            <text class="edge" x="921" y="312">推进日志回收</text>
-            <path class="async" d="M699 385H548"/>
-            <text class="edge" x="561" y="378">清理过期键</text>
+              <!-- Server <-> CommandDispatcher (Master) -->
+              <g class="ov-item" data-paths="master">
+                <path class="arrow-primary" d="M180 210v56"/>
+                <text class="edge" x="189" y="242">通用 47 命令</text>
+                <path class="return" d="M322 266v-56"/>
+                <text class="edge" x="330" y="242">直写</text>
+                <path class="arrow-primary" d="M259 342v62"/>
+                <text class="edge" x="268" y="376">无锁读 / 单槽写锁</text>
+              </g>
 
-            <a href="#request" aria-label="查看 RESP2 客户端请求">
-              <rect class="node" x="142" y="20" width="406" height="56"/>
-              <text class="title" x="162" y="44">客户端</text>
-              <text class="copy" x="162" y="64">Redis 客户端或直接发送 RESP2 的程序</text>
-            </a>
-            <a href="#replication" aria-label="查看副本轮询与应用">
-              <rect class="node background" x="699" y="20" width="332" height="56"/>
-              <text class="title" x="719" y="44">副本进程</text>
-              <text class="copy" x="719" y="64">配置主节点后轮询，逐帧应用到本地槽</text>
-            </a>
-            <a href="#request" aria-label="查看网络和 RESP 解码">
-              <rect class="node" x="142" y="117" width="406" height="58"/>
-              <text class="title technical" x="162" y="142">Server / RespCodec</text>
-              <text class="copy" x="162" y="163">IPv4 回环 TCP · libco 协程 · 同端口分流</text>
-            </a>
-            <a href="#request" aria-label="查看命令分派和副本读检查">
-              <rect class="node" x="142" y="223" width="406" height="59"/>
-              <text class="title technical" x="162" y="248">CommandDispatcher</text>
-              <text class="copy" x="162" y="269">副本先检查角色、读开关与槽状态</text>
-            </a>
-            <a href="#replication" aria-label="查看主节点复制器">
-              <rect class="node background" x="699" y="223" width="332" height="59"/>
-              <text class="title technical" x="719" y="248">MasterReplicator</text>
-              <text class="copy" x="719" y="269">管理会话与确认位置 · 选择增量或快照</text>
-            </a>
-            <a href="#storage" aria-label="查看缓存引擎与哈希槽存储">
-              <rect class="node primary" x="142" y="343" width="406" height="59"/>
-              <text class="title technical" x="162" y="368">CacheEngine / HashSlot</text>
-              <text class="copy" x="162" y="389">各进程保存对象根和序号 · 主节点追加内存日志</text>
-            </a>
-            <a href="#expiry" aria-label="查看主节点后台清理">
-              <rect class="node background" x="699" y="343" width="332" height="59"/>
-              <text class="title" x="719" y="368">主节点后台维护</text>
-              <text class="copy technical" x="719" y="389">ExpireSweeper / Maintain</text>
-            </a>
-            <text class="copy" x="142" y="429">主请求等待本地槽操作。复制停顿使副本变旧，清理停顿使过期对象滞留内存。</text>
+              <!-- Server <-> SlaveReplicator (Replica) -->
+              <g class="ov-item" data-paths="replica">
+                <path class="arrow-teal" d="M435 210v56"/>
+                <text class="edge" x="444" y="242">副本只读视图</text>
+                <path class="return" d="M560 266v-56"/>
+                <text class="edge" x="569" y="242">响应 / TRYAGAIN</text>
+                <path class="arrow-teal" d="M515 342v62"/>
+                <text class="edge" x="505" y="376" text-anchor="end">无锁只读</text>
+              </g>
+
+              <!-- Replication side path -->
+              <g class="ov-item" data-paths="repl">
+                <path class="async" d="M760 86v26H605v26"/>
+                <text class="edge technical" x="682" y="104" text-anchor="middle">CACHE.REPL HELLO</text>
+                <path class="async" d="M640 174h84"/>
+                <text class="edge" x="682" y="164" text-anchor="middle">detach 移交</text>
+                <path class="async" d="M910 138V86"/>
+                <text class="edge technical" x="920" y="117">BEGIN → 数据帧 → DONE</text>
+                <path class="async" d="M910 210v56"/>
+                <text class="edge technical" x="920" y="242">Poll(HELLO, 4096)</text>
+                <path class="async" d="M780 342v36H595v26"/>
+                <text class="edge" x="688" y="370" text-anchor="middle">截日志 / 无锁快照</text>
+              </g>
+
+              <!-- Background maintenance side path -->
+              <g class="ov-item" data-paths="bg">
+                <path class="async" d="M910 404v-62"/>
+                <text class="edge" x="920" y="376">1 s Maintain 裁剪</text>
+                <path class="async" d="M724 452h-84"/>
+                <text class="edge" x="682" y="442" text-anchor="middle">2 ms EBR</text>
+                <text class="edge" x="682" y="468" text-anchor="middle">10 ms 过期</text>
+              </g>
+            </g>
+
+            <!-- Nodes -->
+            <g id="nodes-overview">
+              <a href="#request" class="ov-item" data-paths="master replica" aria-label="跳转到客户端请求与协程路径">
+                <rect class="node" x="140" y="22" width="500" height="64"/>
+                <text class="title" x="160" y="49">RESP2 客户端</text>
+                <text class="copy" x="160" y="71">本地 127.0.0.1 TCP · 单条低延迟请求或流水线批量发送</text>
+              </a>
+
+              <a href="#replication" class="ov-item" data-paths="repl" aria-label="跳转到主从复制详图">
+                <rect class="node-side" x="724" y="22" width="372" height="64"/>
+                <text class="title" x="744" y="49">副本进程 (<tspan class="technical">--replica</tspan>)</text>
+                <text class="copy" x="744" y="71">后台 1 s 轮询主节点 · 逐帧校验并应用到本地槽</text>
+              </a>
+
+              <a href="#request" class="ov-item" data-paths="master replica repl" aria-label="跳转到网络接入与协议编解码详图">
+                <rect class="node" x="140" y="138" width="500" height="72"/>
+                <text class="title technical" x="160" y="166">Server / Worker 协程池 / RespCodec</text>
+                <text class="copy" x="160" y="189">AcceptRoutine + FdNotifier · 零拷贝直读 · GET 聚批 / 纯 SET 快路径直达槽</text>
+              </a>
+
+              <a href="#replication" class="ov-item" data-paths="repl" aria-label="跳转到 MasterReplicationWorker 多路复用详图">
+                <rect class="node-side" x="724" y="138" width="372" height="72"/>
+                <text class="title technical" x="744" y="166">MasterReplicationWorker (独立线程)</text>
+                <text class="copy" x="744" y="189">poll() 多路复用 ≤32 活跃流 · 256 KiB 分片 · 10 s 停滞剔除</text>
+              </a>
+
+              <a href="#request" class="ov-item" data-paths="master" aria-label="跳转到主节点命令分派与快路径">
+                <rect class="node-primary" x="140" y="266" width="238" height="76"/>
+                <text class="title technical" x="156" y="294">CommandDispatcher</text>
+                <text class="copy" x="156" y="315">47 条命令直写 RESP2</text>
+                <text class="copy" x="156" y="332">编译期有序表 · 无中间 AST</text>
+              </a>
+
+              <a href="#replication" class="ov-item" data-paths="replica" aria-label="跳转到副本读写隔离与槽状态检查">
+                <rect class="node-replica" x="402" y="266" width="238" height="76"/>
+                <text class="title technical" x="418" y="294">SlaveReplicator</text>
+                <text class="copy" x="418" y="315">SharedMutex 并发读 / 独占应用</text>
+                <text class="copy" x="418" y="332">校验 --replica-reads 与 kOnline</text>
+              </a>
+
+              <a href="#replication" class="ov-item" data-paths="repl bg" aria-label="跳转到主节点复制规划与日志裁剪">
+                <rect class="node-side" x="724" y="266" width="372" height="76"/>
+                <text class="title technical" x="744" y="294">MasterReplicator</text>
+                <text class="copy" x="744" y="315">维护副本会话与各槽确认位置 (acked_seq)</text>
+                <text class="copy" x="744" y="332">按 4096 帧 / 16 MiB 预算选择增量日志或槽快照</text>
+              </a>
+
+              <a href="#storage" class="ov-item" data-paths="master replica repl bg" aria-label="跳转到缓存引擎、热冷槽与 EBR 详图">
+                <rect class="node-teal" x="140" y="404" width="500" height="94"/>
+                <text class="title technical" x="160" y="432">CacheEngine / HashSlot (100,003 槽 · 状态归属)</text>
+                <text class="copy" x="160" y="455">热根表 hot_roots_ (无锁读/快照) + alignas(64) 冷槽 write_mutex_ / slot_seq_</text>
+                <text class="copy" x="160" y="478">CompactSlotRoot / TreeSlotRoot · 平坦 BinlogBuffer · EBR SPSC 退休环</text>
+              </a>
+
+              <a href="#expiry" class="ov-item" data-paths="bg" aria-label="跳转到主从后台维护节奏与过期清理详图">
+                <rect class="node-side" x="724" y="404" width="372" height="94"/>
+                <text class="title" x="744" y="432">后台维护循环 (<tspan class="technical">BackgroundLoop</tspan>)</text>
+                <text class="copy" x="744" y="455">主: 2 ms EBR 回收 · 10 ms ExpireSweeper · 1 s Maintain</text>
+                <text class="copy" x="744" y="478">从: 1 s PollReplicaOnce + TryReclaim (推进至多 3 纪元)</text>
+              </a>
+            </g>
+
+            <text class="copy" x="140" y="535">等待边界：主节点读全程无锁，写仅等目标单槽写锁；主请求不等待异步复制、过期清理或后台 EBR 回收。</text>
           </svg>
         </div>
         <figcaption class="legend">
-          <span><i aria-hidden="true"></i>客户端主链路，落在本地进程</span>
-          <span><i class="reply" aria-hidden="true"></i>返回数据</span>
-          <span><i class="side" aria-hidden="true"></i>复制或后台维护，可能竞争同一槽的锁</span>
+          <span><i class="l-primary" aria-hidden="true"></i>主节点客户端主链路</span>
+          <span><i class="l-teal" aria-hidden="true"></i>副本只读与状态访问</span>
+          <span><i class="l-reply" aria-hidden="true"></i>响应返回</span>
+          <span><i class="l-side" aria-hidden="true"></i>异步复制或后台维护旁路（不阻塞主请求）</span>
         </figcaption>
       </figure>
-    </section>
 
-    <section id="request" aria-labelledby="request-title">
-      <h2 id="request-title">一个 TCP 连接沿协程执行并回写命令</h2>
-      <p>客户端向 <code>127.0.0.1</code> 的监听端口发送由 bulk string 构成的 RESP2 数组。命令可以分段到达，也可以通过流水线连续发送。</p>
-      <figure>
-        <div class="diagram flow-wrap" tabindex="0" aria-label="客户端请求流程，可横向滚动">
-          <ol class="flow">
-            <li><strong>接收连接</strong><small><code>AcceptRoutine</code> 接收连接，设置非阻塞与 <code>TCP_NODELAY</code>（Linux 可配 <code>TCP_QUICKACK</code>/<code>SO_BUSY_POLL</code>），经 <code>FdNotifier</code> 轮询唤醒工作线程。</small></li>
-            <li><strong>分配协程</strong><small>工作线程预热 64 KiB 协程池并优先复用空闲 <code>ConnectionRoutine</code>，打满时由结束连接直接接手排队 fd；<code>CACHE.REPL HELLO</code> 在 <code>detach</code> 后转交独立 <code>ReplicationWorker</code>。</small></li>
-            <li><strong>拆出命令</strong><small><code>RawRead</code> 零拷贝直读入 <code>RespCodec</code>，固定形态 <code>GET</code>/纯 <code>SET</code> 走内联快路径，其余经零分配函数指针 <code>NextCommandViews</code> 拆出视图数组。</small></li>
-            <li class="active"><strong>执行并直写响应</strong><small>主节点连续 <code>GET</code> 聚批走无锁 EBR 预取 <code>GetBatchVisit</code>，纯 <code>SET</code> 直达 <code>SetPlainString</code>，全部 47 条命令经 <code>Execute</code> 零拷贝直写输出缓冲。</small></li>
-            <li><strong>回写字节</strong><small>快速编码原语与栈缓冲数字/浮点格式化直接写入复用输出缓冲（连续 <code>SET</code> 合并批量 <code>+OK\r\n</code>），<code>WriteAll</code> 沿同一连接回写。</small></li>
-          </ol>
-        </div>
-        <figcaption>队列满时服务端关闭新连接。协议解析错误会回写错误并关闭连接，普通命令错误随响应返回。</figcaption>
-      </figure>
-      <div class="notes">
-        <div>
-          <h3>命令职责</h3>
-          <p><code>CommandDispatcher</code> 归一化命令名、检查参数数量并查找处理器。字符串、哈希、集合、有序集合与键命令处理各自语义。<code>SCAN</code> 按槽游标遍历活跃对象，再应用 <code>MATCH</code> 和 <code>TYPE</code>，游标归零时结束。</p>
-        </div>
-        <div>
-          <h3>副本入口</h3>
-          <p>写入和关闭副本读时返回 <code>READONLY</code>。开启 <code>--replica-reads</code> 后，<code>MGET</code>、<code>EXISTS</code> 检查每个目标键的槽，<code>SCAN</code> 检查本页遍历到的槽。遇到未上线的槽返回 <code>TRYAGAIN</code>。</p>
-        </div>
-      </div>
-      <p class="refs">
-        <a href="src/net/server.cpp">网络入口</a>
-        <a href="src/protocol/resp_codec.cpp">RESP 编解码</a>
-        <a href="src/command/command_dispatcher.cpp">命令分派</a>
-        <a href="src/command/scan_cmd.cpp">SCAN 游标</a>
-        <a href="src/repl/slave_replicator.cpp">副本读检查</a>
-        <a href="tests/server_io_test.py">网络 I/O 回归用例</a>
-        <a href="tests/server_lifecycle_test.cpp">启停生命周期用例</a>
-        <a href="DECISIONS.md#d002-网络层改用持久-fdwatcher去-hook-原始读写fdnotifier-与零拷贝-resp-视图路径">D002 网络与协议热路径决策</a>
-      </p>
-    </section>
-
-    <section id="storage" aria-labelledby="storage-title">
-      <h2 id="storage-title">对象根与槽序号一起发布</h2>
-      <p><code>CacheEngine</code> 用 <code>FNV-1a 64 % 100003</code> 定位键的 <code>HashSlot</code>。同一个槽服务客户端读写、过期清理和复制读取。</p>
-      <figure>
-        <div class="diagram" tabindex="0" aria-label="槽写入和读取图，可横向滚动">
-          <svg viewBox="0 0 1060 285" role="img" aria-labelledby="storage-svg-title storage-svg-desc">
-            <title id="storage-svg-title">一次主节点槽写入</title>
-            <desc id="storage-svg-desc">拿到槽写锁后，生成不可变 SlotRoot(ObjectMap + published_seq) 与日志，先写入内存日志，再原子发布到 781 KiB 热根数组并由 EBR 回收旧根。无锁读与快照直接原子捕获同一 SlotRoot。</desc>
-
-            <rect class="node background" x="24" y="23" width="1012" height="135"/>
-            <text class="tier" x="44" y="49">同槽写锁串行化</text>
-            <rect class="node" x="44" y="65" width="269" height="69"/>
-            <text class="title" x="60" y="93">构造不可变 SlotRoot</text>
-            <text class="copy" x="60" y="117">生成新 ObjectMap 与序号、延迟造日志</text>
-            <rect class="node" x="395" y="65" width="269" height="69"/>
-            <text class="title" x="411" y="93">追加内存日志</text>
-            <text class="copy" x="411" y="117">记录槽序号、参数、写入与截止时刻</text>
-            <rect class="node primary" x="746" y="65" width="269" height="69"/>
-            <text class="title" x="762" y="93">原子发布热根 + EBR 退休</text>
-            <text class="copy technical" x="762" y="117">hot_roots_[slot] = SlotRoot*</text>
-            <path class="arrow" d="M313 102h82"/>
-            <path class="arrow" d="M664 102h82"/>
-            <text class="edge" x="327" y="93">分配序号</text>
-            <text class="edge" x="677" y="93">提交变更</text>
-
-            <rect class="node" x="44" y="204" width="269" height="58"/>
-            <text class="title" x="60" y="228">实时读取</text>
-            <text class="copy" x="60" y="249">返回活跃对象或缺失结果</text>
-            <rect class="node" x="395" y="204" width="269" height="58"/>
-            <text class="title" x="411" y="228">主节点复制读取</text>
-            <text class="copy" x="411" y="249">截取已发布日志，或捕获根与序号</text>
-            <rect class="node" x="746" y="204" width="269" height="58"/>
-            <text class="title" x="762" y="228">命令直写响应</text>
-            <text class="copy" x="762" y="249">按槽提交结果直写 RESP2 输出缓冲</text>
-            <path class="arrow" d="M179 204v-32h607v-38"/>
-            <text class="edge" x="191" y="164">查询已发布对象</text>
-            <path class="async" d="M530 204v-28m0-8v-34"/>
-            <text class="edge" x="543" y="193">复制日志</text>
-            <path class="async" d="M664 215h45v-39m0-8v-13h103v-21"/>
-            <text class="edge" x="723" y="198">抓取快照</text>
-            <path class="return" d="M911 134v70"/>
-            <text class="edge" x="924" y="185">返回结果</text>
-          </svg>
-        </div>
-        <figcaption>图中写入表示产生变更的主节点操作。槽快照的根与序号取自同一次读取。跨槽请求逐键或逐槽执行，各槽分别发布。</figcaption>
-      </figure>
-      <div class="notes">
-        <div>
-          <h3>对象和值</h3>
-          <p>不可变 <code>SlotRoot</code> 共用 16 B 无虚表头部：纯字符串小槽（≤32 条、≤4096 B）使用单次连续分配的 <code>CompactSlotRoot</code>（1 B 指纹、<code>uint16</code> 偏移与可选内联过期表），超限或含集合时晋升为 <code>TreeSlotRoot</code>（封装透明比较 <code>ObjectMap</code>）。每个 <code>RedisObject</code> 占 32 字节（类型由 <code>std::variant</code> 索引推导）。小集合采用单块字节存储，大集合晋升为 8 路持久化 Hash-Trie，大 ZSET（&gt;128 条）另由 <code>IndexedZSet</code> 维护单块叶 16 路持久化 <code>ScoreBTree</code> 分数索引。</p>
-        </div>
-        <div>
-          <h3>日志与离线 EBR 回收</h3>
-          <p><code>BinlogBuffer</code> 采用连续打包 <code>arena_</code> + <code>index_</code> 索引，通过 <code>AppendViews</code> 避免逐条 <code>std::string</code> 分配；<code>SPOP</code> 在槽内确定弹出成员，弹空记 <code>DEL</code> 否则记 <code>SREM</code>。旧 <code>SlotRoot</code> 写入每线程无锁 4096 槽 SPSC 退休环，由后台线程每 2 ms 在锁外推进纪元并执行析构。</p>
-        </div>
-      </div>
-      <figure>
-        <div class="diagram" tabindex="0" aria-label="集合内部存储的选择与晋升">
-          <svg viewBox="0 0 1060 148" role="img" aria-labelledby="collection-storage-title">
-            <title id="collection-storage-title">一次集合写入怎样选择存储</title>
-            <rect class="node" x="32" y="57" width="189" height="69"/>
-            <text class="title" x="48" y="85">空集合</text>
-            <text class="copy" x="48" y="109">首写按最终大小选型</text>
-            <rect class="node primary" x="362" y="57" width="305" height="69"/>
-            <text class="title" x="378" y="85">不可变紧凑块</text>
-            <text class="copy" x="378" y="109">偏移表、连续字符串，ZSET 另存分数</text>
-            <rect class="node" x="811" y="57" width="215" height="69"/>
-            <text class="title" x="827" y="85">不可变 8 路 Hash-Trie</text>
-            <text class="copy" x="827" y="109">位图分支 + 紧凑叶路径复制</text>
-            <path class="arrow" d="M221 92h141"/>
-            <text class="edge" x="245" y="81">两项均未超限</text>
-            <path class="arrow" d="M667 92h144"/>
-            <text class="edge" x="683" y="81">条数或字节超限</text>
-            <path class="arrow" d="M126 57V28h793v29"/>
-            <text class="edge" x="381" y="22">首写已超限，按哈希桶直接构建 Hash-Trie</text>
-          </svg>
-        </div>
-        <figcaption>默认最多 128 条、4096 字节（含头部）。超限后晋升为 8 路位图压缩持久化 Hash-Trie + 紧凑叶（每叶默认 ≤32 条、≤2048 B）。HSET、HMSET、SADD 和 ZADD 批量写入时借用请求字节并按桶一次合并受触及路径，新版本拥有最终条目。多项 ZADD 按同一成员的参数顺序计算变更计数。NX 批次中所有成员均已存在时直接返回 0，保留槽序号。非空 Hash-Trie 叶子删空时折叠单叶分支，整表删空后回到空态重新选型。旧版本在最后一个引用释放时回收。</figcaption>
-      </figure>
-      <p class="refs">
-        <a href="src/common/hash.h">槽映射</a>
-        <a href="src/cache/cache_engine.h">缓存引擎与热根批读</a>
-        <a href="src/cache/ebr.h">非对称 EBR</a>
-        <a href="src/cache/hash_slot.cpp">槽写入与快照</a>
-        <a href="src/cache/slot_root.h">紧凑槽根</a>
-        <a href="src/cache/redis_object.h">值模型</a>
-        <a href="src/cache/zset_value.h">有序集合 ScoreBTree</a>
-        <a href="DECISIONS.md#d005-热冷槽分离非对称-ebr-无锁批读与零拷贝接收">D005 热冷分离与 EBR 决策</a>
-        <a href="DECISIONS.md#d007-低延迟尾时延隔离零拷贝直写紧凑槽根平坦日志与有序集合索引">D007 低延迟全栈优化决策</a>
-        <a href="thirdparty/cpp_util/immutable_container/include/immutable_container/immutable_hash_trie.h">集合 Hash-Trie 实现</a>
-        <a href="thirdparty/cpp_util/immutable_container/include/immutable_container/compact_block.h">字节块布局</a>
-        <a href="thirdparty/cpp_util/DECISIONS.md#d002-persistent-chunked-hash-trie-for-large-string-collections">容器 Hash-Trie 契约</a>
-        <a href="DECISIONS.md#d001-小集合使用单块字节存储超限后晋升为-avl">D001 小集合存储决策</a>
-        <a href="DECISIONS.md#d003-大集合晋升改用-8-路持久化-hash-trie-与紧凑叶叠加槽层透明查找与延迟日志">D003 大集合 Hash-Trie 决策</a>
-        <a href="thirdparty/cpp_util/immutable_container/include/immutable_container/immutable_tree.h">槽键空间 AVL</a>
-        <a href="src/cache/binlog.cpp">日志缓冲</a>
-        <a href="src/command/set_cmd.cpp">SPOP 日志</a>
-        <a href="tests/hash_slot_test.cpp">槽与并发快照用例</a>
-      </p>
-    </section>
-
-    <section id="expiry" aria-labelledby="expiry-title">
-      <h2 id="expiry-title">读取按截止时刻过滤，主节点后台回收</h2>
-      <p>带过期选项的 <code>SET</code> 和成功设置的 <code>EXPIRE</code> 写入绝对截止时刻。<code>GET</code>、键查询和 <code>SCAN</code> 按本次请求的时间判断对象是否有效。</p>
-      <figure>
-        <div class="diagram flow-wrap" tabindex="0" aria-label="过期对象的回收流程，可横向滚动">
-          <ol class="flow">
-            <li><strong>到达截止时刻</strong><small>读取将对象视为缺失，<code>TTL</code> 和 <code>PTTL</code> 返回 <code>−2</code>。</small></li>
-            <li><strong>轮转扫描槽</strong><small>引擎级 <code>any_expiring_keys_</code> 与每槽 <code>min_deadline_us_</code> 原子提示先零锁过滤，有到期候选时才读取对象根收集过期键。</small></li>
-            <li class="active"><strong>写锁下复查</strong><small>检查当前对象仍已过期。已续期或已移除的候选跳过。</small></li>
-            <li><strong>发布删除</strong><small>删除对象，追加单键 <code>DEL</code>。副本在复制轮询中重放。</small></li>
-          </ol>
-        </div>
-        <figcaption>活跃判断使用 Unix 纪元微秒。后台扫描进度决定物理回收时刻，读取过期键的结果由对象截止时刻决定。</figcaption>
-      </figure>
-      <p class="refs">
-        <a href="src/main.cpp">主节点维护线程</a>
-        <a href="src/common/time.h">时钟</a>
-        <a href="src/expire/expire_sweeper.cpp">轮转清理</a>
-        <a href="src/cache/hash_slot.cpp">到期判断与删除</a>
-        <a href="src/command/key_cmd.cpp">TTL 与 PTTL 响应</a>
-        <a href="tests/expire_test.cpp">过期用例</a>
-      </p>
-    </section>
-
-    <section id="replication" aria-labelledby="replication-title">
-      <h2 id="replication-title">副本按槽拉取日志，缺口由快照补齐</h2>
-      <p>副本配置 <code>--master</code> 后，后台线程为每轮拉取建立 TCP 连接。复制使用封装在 RESP2 数组内的 <code>CACHE.REPL</code> 协议 v2，共用主节点监听端口。</p>
-      <figure>
-        <div class="diagram" tabindex="0" aria-label="复制时序，可横向滚动">
-          <svg viewBox="0 0 1060 355" role="img" aria-labelledby="repl-svg-title repl-svg-desc">
-            <title id="repl-svg-title">副本拉取一个复制批次的时序</title>
-            <desc id="repl-svg-desc">副本上报会话与槽位置，主节点查询日志或快照，发送 BEGIN、数据和 DONE，副本应用并在下轮上报结果。</desc>
-            <rect class="node" x="24" y="20" width="258" height="51"/>
-            <text class="title" x="42" y="42">副本轮询线程</text>
-            <text class="copy technical" x="42" y="60">PollReplicaOnce</text>
-            <rect class="node" x="424" y="20" width="258" height="51"/>
-            <text class="title" x="442" y="42">主节点独立复制线程</text>
-            <text class="copy technical" x="442" y="60">ReplicationWorker / Poll</text>
-            <rect class="node primary" x="810" y="20" width="226" height="51"/>
-            <text class="title" x="828" y="42">主节点槽状态</text>
-            <text class="copy technical" x="828" y="60">HashSlot / BinlogBuffer</text>
-
-            <path class="rule" d="M153 71v263M553 71v263M923 71v107"/>
-            <path class="arrow" d="M153 112h400"/>
-            <text class="edge technical" x="173" y="104">CACHE.REPL HELLO</text>
-            <text class="copy" x="173" y="132">副本 ID、协议版本、前次会话和各槽应用位置</text>
-            <path class="arrow" d="M553 151h370"/>
-            <text class="edge" x="572" y="143">读取发布序号和可用日志，必要时抓取快照</text>
-            <path class="return" d="M923 177H553"/>
-            <text class="edge" x="572" y="169">返回连续日志或槽镜像及对应序号</text>
-            <path class="return" d="M553 202H153"/>
-            <text class="edge" x="173" y="194">BEGIN · 会话和重置标记</text>
-            <path class="return" d="M553 243H153"/>
-            <text class="edge" x="173" y="235">LOG · 增量记录　/　SNAPSHOT · 槽镜像</text>
-            <path class="return" d="M553 284H153"/>
-            <text class="edge" x="173" y="276">DONE · 逐槽目标序号</text>
-            <path class="async" d="M153 331h400"/>
-            <text class="edge" x="173" y="323">下轮 HELLO 上报应用位置</text>
-            <text class="copy" x="573" y="223">批次在复制互斥锁内构造</text>
-            <text class="copy" x="573" y="243">主节点复制线程在锁外依次发送</text>
-            <text class="copy" x="573" y="263">发送结束后关闭本轮连接</text>
-          </svg>
-        </div>
-        <figcaption>主节点按会话识别连续进度。复制批次受数据帧数与负载预算限制，首个超预算数据帧可以单独前进。</figcaption>
-      </figure>
-
-      <h3 class="state-title">副本槽状态决定客户端是否可读</h3>
-      <figure>
-        <div class="diagram" tabindex="0" aria-label="副本槽状态，可横向滚动">
-          <svg viewBox="0 0 1060 246" role="img" aria-labelledby="state-svg-title state-svg-desc">
-            <title id="state-svg-title">副本槽的状态转换</title>
-            <desc id="state-svg-desc">离线槽在收到快照时开始安装，也可通过连续增量直接追赶。追赶槽在 DONE 确认目标后可读。空槽可直接被 DONE 确认。</desc>
-            <path class="arrow" d="M132 105V42h531v63"/>
-            <text class="edge" x="151" y="34">有连续日志时直接应用</text>
-            <path class="arrow" d="M210 134h87"/>
-            <text class="edge" x="218" y="125">收到快照</text>
-            <path class="arrow" d="M483 134h87"/>
-            <text class="edge" x="491" y="125">安装成功</text>
-            <path class="arrow" d="M756 134h87"/>
-            <text class="edge" x="764" y="125">达到目标</text>
-            <path class="arrow" d="M935 165v25H663v-25"/>
-            <text class="edge" x="692" y="184">应用新的连续日志</text>
-            <path class="arrow" d="M117 165v57h868v-57"/>
-            <text class="edge" x="136" y="214">空槽已有目标序号 0 时，由 DONE 直接确认</text>
-
-            <rect class="node" x="24" y="105" width="186" height="60"/>
-            <text class="title technical" x="41" y="130">Offline</text>
-            <text class="copy" x="41" y="151">初始或等待重新同步</text>
-            <rect class="node" x="297" y="105" width="186" height="60"/>
-            <text class="title technical" x="314" y="130">Snapshotting</text>
-            <text class="copy" x="314" y="151">核验快照并安装槽根</text>
-            <rect class="node" x="570" y="105" width="186" height="60"/>
-            <text class="title technical" x="587" y="130">CatchingUp</text>
-            <text class="copy" x="587" y="151">等待 DONE 确认进度</text>
-            <rect class="node primary" x="843" y="105" width="186" height="60"/>
-            <text class="title technical" x="860" y="130">Online</text>
-            <text class="copy" x="860" y="151">启用副本读时可查询</text>
-          </svg>
-        </div>
-        <figcaption><code>DONE</code> 确认已达到目标且槽无需快照时，槽进入 <code>Online</code>。会话重置会清空各槽。日志缺口、重放失败或快照校验失败会使对应槽回到 <code>Offline</code>，下轮请求快照。</figcaption>
-      </figure>
-
-      <div class="notes">
-        <div>
-          <h3>读写锁隔离副本应用与并发读</h3>
-          <p><code>SlaveReplicator</code> 使用经 Clang <code>-Wthread-safety</code> 静态校验封装的 <code>common::SharedMutex</code>（底层 <code>std::shared_mutex</code>）：副本客户端只读请求共享加锁并直写响应（<code>ExecuteReadViews</code>），复制帧应用独占加锁并忽略已应用的增量序号。解码槽快照时，从有序且无重复的 RESP 条目直接构建集合。无序或重复输入按成员排序，同一成员取最后一个值。快照保留尚未物理删除的过期对象，后续日志按主节点写入时刻重放并恢复原绝对截止时刻，副本读按本地当前时刻过滤。</p>
-        </div>
-        <div>
-          <h3>保留窗口与链路中断</h3>
-          <p>主节点按各槽的最小副本确认位置回收日志，全局预算压力可提前裁剪；当 <code>--binlog-budget=0</code> 时直接关闭各槽写日志并清空缓冲，跳过后台扫描。缺少所需日志的槽从快照追赶。轮询失败后稍等再试，已上线且状态未变的槽可能继续返回旧值。</p>
-        </div>
-      </div>
-      <p class="refs">
-        <a href="src/repl/repl_frame.cpp">五种复制帧</a>
-        <a href="src/repl/replication_link.cpp">TCP 轮询</a>
-        <a href="src/repl/master_replicator.cpp">批次与日志回收</a>
-        <a href="src/repl/slave_replicator.cpp">应用与读状态</a>
-        <a href="src/repl/snapshot_codec.cpp">快照编码</a>
-        <a href="tests/replication_regression_test.cpp">一致性回归用例</a>
-        <a href="tests/replication_integration_test.sh">主从集成用例</a>
-      </p>
-    </section>
-
-    <section id="dependencies" aria-labelledby="dependencies-title">
-      <h2 id="dependencies-title">进程依赖本地系统资源与子模块</h2>
-      <p><code>main</code> 按启动角色装配复制器和后台线程，并将同一进程的缓存引擎传给网络服务。进程重启时创建空槽。</p>
-      <div class="table-wrap" tabindex="0" aria-label="运行时依赖表，可横向滚动">
+      <h3 class="sub-heading">等待关系与旁路故障影响</h3>
+      <div class="table-wrap" tabindex="0" aria-label="等待关系与故障影响表">
         <table>
-          <thead><tr><th scope="col">依赖</th><th scope="col">调用方与用途</th><th scope="col">启用条件或故障影响</th></tr></thead>
+          <thead>
+            <tr>
+              <th scope="col">链路 / 旁路</th>
+              <th scope="col">谁等待谁</th>
+              <th scope="col">停摆、变慢或队列饱和时的影响</th>
+            </tr>
+          </thead>
           <tbody>
-            <tr><td>系统 IPv4 TCP、线程和时钟</td><td><code>Server</code> 收发请求，<code>PollReplicaOnce</code> 连接主节点，<code>NowMicros</code> 提供过期与复制时间。</td><td>监听失败时启动退出。副本连接或 I/O 失败会结束本轮拉取。键的可见性随读取节点的系统时钟判断。</td></tr>
-            <tr><td><a href="thirdparty/libco/">libco</a></td><td><code>Server</code> 使用 <code>co::co_eventloop</code>、预热 64 KiB 连接协程池、持久 <code>FdWatcher</code> 与可 <code>join()</code> 的工作线程调度接收、通知及读写，在连接协程与复制线程边界隔离异常，<code>co_poll</code> 仅用于 <code>EMFILE</code>/<code>ENFILE</code> 退避；事件循环另支持 <code>--busy-poll-us</code>。</td><td>构建时静态链接。监听协程和工作线程复用事件循环，空闲连接在持久监听上挂起，热路径经 <code>dlsym(RTLD_NEXT)</code> 绕过 syscall hook，支持 <code>RequestStop()</code> 干净停机。</td></tr>
-            <tr><td><a href="thirdparty/cpp_util/">cpp_util</a></td><td><code>conn_util</code> 提供地址、socket 工具与 <code>FdNotifier</code>，<code>redis</code> 提供 RESP 状态/限额类型与单测解析器，<code>immutable_container</code> 保存槽内对象和值。</td><td>构建时引入。网络分发、协议状态定义、测试解码与存储各复用对应组件。</td></tr>
-            <tr><td><a href="thirdparty/jemalloc/">jemalloc</a></td><td>CMake 可将预先构建的 <code>libjemalloc.a</code> 链接进产物。</td><td>仅在 <code>CACHE_SERVER_USE_JEMALLOC=ON</code> 时启用。缺少静态库时配置失败。</td></tr>
-            <tr><td>主节点进程</td><td>副本经配置的地址发送 <code>CACHE.REPL HELLO</code>，把返回帧应用到自有内存槽。</td><td>配置主节点后拉取。普通主节点命令所需的数据都在本地缓存中。</td></tr>
+            <tr>
+              <td>主节点客户端读写</td>
+              <td>读完全无锁（仅 <code>EbrGuard</code> + 原子读热根）；写仅等待目标单槽 <code>write_mutex_</code>，跨槽与读并行。</td>
+              <td>单热槽高并发写串行化；工作线程待接入队列达 <code>4096</code> 时关闭新连接；协议错回写 <code class="nowrap">-ERR</code> 后断连，普通命令错随响应返回。</td>
+            </tr>
+            <tr>
+              <td>异步主从复制<br><code>MasterReplicationWorker</code> / <code>PollReplicaOnce</code></td>
+              <td>主请求<strong>不等待</strong>复制；主节点收到 <code>HELLO</code> 后即 <code>detach</code> 移交独立线程。副本读与帧应用经 <code>SharedMutex</code> 互斥。</td>
+              <td>慢副本或断连不阻塞主业务线程与其他健康副本（<code>256 KiB</code> 分片 + <code>10 s</code> 无进展剔除）；副本停摆期间，已 <code>kOnline</code> 槽可能返回滞后值，未同步槽返回 <code>TRYAGAIN</code>；日志超 <code>--binlog-budget</code> 后主节点裁剪日志并要求滞后副本走快照。</td>
+            </tr>
+            <tr>
+              <td>后台过期清理<br><code>ExpireSweeper</code>（10 ms）</td>
+              <td>主请求<strong>不等待</strong>后台清理；无过期键时零锁跳过，仅在槽有到期候选时对候选键逐个持 <code>write_mutex_</code> 复查删除并刷新 <code>min_deadline_us_</code>。</td>
+              <td>清理停摆<strong>不影响读取正确性</strong>（所有读路径按 <code>now_us &gt;= deadline_us</code> 实时过滤），但过期对象滞留内存且不产生后台 <code>DEL</code> 复制日志。</td>
+            </tr>
+            <tr>
+              <td>离线 EBR 回收<br><code>ReclaimStep</code>（2 ms）</td>
+              <td>主请求<strong>不等待</strong>析构；写线程 O(1) 推入本线程 4096 槽无锁 SPSC 环，后台在所有锁外执行析构。</td>
+              <td>若突发写穿 4096 槽环或回收滞后，写线程触发 <code>RetireSlow()</code>（非阻塞尝试回收或转入 <code>orphaned_</code>），引发延迟内存释放与尾延迟上升，但不破坏无锁读安全。</td>
+            </tr>
           </tbody>
         </table>
       </div>
+    </section>
+
+    <!-- ==================== 2. REQUEST & NETWORK ==================== -->
+    <section id="request" aria-labelledby="request-title">
+      <div class="section-head">
+        <span class="section-kicker">01 · Network &amp; Execution</span>
+        <h2 id="request-title">一个 TCP 连接沿复用协程零拷贝解包、执行并直写响应</h2>
+        <p>
+          监听协程仅负责 <code>::accept</code> 与轮询分发，业务工作线程以预热 libco 协程池、持久 <code>co::FdWatcher</code> 和去 hook 原始读写驱动高吞吐低抖动 I/O，在同一端口按角色与首命令完成客户端请求与复制握手的分流。
+        </p>
+        <div class="io-strip">
+          <span><b>使用者：</b>本地 RESP2 客户端与副本轮询连接</span>
+          <span><b>入口：</b><code>127.0.0.1:&lt;port&gt;</code> TCP（默认 <code>6399</code>）</span>
+          <span><b>输入：</b>分段或流水线 RESP2 Bulk Array</span>
+          <span><b>输出：</b>按请求序直写 RESP2 字节，或移交 <code>MasterReplicationWorker</code></span>
+        </div>
+      </div>
+
+      <figure>
+        <div class="diagram flow-wrap" tabindex="0" aria-label="客户端请求五阶段流程，可横向滚动">
+          <ol class="flow">
+            <li>
+              <span class="step-num">STEP 1</span>
+              <strong>接收与分发</strong>
+              <small><code>AcceptRoutine</code> 调用 <code>::accept</code>（<code>EMFILE</code>/<code>ENFILE</code> 时 <code>co_poll</code> 退避 50 ms），设非阻塞与 <code>TCP_NODELAY</code>（Linux 设 <code>TCP_QUICKACK</code> 与可选 <code>SO_BUSY_POLL</code>），经 <code>FdNotifier</code> 轮询唤醒工作线程。</small>
+            </li>
+            <li>
+              <span class="step-num">STEP 2</span>
+              <strong>复用协程池</strong>
+              <small>工作线程预热 64 KiB（ASan/TSan 下 256 KiB）libco 协程池（<code>prewarm &lt;= 32</code>，<code>max_cached &lt;= 64</code>）。连接结束时 <code>ConnectionRoutine</code> 直接调用 <code>TryPopPendingFd()</code> 接手排队 fd（队列上限 <code>4096</code>）。</small>
+            </li>
+            <li>
+              <span class="step-num">STEP 3</span>
+              <strong>零拷贝读入与拆包</strong>
+              <small>通过 <code>dlsym(RTLD_NEXT)</code> 解析的 <code>RawRead</code> 直接写入 <code>RespCodec</code> 32 KiB 窗口（单流上限 64 MiB，普通数组上限 1024，<code>CACHE.REPL</code> 上限 1,000,000）。短读后下轮先 <code>waitRead</code> 避免必返 <code>EAGAIN</code> 的探测读。</small>
+            </li>
+            <li class="active">
+              <span class="step-num">STEP 4</span>
+              <strong>角色分流与直写</strong>
+              <small>主节点走固定形态 <code>GET</code> 聚批 / 纯 <code>SET</code> 快路径、<code>CACHE.REPL HELLO</code> 移交或 47 条命令直写 <code>CommandDispatcher::<wbr>Execute</code>；副本经 <code>SlaveReplicator::<wbr>ExecuteReadViews</code> 校验读开关与槽状态。</small>
+            </li>
+            <li>
+              <span class="step-num">STEP 5</span>
+              <strong>批量回写与裁剪</strong>
+              <small>快速编码原语（短 bulk 单次拼装、栈缓冲数字/浮点格式化、连续 <code>SET</code> 批量 <code>AppendOkRun</code>）直写复用 <code>out</code>，<code>WriteAll</code> 经 <code>FdWatcher::waitWrite</code> 回写（最多 30 次 1 s 超时）；批末 <code>TrimScratch</code> 收缩超 64 KiB 输出与超 256 容量视图数组。</small>
+            </li>
+          </ol>
+        </div>
+        <figcaption>停机收敛：<code>Server::RequestStop()</code> 原子置位停止标志后，由 <code>Server::Run()</code> 依次取消监听协程并关闭 <code>listen_fd</code>、停止并 <code>join()</code> 全部业务工作线程，最后停止 <code>MasterReplicationWorker</code>，避免停机后继续入队。协程与复制线程边界捕获 <code>std::exception</code> 防止 fd/槽位泄漏。</figcaption>
+      </figure>
+
+      <div class="branch-grid">
+        <div class="card accent-primary">
+          <h3><span class="badge primary">MASTER</span>主节点执行分支（<code>ProcessInput</code>）</h3>
+          <ul>
+            <li><strong>单批共享时钟</strong>：每次 <code>RawRead</code> 批次取一次 <code>batch_now_us = NowMicros()</code>，先尝试 <code>RespCodec::TryNextFastCommand()</code>，任何非匹配、残包或异常输入零副作用回退 <code>NextCommandViews()</code>。</li>
+            <li><strong>连续 <code>GET</code> 聚批</strong>：最多累积 64 个键送入 <code>CacheEngine::GetBatchVisit</code>，整批共用 1 次 <code>EbrGuard</code>，按 32 键分块 4 路展开哈希并依次预取 <code>hot_roots_</code> 与 <code>SlotRoot</code> 后直写响应。</li>
+            <li><strong>连续三参数纯 <code>SET</code></strong>：直接调用 <code>SetPlainString</code> 并计数，刷出时经 <code>AppendOkRun</code> 按 32×<code>+OK\r\n</code> 块合并 <code>memcpy</code>。</li>
+            <li><strong>通用 47 条命令与复制移交</strong>：<code>CACHE.REPL HELLO</code> 先 <code>watcher.detach()</code> 再连同待发 <code>pending_out</code> 移交 <code>MasterReplicationWorker</code>；其余命令经编译期有序表二分查找到处理器并直写 <code>out</code>（无中间响应 AST）。</li>
+          </ul>
+        </div>
+
+        <div class="card accent-teal">
+          <h3><span class="badge teal">REPLICA</span>副本执行分支（<code>ExecuteReadViews</code>）</h3>
+          <ul>
+            <li><strong>并发读写隔离</strong>：客户端只读路径获取 <code>common::SharedMutexReadLock</code>，允许多个工作线程并发直读，与后台复制帧独占应用互斥，确保单条命令执行期间槽状态与数据一致。</li>
+            <li><strong>关闭 <code>--replica-reads</code></strong>：写命令返回 <code>READONLY replica does not accept writes</code>，读命令返回 <code>READONLY replica reads are disabled</code>。</li>
+            <li><strong>开启 <code>--replica-reads</code></strong>：<code>CommandDispatcher::ExecuteReadOnly</code> 拒绝所有写命令；单键命令校验目标槽、<code>MGET</code>/<code>EXISTS</code> 校验全部目标键槽、<code>SCAN</code> 校验遍历到的每个槽，任一槽非 <code>kOnline</code> 即返回 <code>TRYAGAIN slot is syncing</code>。</li>
+            <li><strong>零副本日志</strong>：副本构造 <code>SlaveReplicator</code> 时即调用 <code>engine-&gt;DisableBinlog()</code>，不产生本地写日志。</li>
+          </ul>
+        </div>
+      </div>
+
       <p class="refs">
-        <a href="src/main.cpp">进程装配</a>
-        <a href="src/net/server.h">服务配置</a>
-        <a href="src/common/safety_annotations.h">安全能力与生命周期注解</a>
-        <a href="src/common/checked_int.h">受检整数运算</a>
-        <a href="CMakeLists.txt">构建与加固配置</a>
-        <a href="README.md">命令、参数和验证</a>
-        <a href="tests/redis/unit/manifest.json">Redis 兼容用例清单</a>
+        <a href="src/net/server.cpp">src/net/server.cpp</a>
+        <a href="src/net/server.h">src/net/server.h</a>
+        <a href="src/protocol/resp_codec.cpp">src/protocol/resp_codec.cpp</a>
+        <a href="src/command/command_dispatcher.cpp">src/command/command_dispatcher.cpp</a>
+        <a href="src/command/scan_cmd.cpp">src/command/scan_cmd.cpp</a>
+        <a href="src/repl/slave_replicator.cpp">src/repl/slave_replicator.cpp</a>
+        <a href="tests/server_io_test.py">tests/server_io_test.py</a>
+        <a href="tests/server_lifecycle_test.cpp">tests/server_lifecycle_test.cpp</a>
+        <a href="DECISIONS.md#d002-网络层改用持久-fdwatcher去-hook-原始读写fdnotifier-与零拷贝-resp-视图路径">D002 网络与协议</a>
+        <a href="DECISIONS.md#d004-零-binlog-预算关闭槽写日志并引入固定形态-resp2-getset-快路径">D004 快路径</a>
       </p>
     </section>
-    <footer><a href="AGENTS.md">仓库指南</a> · <a href="#overview">回到总图</a></footer>
+
+    <!-- ==================== 3. STORAGE & EBR ==================== -->
+    <section id="storage" aria-labelledby="storage-title">
+      <div class="section-head">
+        <span class="section-kicker">02 · Lock-Free Storage &amp; Asymmetric EBR</span>
+        <h2 id="storage-title">热冷槽分离、不可变槽根发布与两级自适应数据结构</h2>
+        <p>
+          <code>CacheEngine</code> 将 <code>781 KiB</code> 热根原子指针数组 <code>hot_roots_[100003]</code> 与 64 字节对齐的冷槽 <code>HashSlot</code> 分离，使读与快照彻底无锁、写路径只竞争单槽写锁并把旧根析构卸载至后台 EBR 线程。
+        </p>
+        <div class="io-strip">
+          <span><b>路由：</b><code>FNV-1a 64 % 100003</code></span>
+          <span><b>并发不变量：</b><code>SlotRoot</code> 携带 <code>published_seq</code> 同指针 <code>seq_cst</code> 发布</span>
+          <span><b>回收不变量：</b><code>item.epoch + 3 &lt;= cur_epoch</code> 方在锁外析构</span>
+        </div>
+      </div>
+
+      <figure>
+        <div class="diagram" tabindex="0" aria-label="槽写提交、无锁读与非对称 EBR 离线回收图，可横向滚动">
+          <svg id="svg-slot-ebr" viewBox="0 0 1120 388" role="img" aria-labelledby="slot-ebr-title slot-ebr-desc">
+            <title id="slot-ebr-title">热冷槽分离、单槽写提交与非对称 EBR 离线回收</title>
+            <desc id="slot-ebr-desc">主节点写操作在单槽 write_mutex_ 内构造不可变 SlotRoot、按需追加平坦 BinlogBuffer、以 seq_cst 原子发布至 hot_roots_ 并将旧根推入本线程 4096 槽无锁 SPSC 退休环。客户端读与快照通过 EbrGuard 无锁读取 hot_roots_；后台线程定期推进纪元并在所有锁外析构安全旧根。</desc>
+
+            <!-- Top writer serialization zone -->
+            <g id="ebr-write-zone">
+              <rect class="zone" x="24" y="18" width="1072" height="148"/>
+              <text class="tier" x="40" y="42">同槽写锁串行化 · alignas(64) HashSlot::write_mutex_</text>
+
+              <rect class="node" x="36" y="56" width="224" height="88"/>
+              <text class="title" x="50" y="81">1. 构造不可变 SlotRoot</text>
+              <text class="copy" x="50" y="103">小槽纯串建 CompactSlotRoot</text>
+              <text class="copy" x="50" y="123">集合或超限建 TreeSlotRoot</text>
+
+              <rect class="node" x="314" y="56" width="228" height="88"/>
+              <text class="title" x="328" y="81">2. 追加平坦日志 (可选)</text>
+              <text class="copy" x="328" y="103">开启时写 arena_ + index_</text>
+              <text class="copy" x="328" y="123">更新 retained_log_bytes_</text>
+
+              <rect class="node-primary" x="596" y="56" width="226" height="88"/>
+              <text class="title" x="610" y="81">3. 原子发布热根指针</text>
+              <text class="copy technical" x="610" y="103">hot_roots_[slot].store</text>
+              <text class="copy" x="610" y="123">先更新过期提示 · 再 seq_cst</text>
+
+              <rect class="node-side" x="876" y="56" width="208" height="88"/>
+              <text class="title" x="890" y="81">4. 推入 SPSC 退休环</text>
+              <text class="copy" x="890" y="103">本线程 4096 槽无锁环 O(1)</text>
+              <text class="copy" x="890" y="123">记 global_epoch_ · 零析构</text>
+
+              <path class="arrow-primary" d="M260 100h54"/>
+              <text class="edge-sub" x="287" y="92" text-anchor="middle">seq+1</text>
+              <path class="arrow-primary" d="M542 100h54"/>
+              <text class="edge-sub" x="569" y="92" text-anchor="middle">提交</text>
+              <path class="arrow-primary" d="M822 100h54"/>
+              <text class="edge-sub" x="849" y="92" text-anchor="middle">旧根</text>
+            </g>
+
+            <!-- Aligned vertical connectors (zero crossings!) -->
+            <g id="ebr-connectors">
+              <path class="async" d="M404 238V144"/>
+              <text class="edge" x="394" y="200" text-anchor="end">retained_log_bytes_ &gt; 0 才加锁</text>
+
+              <path class="arrow-teal" d="M708 238V144"/>
+              <text class="edge" x="698" y="200" text-anchor="end">EbrGuard + acquire 无锁读</text>
+
+              <path class="async" d="M974 238V144"/>
+              <text class="edge" x="964" y="200" text-anchor="end">epoch + 3 &lt;= cur 锁外析构</text>
+            </g>
+
+            <!-- Bottom reader/reclaimer zones -->
+            <g id="ebr-read-reclaim">
+              <rect class="node" x="24" y="238" width="414" height="126"/>
+              <text class="title" x="40" y="264">主节点复制日志截取与裁剪</text>
+              <text class="copy technical" x="40" y="287">CopyLogsAfter / AckLogsThrough</text>
+              <text class="copy" x="40" y="309">先无锁读 retained_log_bytes_，空日志槽零锁跳过</text>
+              <text class="copy" x="40" y="331">BinlogBuffer 几何扩容并惰性压缩，空态释内存</text>
+
+              <rect class="node-teal" x="462" y="238" width="348" height="126"/>
+              <text class="title" x="478" y="264">完全无锁读 &amp; 零阻塞快照</text>
+              <text class="copy technical" x="478" y="287">GetBatchVisit / VisitCollection / Snapshot</text>
+              <text class="copy" x="478" y="309">Linux 非 TSan 读端零硬件屏障（配 SYS_membarrier）</text>
+              <text class="copy" x="478" y="331">macOS / TSan 用成对 seq_cst；快照同捕获根与序号</text>
+
+              <rect class="node-side" x="834" y="238" width="262" height="126"/>
+              <text class="title" x="850" y="264">离线 EBR 后台回收</text>
+              <text class="copy technical" x="850" y="287">ReclaimStep(2ms) / TryReclaim</text>
+              <text class="copy" x="850" y="309">HasPendingFast 零锁快查，扫环与</text>
+              <text class="copy" x="850" y="331">orphaned_ 后在所有锁外 Drain</text>
+            </g>
+          </svg>
+        </div>
+        <figcaption>线程槽缓存行隔离（Apple Silicon 128 B / 其他平台 64 B，将读纪元 <code>ReaderLine</code>、生产者 <code>ProducerLine</code> 与消费者 <code>ConsumerLine</code> 分离消除伪共享）。最多 256 个快速线程槽，超限回退 <code>overflow_readers_</code> + <code>orphaned_</code>；线程退出经 <code>ThreadRegistry</code> 将未收割项转移至 <code>orphaned_</code>。</figcaption>
+      </figure>
+
+      <h3 class="sub-heading">两级自适应不可变表示与 ZSET 双索引</h3>
+      <figure>
+        <div class="diagram" tabindex="0" aria-label="槽根与集合存储选型和晋升图，可横向滚动">
+          <svg id="svg-adaptive-storage" viewBox="0 0 1120 356" role="img" aria-labelledby="adaptive-title adaptive-desc">
+            <title id="adaptive-title">外层槽根与内层集合的自适应晋升路径</title>
+            <desc id="adaptive-desc">外层 SlotRoot 对不超过 32 条且 4096 字节的纯字符串槽使用单次分配的 CompactSlotRoot，超限或含集合晋升为 TreeSlotRoot。内层 HASH/SET/ZSET 小集合使用 CompactBlock，超 128 条或 4096 字节晋升为 8 路 Hash-Trie；ZSET 超过 128 成员时在 Hash-Trie 之上并存附加持久化 16 路 ScoreBTree。</desc>
+
+            <!-- Track A: Outer SlotRoot -->
+            <g id="track-slotroot">
+              <text class="tier" x="20" y="78">外层槽根</text>
+              <text class="copy technical" x="20" y="97">SlotRoot 16B</text>
+
+              <path class="arrow" d="M238 42V19h715v23"/>
+              <text class="edge" x="595" y="15" text-anchor="middle">首写集合或单条超 4096 B 直接建 TreeSlotRoot</text>
+
+              <rect class="node" x="156" y="42" width="164" height="84"/>
+              <text class="title" x="170" y="70">空槽</text>
+              <text class="copy technical" x="170" y="92">hot_roots_==null</text>
+              <text class="copy" x="170" y="111">初始零分配</text>
+
+              <rect class="node-primary" x="412" y="42" width="276" height="84"/>
+              <text class="title technical" x="428" y="70">CompactSlotRoot</text>
+              <text class="copy" x="428" y="92">≤32 纯字符串且 ≤4096 B 单次分配</text>
+              <text class="copy" x="428" y="111">1 B 指纹 · uint16 偏移 · 可选过期表</text>
+
+              <rect class="node" x="810" y="42" width="286" height="84"/>
+              <text class="title technical" x="826" y="70">TreeSlotRoot</text>
+              <text class="copy" x="826" y="92">不可变 ObjectMap (透明比较 AVL)</text>
+              <text class="copy" x="826" y="111">RedisObject 32 B · variant 推导类型</text>
+
+              <path class="arrow-primary" d="M320 84h92"/>
+              <text class="edge" x="366" y="75" text-anchor="middle">写纯字符串</text>
+              <path class="arrow" d="M688 84h122"/>
+              <text class="edge" x="749" y="75" text-anchor="middle">超限或含集合</text>
+            </g>
+
+            <path class="rule" d="M18 148h1084"/>
+
+            <!-- Track B: Inner Collection & ZSet Index -->
+            <g id="track-collection">
+              <text class="tier" x="20" y="232">内层集合</text>
+              <text class="copy technical" x="20" y="251">HASH·SET·ZSET</text>
+
+              <path class="arrow" d="M238 196v-25h715v25"/>
+              <text class="edge" x="595" y="167" text-anchor="middle">首写批超限直接按哈希桶构建 Hash-Trie（ZSET &gt; 128 同步建索引）</text>
+
+              <rect class="node" x="156" y="196" width="164" height="84"/>
+              <text class="title" x="170" y="224">空集合</text>
+              <text class="copy" x="170" y="246">批写借用请求字节</text>
+              <text class="copy" x="170" y="265">整表删空回此态重选</text>
+
+              <rect class="node-primary" x="412" y="196" width="276" height="84"/>
+              <text class="title technical" x="428" y="224">CompactBlock</text>
+              <text class="copy" x="428" y="246">单块有序字节 · ≤128 条且 ≤4096 B</text>
+              <text class="copy" x="428" y="265">≤8 线性查 / &gt;8 二分 · ZSET 附分数</text>
+
+              <rect class="node" x="810" y="196" width="286" height="58"/>
+              <text class="title" x="826" y="221">8 路持久化 Hash-Trie</text>
+              <text class="copy" x="826" y="241">位图分支 + 紧凑叶 (≤32 条 / ≤2048 B)</text>
+
+              <path class="arrow-teal" d="M953 254v32"/>
+              <text class="edge" x="941" y="274" text-anchor="end">ZSET 成员 &gt; 128 并存附加</text>
+
+              <rect class="node-teal" x="810" y="286" width="286" height="58"/>
+              <text class="title" x="826" y="311">IndexedZSet 附加 <tspan class="technical">ScoreBTree</tspan></text>
+              <text class="copy" x="826" y="331">16 路持久化 B+Tree (叶 ≤32) · 8 B 句柄</text>
+
+              <path class="arrow-primary" d="M320 238h92"/>
+              <text class="edge" x="366" y="229" text-anchor="middle">未超限</text>
+              <path class="arrow" d="M688 225h122"/>
+              <text class="edge" x="749" y="216" text-anchor="middle">超 128 条或 4096 B</text>
+            </g>
+          </svg>
+        </div>
+        <figcaption>
+          晋升后 <code>HASH</code>/<code>SET</code> 按哈希序遍历，<code>ZRANGE BYLEX</code> 与 <code>CACHE.SNAPSHOT.V1</code> 快照编码在冷路径排序维持协议兼容；大 ZSET 在 <code>Hash-Trie</code> 之上并存 <code>ScoreBTree</code>，按 rank 提供 O(log N + k) <code>ZRANGE</code>（<code>BYSCORE</code> + <code>LIMIT</code> 为 O(log N + offset + k)）与 O(log N) <code>ZRANK</code>/<code>ZREVRANK</code>/<code>ZCOUNT</code>（成员 ≤128 自动卸除索引）；<code>SPOP</code> 在槽写锁内确定弹出成员并记录确定性 <code>DEL</code> 或 <code>SREM</code> 日志。
+        </figcaption>
+      </figure>
+
+      <p class="refs">
+        <a href="src/common/hash.h">src/common/hash.h</a>
+        <a href="src/cache/cache_engine.h">src/cache/cache_engine.h</a>
+        <a href="src/cache/hash_slot.cpp">src/cache/hash_slot.cpp</a>
+        <a href="src/cache/slot_root.h">src/cache/slot_root.h</a>
+        <a href="src/cache/ebr.h">src/cache/ebr.h</a>
+        <a href="src/cache/ebr.cpp">src/cache/ebr.cpp</a>
+        <a href="src/cache/redis_object.h">src/cache/redis_object.h</a>
+        <a href="src/cache/zset_value.h">src/cache/zset_value.h</a>
+        <a href="src/cache/binlog.cpp">src/cache/binlog.cpp</a>
+        <a href="src/command/set_cmd.cpp">src/command/set_cmd.cpp</a>
+        <a href="thirdparty/cpp_util/immutable_container/include/immutable_container/immutable_hash_trie.h">immutable_hash_trie.h</a>
+        <a href="thirdparty/cpp_util/immutable_container/include/immutable_container/compact_block.h">compact_block.h</a>
+        <a href="thirdparty/cpp_util/DECISIONS.md#d002-persistent-chunked-hash-trie-for-large-string-collections">cpp_util D002</a>
+        <a href="DECISIONS.md#d005-热冷槽分离非对称-ebr-无锁批读与零拷贝接收">D005 EBR</a>
+        <a href="DECISIONS.md#d007-低延迟尾时延隔离零拷贝直写紧凑槽根平坦日志与有序集合索引">D007 低延迟优化</a>
+        <a href="tests/formal/genmc_ebr_slot_test.c">GenMC 槽读模型</a>
+        <a href="tests/formal/genmc_ebr_ring_test.c">GenMC 退休环模型</a>
+      </p>
+    </section>
+
+    <!-- ==================== 4. EXPIRY & MAINTENANCE ==================== -->
+    <section id="expiry" aria-labelledby="expiry-title">
+      <div class="section-head">
+        <span class="section-kicker">03 · Expiration &amp; Background Loops</span>
+        <h2 id="expiry-title">读取按绝对微秒截止时刻实时过滤，后台按分层节奏零锁提示回收</h2>
+        <p>
+          对象过期采用跨进程共享的 Unix 纪元微秒（<code>std::chrono::system_clock</code>）。读路径按请求时刻立即隐藏已过期键，主节点单条后台循环以 2 ms 为心跳依次调度 EBR 回收、过期清理与日志维护。
+        </p>
+      </div>
+
+      <figure>
+        <div class="diagram flow-wrap" tabindex="0" aria-label="过期对象生命周期与回收流程，可横向滚动">
+          <ol class="flow">
+            <li>
+              <span class="step-num">WRITE</span>
+              <strong>记录绝对截止时刻</strong>
+              <small><code>SET EX/PX/EXAT/PXAT</code> 与 <code>EXPIRE &gt; 0</code> 写入 <code>deadline_us</code>（<code>EXPIRE &lt;= 0</code> 直接走 <code>DEL</code>），同时更新引擎原子 <code>any_expiring_keys_</code> 与单槽原子 <code>min_deadline_us_</code>。</small>
+            </li>
+            <li>
+              <span class="step-num">READ</span>
+              <strong>实时过滤可见性</strong>
+              <small><code>GET</code>、<code>MGET</code>、<code>LookupMeta</code> 与 <code>SCAN</code> 按本次请求时刻判断 <code>now_us &gt;= deadline_us</code>；已到期立即视为缺失，<code>TTL</code>/<code>PTTL</code> 返回 <code>-2</code>。</small>
+            </li>
+            <li>
+              <span class="step-num">SCAN</span>
+              <strong>零锁提示轮转扫描</strong>
+              <small>主节点每 10 ms 触发 <code>ExpireSweeper::SweepOnce</code>：先查 <code>any_expiring_keys_</code>，再轮转 1,000 槽比对 <code>min_deadline_us_</code>；无到期候选零锁跳过，命中后在 <code>EbrGuard</code> 下收集最多 64 个候选键。</small>
+            </li>
+            <li class="active">
+              <span class="step-num">COMMIT</span>
+              <strong>写锁复查并发布 DEL</strong>
+              <small>逐键持 <code>write_mutex_</code> 复查对象仍已过期（已续期/删除则跳过），提交删除并追加单键 <code>DEL</code> 日志；未触及 64 上限时刷新 <code>min_deadline_us_</code>。副本重放 <code>DEL</code> 传 <code>now_us = 0</code> 确保物理清除。</small>
+            </li>
+          </ol>
+        </div>
+        <figcaption><code>main.cpp</code> 装配的 <code>BackgroundLoop</code> 使用 <code>std::condition_variable::wait_for</code> 响应停机通知，<code>Server::Run()</code> 返回后立即停止并 <code>join()</code>。</figcaption>
+      </figure>
+
+      <h3 class="sub-heading">按角色区分的后台维护节奏（<code>src/main.cpp</code>）</h3>
+      <div class="table-wrap" tabindex="0" aria-label="后台维护线程调度周期表">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">进程角色</th>
+              <th scope="col">调度周期</th>
+              <th scope="col">执行入口</th>
+              <th scope="col">零锁快跳条件与职责边界</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><span class="badge primary">Master</span></td>
+              <td>每 <code>2 ms</code>（每 tick）</td>
+              <td><code>CacheEngine::ReclaimStep()</code></td>
+              <td><code>HasPendingFast()</code> 无待回收项直接返回；有项时至多推进 1 纪元并在锁外释放安全旧 <code>SlotRoot</code>。</td>
+            </tr>
+            <tr>
+              <td><span class="badge primary">Master</span></td>
+              <td>每 <code>10 ms</code>（每 5 ticks）</td>
+              <td><code>ExpireSweeper::SweepOnce()</code></td>
+              <td>仅 <code>HasAnyExpiringKeys()</code> 为真时运行；每轮扫描 1,000 槽、单槽至多删 64 个过期键。</td>
+            </tr>
+            <tr>
+              <td><span class="badge primary">Master</span></td>
+              <td>每 <code>1 s</code>（每 500 ticks）</td>
+              <td><code>MasterReplicator::Maintain()</code></td>
+              <td>先按各槽最小副本确认位 <code>CollectGarbage()</code>，再按 <code>--binlog-budget</code> 执行 <code>EnforceBudget()</code>；零预算时直接跳过。</td>
+            </tr>
+            <tr>
+              <td><span class="badge teal">Replica</span></td>
+              <td>每 <code>1 s</code></td>
+              <td><code>PollReplicaOnce()</code> + <code>TryReclaim()</code></td>
+              <td>主动拉取一轮 <code>CACHE.REPL</code> 批次；随后调用 <code>TryReclaim()</code>（至多推进 3 纪元）回收快照/重放退休的旧槽根。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p class="refs">
+        <a href="src/main.cpp">src/main.cpp</a>
+        <a href="src/common/time.h">src/common/time.h</a>
+        <a href="src/expire/expire_sweeper.cpp">src/expire/expire_sweeper.cpp</a>
+        <a href="src/cache/hash_slot.cpp">src/cache/hash_slot.cpp</a>
+        <a href="src/command/key_cmd.cpp">src/command/key_cmd.cpp</a>
+        <a href="tests/expire_test.cpp">tests/expire_test.cpp</a>
+      </p>
+    </section>
+
+    <!-- ==================== 5. REPLICATION ==================== -->
+    <section id="replication" aria-labelledby="replication-title">
+      <div class="section-head">
+        <span class="section-kicker">04 · Asynchronous Slot Replication</span>
+        <h2 id="replication-title">多路复用拉取增量日志与槽快照，原子确认槽可读状态</h2>
+        <p>
+          副本经封装在 RESP2 数组内的 <code>CACHE.REPL</code> v2 协议轮询主节点。主节点独立 <code>MasterReplicationWorker</code> 以非阻塞 <code>poll()</code> 多路复用隔离慢副本，副本以严格的 3 态机与原子 <code>DONE</code> 校验保障前缀安全。
+        </p>
+        <div class="io-strip">
+          <span><b>触发条件：</b>启动参数 <code>--replica --master=&lt;ip:port&gt;</code></span>
+          <span><b>线协议：</b><code>CACHE.REPL</code> v2（<code>HELLO</code> / <code>BEGIN</code> / <code>LOG</code> / <code>SNAPSHOT</code> / <code>DONE</code>）</span>
+          <span><b>快照格式：</b><code>CACHE.SNAPSHOT.V1</code></span>
+        </div>
+      </div>
+
+      <figure>
+        <div class="diagram" tabindex="0" aria-label="主从复制一轮拉取时序与多路复用图，可横向滚动">
+          <svg id="svg-repl-seq" viewBox="0 0 1120 432" role="img" aria-labelledby="repl-seq-title repl-seq-desc">
+            <title id="repl-seq-title">CACHE.REPL v2 多路复用拉取时序</title>
+            <desc id="repl-seq-desc">副本轮询线程发送 HELLO；主节点业务 Worker 脱离 watcher 后将 fd 移交独立 MasterReplicationWorker；MasterReplicationWorker 持复制锁调用 MasterReplicator::Poll 规划批次，再在锁外通过 poll() 多路复用最多 32 路活跃流按 256 KiB 分片发送 BEGIN、LOG/SNAPSHOT 与 DONE；副本逐帧应用并在下轮 HELLO 上报位置。</desc>
+
+            <!-- Actors -->
+            <g id="repl-actors">
+              <rect class="node-replica" x="24" y="18" width="228" height="54"/>
+              <text class="title" x="40" y="41">副本轮询线程</text>
+              <text class="copy technical" x="40" y="60">PollReplicaOnce</text>
+
+              <rect class="node" x="296" y="18" width="228" height="54"/>
+              <text class="title" x="312" y="41">主节点 Worker</text>
+              <text class="copy technical" x="312" y="60">ConnectionRoutine</text>
+
+              <rect class="node-side" x="568" y="18" width="248" height="54"/>
+              <text class="title technical" x="584" y="41">MasterReplicationWorker</text>
+              <text class="copy" x="584" y="60">FdNotifier + poll() ≤32 活跃流</text>
+
+              <rect class="node-primary" x="860" y="18" width="236" height="54"/>
+              <text class="title technical" x="876" y="41">MasterReplicator / 槽</text>
+              <text class="copy" x="876" y="60">复制锁 · Binlog / 无锁快照</text>
+            </g>
+
+            <!-- Lifelines -->
+            <path class="rule" d="M138 72v342M410 72v120M692 72v260M978 72v190"/>
+
+            <!-- Messages -->
+            <g id="repl-messages">
+              <path class="arrow-primary" d="M138 112h272"/>
+              <text class="edge technical" x="154" y="104">1. CACHE.REPL HELLO</text>
+              <text class="edge-sub" x="154" y="129">5 s 建连 · 10 s 发送截止 · 100,003 槽位（需快照报 UINT64_MAX）</text>
+
+              <path class="async" d="M410 158h282"/>
+              <text class="edge technical" x="426" y="150">2. watcher.detach() + Enqueue</text>
+              <text class="edge-sub" x="426" y="175">经 FdNotifier 移交 fd（队列上限 64，满则关连）· 释放业务协程</text>
+
+              <path class="arrow" d="M692 204h286"/>
+              <text class="edge technical" x="708" y="196">3. Poll(hello, max_frames=4096)</text>
+              <text class="edge-sub" x="708" y="221">持复制锁校验会话；按 16 MiB 预算截日志（≤128/槽）或无锁抓快照</text>
+
+              <path class="return" d="M978 248H692"/>
+              <text class="edge" x="708" y="240">4. 返回帧数组 [BEGIN, LOG/SNAPSHOT…, DONE]</text>
+
+              <path class="return" d="M692 292H138"/>
+              <text class="edge" x="415" y="284" text-anchor="middle">5. 锁外非阻塞 poll(POLLOUT) 多路复用发送：BEGIN → LOG / SNAPSHOT → DONE</text>
+              <text class="edge-sub" x="415" y="309" text-anchor="middle">每流每轮至多 256 KiB 分片 · 任一流 10 s 无进展或错即关闭剔除（零队头阻塞）</text>
+
+              <rect class="node-teal" x="34" y="328" width="208" height="46"/>
+              <text class="title technical" x="46" y="348" style="font-size:13.5px">EnqueueFrame (写锁)</text>
+              <text class="copy" x="46" y="365">256 MiB 缓冲 · 10 s 帧超时</text>
+
+              <path class="async" d="M138 402h272"/>
+              <text class="edge" x="154" y="394">6. 下轮 (1 s) HELLO 上报最新 applied_seq，推进主节点日志回收</text>
+            </g>
+          </svg>
+        </div>
+        <figcaption>主节点复制批次单轮上限 4,096 数据帧、<code>16 MiB</code> 负载预算；若首个数据帧即超 <code>16 MiB</code> 仍单独放行以确保前进。发送完毕或出错后关闭本轮连接。</figcaption>
+      </figure>
+
+      <h3 class="sub-heading">副本单槽状态机（严格对应 <code>SlaveReplicator::SlotState</code> + <code>need_snapshot</code>）</h3>
+      <figure>
+        <div class="diagram" tabindex="0" aria-label="副本单槽三态转换图，可横向滚动">
+          <svg id="svg-repl-state" viewBox="0 0 1120 308" role="img" aria-labelledby="repl-state-title repl-state-desc">
+            <title id="repl-state-title">副本槽三态与 need_snapshot 标记转换</title>
+            <desc id="repl-state-desc">副本每个槽仅存在 kOffline、kCatchingUp 与 kOnline 三种枚举状态，辅以 need_snapshot 布尔标记。快照安装或连续日志应用将槽推进至 kCatchingUp；DONE 先原子校验全部槽下标合法，再将 !need_snapshot 且 applied_seq 大于等于目标的槽置为 kOnline。日志缺口、重放失败或快照校验失败退回 kOffline 并置 need_snapshot=true；BEGIN(reset=1) 清空全部槽复位为 kOffline。</desc>
+
+            <!-- Top reset & fault return paths -->
+            <g id="state-return-edges">
+              <path class="async" d="M994 124V34H110v90"/>
+              <path class="async" d="M516 124V34" style="marker-end:none"/>
+              <text class="edge" x="560" y="25" text-anchor="middle">BEGIN(reset = 1)：全槽清空复位为 kOffline（applied_seq = 0, need_snapshot = false）</text>
+
+              <path class="fault" d="M910 124V78H196v46"/>
+              <path class="fault" d="M604 124V78" style="marker-end:none"/>
+              <text class="edge" x="560" y="69" text-anchor="middle">LOG 缺口 / 重放失败 / SNAPSHOT 解码或槽校验失败 → 退回 kOffline 且 need_snapshot = true</text>
+            </g>
+
+            <!-- Forward & catchup transitions -->
+            <g id="state-main-edges">
+              <path class="arrow-primary" d="M280 158h152"/>
+              <text class="edge" x="356" y="146" text-anchor="middle">SNAPSHOT / 连续 LOG</text>
+              <text class="edge-sub" x="356" y="176" text-anchor="middle">或 DONE 未达标</text>
+
+              <path class="arrow-teal" d="M688 158h152"/>
+              <text class="edge" x="764" y="146" text-anchor="middle">DONE 达标</text>
+              <text class="edge-sub technical" x="764" y="176" text-anchor="middle">(!need_snapshot)</text>
+
+              <path class="arrow" d="M920 198v38H590v-38"/>
+              <text class="edge" x="755" y="229" text-anchor="middle">新连续 LOG / 新 SNAPSHOT / DONE 未达标</text>
+
+              <path class="arrow-teal" d="M140 198v84h840v-84"/>
+              <text class="edge" x="560" y="274" text-anchor="middle">空槽且 !need_snapshot：DONE 原子校验通过且 applied_seq &gt;= target（如 0）直接上线</text>
+            </g>
+
+            <!-- The 3 actual enum states -->
+            <g id="state-nodes">
+              <rect class="node" x="24" y="124" width="256" height="74"/>
+              <text class="title technical" x="38" y="149">kOffline</text>
+              <text class="copy" x="38" y="170">初始态或同步异常回退</text>
+              <text class="copy" x="38" y="188">返 TRYAGAIN · 需快照报 UINT64_MAX</text>
+
+              <rect class="node-replica" x="432" y="124" width="256" height="74"/>
+              <text class="title technical" x="446" y="149">kCatchingUp</text>
+              <text class="copy" x="446" y="170">已装快照或连续应用增量日志</text>
+              <text class="copy" x="446" y="188">等 DONE 确认目标 · 返 TRYAGAIN</text>
+
+              <rect class="node-teal" x="840" y="124" width="256" height="74"/>
+              <text class="title technical" x="854" y="149">kOnline</text>
+              <text class="copy" x="854" y="170">已达 DONE 目标且 !need_snapshot</text>
+              <text class="copy" x="854" y="188">--replica-reads 开启时并发只读</text>
+            </g>
+          </svg>
+        </div>
+        <figcaption>
+          原子性与幂等约束：<code>DONE</code> 帧先遍历校验全部槽号均小于 <code>100003</code>，有任何越界即整体拒绝不改任何槽可见性；<code>seq &lt;= applied_seq</code> 的重复 <code>LOG</code> 幂等跳过；会话 ID 不匹配的帧直接丢弃。
+        </figcaption>
+      </figure>
+
+      <div class="branch-grid">
+        <div class="card accent-teal">
+          <h3>时间确定性与快照语义</h3>
+          <p>
+            增量 <code>LOG</code> 携带主节点写入时刻 <code>written_at_us</code> 与绝对截止时刻 <code>deadline_us</code>。副本重放时按 <code>written_at_us</code> 执行命令并经 <code>SetReplicaDeadline</code> 恢复精确截止时刻；读取时按副本本机当前时刻过滤。<code>SNAPSHOT</code> 保留尚未物理删除的过期对象，防止写与过期竞态导致重放丢前提，随后由读取过滤或主节点 <code>DEL</code> 日志清除。
+          </p>
+        </div>
+        <div class="card accent-amber">
+          <h3>日志预算与 <code>--binlog-budget=0</code> 降级</h3>
+          <p>
+            默认全局日志保留预算为 <code>64 MiB</code>。主节点每秒 <code>Maintain()</code> 先按全部已知副本的最小 <code>acked_seq</code> 回收日志，若总估算字节仍超预算，则按槽整槽裁剪并将滞后副本标记 <code>need_snapshot = true</code>。当 <code>--binlog-budget=0</code> 时，立即关闭全部 100,003 槽的 <code>log_writes_</code> 并清空缓冲、跳过后台扫描，副本完全经零阻塞槽快照收敛。
+          </p>
+        </div>
+      </div>
+
+      <p class="refs">
+        <a href="src/repl/repl_frame.cpp">src/repl/repl_frame.cpp</a>
+        <a href="src/repl/replication_link.cpp">src/repl/replication_link.cpp</a>
+        <a href="src/repl/master_replication_worker.cpp">src/repl/master_replication_worker.cpp</a>
+        <a href="src/repl/master_replicator.cpp">src/repl/master_replicator.cpp</a>
+        <a href="src/repl/slave_replicator.cpp">src/repl/slave_replicator.cpp</a>
+        <a href="src/repl/snapshot_codec.cpp">src/repl/snapshot_codec.cpp</a>
+        <a href="spec/lean/ReplSpec.lean">spec/lean/ReplSpec.lean</a>
+        <a href="tests/replication_regression_test.cpp">tests/replication_regression_test.cpp</a>
+        <a href="tests/replication_integration_test.sh">tests/replication_integration_test.sh</a>
+        <a href="tests/replication_fault_test.py">tests/replication_fault_test.py</a>
+        <a href="tests/replication_adversarial_test.py">tests/replication_adversarial_test.py</a>
+        <a href="DECISIONS.md#d006-精简-lean-4-形式化证明至单文件复制协议规范并以三类无耦合黑盒工具主攻生产缺陷">D006 协议证明与黑盒寻错</a>
+      </p>
+    </section>
+
+    <!-- ==================== 6. RUNTIME DEPENDENCIES ==================== -->
+    <section id="dependencies" aria-labelledby="dependencies-title">
+      <div class="section-head">
+        <span class="section-kicker">05 · Runtime Dependencies &amp; Platform Boundaries</span>
+        <h2 id="dependencies-title">运行时依赖、平台特性与验证契约</h2>
+        <p>
+          服务为纯内存单二进制进程，无磁盘持久化或外部配置中心依赖；不同操作系统在线程调度、套接口选项与 EBR 内存屏障上按条件编译启用对应原语。
+        </p>
+      </div>
+
+      <div class="table-wrap" tabindex="0" aria-label="运行时依赖与平台差异表">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">依赖 / 原语</th>
+              <th scope="col">调用方与用途</th>
+              <th scope="col">启用条件、平台差异与故障影响</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>OS IPv4 TCP、线程与时钟</td>
+              <td><code>Server</code> 监听 <code>127.0.0.1</code>，<code>PollReplicaOnce</code> 建连主节点；<code>NowMicros()</code>（<code>system_clock</code>）驱动过期与日志时间，<code>steady_clock</code> 驱动复制超时。</td>
+              <td>三个位置参数及 <code>--binlog-budget=</code> / <code>--busy-poll-us=</code> 非法时以退出码 <code>2</code> 退出（无效 <code>--master=</code> 或未知选项忽略）；监听或通知器初始化失败以退出码 <code>1</code> 退出；启动忽略 <code>SIGPIPE</code>；主从时钟偏差会影响副本本地 TTL 可见时刻。</td>
+            </tr>
+            <tr>
+              <td>平台低延迟原语<br>Linux vs macOS</td>
+              <td>线程亲和/QoS、事件循环/套接口忙轮询与非对称 EBR 读屏障。</td>
+              <td><code>--busy-poll-us</code> 跨平台配置 <code>libco</code> 事件循环忙轮询窗口（<code>EventLoopOptions::busy_poll_us</code>，上限 <code>10000</code>）。<br><strong>Linux</strong>：支持 <code>--pin-cores</code>（<code>pthread_setaffinity_np</code>）、<code>--busy-poll-us</code> 额外叠加 <code>SO_BUSY_POLL</code>、<code>TCP_QUICKACK</code>，非 TSan 且内核允许时启用 <code>SYS_membarrier(PRIVATE_EXPEDITED)</code> 使读端零硬件屏障。<br><strong>macOS</strong>：自动设 <code>QOS_CLASS_USER_INTERACTIVE</code> P 核倾向，EBR 回退成对 <code>seq_cst</code> 屏障（不建议开启 <code>--busy-poll-us</code>）。</td>
+            </tr>
+            <tr>
+              <td><a href="thirdparty/libco/">thirdparty/libco</a></td>
+              <td><code>Server</code> 经 <code>co::co_eventloop</code>、预热 64 KiB（ASan/TSan 256 KiB）协程池与持久 <code>co::FdWatcher</code> 调度监听与连接协程。</td>
+              <td>构建期静态链接 <code>colib_static</code>；热路径通过 <code>dlsym(RTLD_NEXT)</code> 直调 <code>RawRead</code>/<code>RawWrite</code> 绕过 libco syscall hook 与全局锁，<code>co_poll</code> 仅用于 <code>EMFILE</code>/<code>ENFILE</code> 50 ms 退避。</td>
+            </tr>
+            <tr>
+              <td><a href="thirdparty/cpp_util/">thirdparty/cpp_util</a></td>
+              <td><code>conn_util</code> 提供 <code>Endpoint</code>、socket 工具与 <code>FdNotifier</code>；<code>redis</code> 提供 RESP 状态与限额；<code>immutable_container</code> 提供不可变 <code>ImtMap</code>、<code>ImtSet</code>、<code>AdaptiveImmutableHash</code>、<code>CompactBlock</code> 与 <code>PackedString</code>。</td>
+              <td>构建期静态引入（<code>conn_util</code>）与头文件引入；与主工程 <code>-Werror</code> 及 Lint 规则隔离。</td>
+            </tr>
+            <tr>
+              <td><a href="thirdparty/jemalloc/">thirdparty/jemalloc</a></td>
+              <td>可选内存分配器替代系统 <code>malloc</code>。</td>
+              <td>默认关闭；需先构建 <code>libjemalloc.a</code> 并启用 <code class="nowrap">-DCACHE_SERVER_USE_JEMALLOC=ON</code>（不可与 Sanitizer 或 Debug STL 联用）。</td>
+            </tr>
+            <tr>
+              <td>主节点进程（副本外部依赖）</td>
+              <td>副本经 <code>--master=&lt;IPv4&gt;:&lt;port&gt;</code> 发送 <code>CACHE.REPL HELLO</code> 拉取帧流并应用到本地槽。</td>
+              <td>仅副本角色启用；主节点不可达或超时时结束本轮等待 1 s 重试。主节点正常请求不依赖任何外部进程。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p class="refs">
+        <a href="src/main.cpp">src/main.cpp</a>
+        <a href="src/common/safety_annotations.h">src/common/safety_annotations.h</a>
+        <a href="src/common/checked_int.h">src/common/checked_int.h</a>
+        <a href="CMakeLists.txt">CMakeLists.txt</a>
+        <a href="README.md">README.md</a>
+        <a href="tests/redis/unit/manifest.json">Redis 6.2 兼容清单</a>
+        <a href="tests/formal/repl_expire_chaos_test.cpp">混沌收敛测试</a>
+        <a href="tests/formal/fuzz_public_contracts.cpp">libFuzzer 契约测试</a>
+        <a href="tests/formal/diff_redis.py">外部 Redis 差分测试</a>
+      </p>
+    </section>
+
+    <footer>
+      <div>
+        <a href="AGENTS.md">仓库指南</a> ·
+        <a href="DECISIONS.md">架构决策 (D001–D007)</a> ·
+        <a href="README.md">构建与验证契约</a>
+      </div>
+      <div>
+        <a href="#overview">回到分层总图 ↑</a>
+      </div>
+    </footer>
   </main>
+
   <script>
-    const sections = [...document.querySelectorAll("main > section")];
-    const links = [...document.querySelectorAll("nav a")];
-    const topbar = document.querySelector(".topbar");
-    function updateNavigation() {
-      const navBottom = topbar.getBoundingClientRect().bottom;
-      let current = sections[0].id;
-      for (const section of sections) {
-        if (section.getBoundingClientRect().top > navBottom + 48) break;
-        current = section.id;
+    (function () {
+      // 1. Scrollspy for top navigation
+      const sections = Array.from(document.querySelectorAll("main > section"));
+      const navLinks = Array.from(document.querySelectorAll("header nav a"));
+      const topbar = document.querySelector(".topbar");
+
+      function updateNavigation() {
+        const navBottom = topbar.getBoundingClientRect().bottom;
+        let current = sections[0].id;
+        for (const section of sections) {
+          if (section.getBoundingClientRect().top > navBottom + 56) break;
+          current = section.id;
+        }
+        if (window.scrollY > 0 && window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 2) {
+          current = sections[sections.length - 1].id;
+        }
+        for (const link of navLinks) {
+          if (link.hash === "#" + current) link.setAttribute("aria-current", "location");
+          else link.removeAttribute("aria-current");
+        }
       }
-      if (window.scrollY > 0 && window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 2) {
-        current = sections[sections.length - 1].id;
+      window.addEventListener("scroll", updateNavigation, { passive: true });
+      window.addEventListener("resize", updateNavigation);
+      updateNavigation();
+
+      // 2. Interactive overview path highlighter
+      const overviewSvg = document.getElementById("svg-overview");
+      const filterBtns = Array.from(document.querySelectorAll(".filter-btn"));
+      const ovItems = Array.from(overviewSvg.querySelectorAll(".ov-item"));
+
+      function applyFilter(mode) {
+        for (const btn of filterBtns) {
+          btn.setAttribute("aria-pressed", btn.dataset.filter === mode ? "true" : "false");
+        }
+        if (mode === "all") {
+          overviewSvg.classList.remove("filtered");
+          for (const item of ovItems) item.classList.remove("is-active");
+          return;
+        }
+        overviewSvg.classList.add("filtered");
+        for (const item of ovItems) {
+          const paths = (item.dataset.paths || "").split(/\s+/);
+          item.classList.toggle("is-active", paths.includes(mode));
+        }
       }
-      for (const link of links) {
-        if (link.hash === "#" + current) link.setAttribute("aria-current", "location");
-        else link.removeAttribute("aria-current");
+      for (const btn of filterBtns) {
+        btn.addEventListener("click", function () {
+          applyFilter(btn.dataset.filter);
+        });
       }
-    }
-    window.addEventListener("scroll", updateNavigation, { passive: true });
-    window.addEventListener("resize", updateNavigation);
-    updateNavigation();
+
+      // 3. Theme switcher (auto -> light -> dark -> auto)
+      const root = document.documentElement;
+      const themeBtn = document.getElementById("theme-toggle");
+      const themeOrder = ["auto", "light", "dark"];
+      const themeLabels = { auto: "主题：自动", light: "主题：浅色", dark: "主题：深色" };
+      let currentTheme = "auto";
+
+      function setTheme(theme) {
+        currentTheme = theme;
+        root.setAttribute("data-theme", theme);
+        themeBtn.textContent = themeLabels[theme];
+      }
+      themeBtn.addEventListener("click", function () {
+        const nextIdx = (themeOrder.indexOf(currentTheme) + 1) % themeOrder.length;
+        setTheme(themeOrder[nextIdx]);
+      });
+    })();
   </script>
 </body>
 </html>
