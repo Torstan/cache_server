@@ -738,8 +738,8 @@
 
               <a href="#storage" class="ov-item" data-paths="master replica repl bg" aria-label="跳转到缓存引擎、热冷槽与 EBR 详图">
                 <rect class="node-teal" x="140" y="404" width="500" height="94"/>
-                <text class="title technical" x="160" y="432">CacheEngine / HashSlot (100,003 槽 · 状态归属)</text>
-                <text class="copy" x="160" y="455">热根表 hot_roots_ (无锁读/快照) + alignas(64) 冷槽 write_mutex_ / slot_seq_</text>
+                <text class="title technical" x="160" y="432">CacheEngine (100,003 热/冷槽 · 状态归属)</text>
+                <text class="copy" x="160" y="455">热根表 hot_roots_ (无锁读/快照) + alignas(64) ColdSlot (write_mutex / slot_seq)</text>
                 <text class="copy" x="160" y="478">CompactSlotRoot / TreeSlotRoot · 平坦 BinlogBuffer · EBR SPSC 退休环</text>
               </a>
 
@@ -775,7 +775,7 @@
           <tbody>
             <tr>
               <td>主节点客户端读写</td>
-              <td>读完全无锁（仅 <code>EbrGuard</code> + 原子读热根）；写仅等待目标单槽 <code>write_mutex_</code>，跨槽与读并行。</td>
+              <td>读完全无锁（仅 <code>EbrGuard</code> + 原子读热根）；写仅等待目标单槽 <code>ColdSlot::write_mutex</code>，跨槽与读并行。</td>
               <td>单热槽高并发写串行化；工作线程待接入队列达 <code>4096</code> 时关闭新连接；协议错回写 <code class="nowrap">-ERR</code> 后断连，普通命令错随响应返回。</td>
             </tr>
             <tr>
@@ -785,7 +785,7 @@
             </tr>
             <tr>
               <td>后台过期清理<br><code>ExpireSweeper</code>（10 ms）</td>
-              <td>主请求<strong>不等待</strong>后台清理；无过期键时零锁跳过，仅在槽有到期候选时对候选键逐个持 <code>write_mutex_</code> 复查删除并刷新 <code>min_deadline_us_</code>。</td>
+              <td>主请求<strong>不等待</strong>后台清理；无过期键时零锁跳过，仅在槽有到期候选时对候选键逐个持 <code>write_mutex</code> 复查删除并刷新 <code>min_deadline_us</code>。</td>
               <td>清理停摆<strong>不影响读取正确性</strong>（所有读路径按 <code>now_us &gt;= deadline_us</code> 实时过滤），但过期对象滞留内存且不产生后台 <code>DEL</code> 复制日志。</td>
             </tr>
             <tr>
@@ -889,7 +889,7 @@
         <span class="section-kicker">02 · Lock-Free Storage &amp; Asymmetric EBR</span>
         <h2 id="storage-title">热冷槽分离、不可变槽根发布与两级自适应数据结构</h2>
         <p>
-          <code>CacheEngine</code> 将 <code>781 KiB</code> 热根原子指针数组 <code>hot_roots_[100003]</code> 与 64 字节对齐的冷槽 <code>HashSlot</code> 分离，使读与快照彻底无锁、写路径只竞争单槽写锁并把旧根析构卸载至后台 EBR 线程。
+          <code>CacheEngine</code> 将 <code>781 KiB</code> 热根原子指针数组 <code>hot_roots_[100003]</code> 与 64 字节对齐的内部冷槽 <code>ColdSlot</code> 分离，使读与快照彻底无锁、写路径只竞争单槽写锁并把旧根析构卸载至后台 EBR 线程。
         </p>
         <div class="io-strip">
           <span><b>路由：</b><code>FNV-1a 64 % 100003</code></span>
@@ -902,12 +902,12 @@
         <div class="diagram" tabindex="0" aria-label="槽写提交、无锁读与非对称 EBR 离线回收图，可横向滚动">
           <svg id="svg-slot-ebr" viewBox="0 0 1120 388" role="img" aria-labelledby="slot-ebr-title slot-ebr-desc">
             <title id="slot-ebr-title">热冷槽分离、单槽写提交与非对称 EBR 离线回收</title>
-            <desc id="slot-ebr-desc">主节点写操作在单槽 write_mutex_ 内构造不可变 SlotRoot、按需追加平坦 BinlogBuffer、以 seq_cst 原子发布至 hot_roots_ 并将旧根推入本线程 4096 槽无锁 SPSC 退休环。客户端读与快照通过 EbrGuard 无锁读取 hot_roots_；后台线程定期推进纪元并在所有锁外析构安全旧根。</desc>
+            <desc id="slot-ebr-desc">主节点写操作在单槽 ColdSlot::write_mutex 内构造不可变 SlotRoot、按需通过零拷贝视图追加平坦 BinlogBuffer、以 seq_cst 原子发布至 hot_roots_ 并将旧根推入本线程 4096 槽无锁 SPSC 退休环。客户端读与快照通过 EbrGuard 无锁读取 hot_roots_；后台线程定期推进纪元并在所有锁外析构安全旧根。</desc>
 
             <!-- Top writer serialization zone -->
             <g id="ebr-write-zone">
               <rect class="zone" x="24" y="18" width="1072" height="148"/>
-              <text class="tier" x="40" y="42">同槽写锁串行化 · alignas(64) HashSlot::write_mutex_</text>
+              <text class="tier" x="40" y="42">同槽写锁串行化 · alignas(64) CacheEngine::ColdSlot::write_mutex</text>
 
               <rect class="node" x="36" y="56" width="224" height="88"/>
               <text class="title" x="50" y="81">1. 构造不可变 SlotRoot</text>
@@ -917,7 +917,7 @@
               <rect class="node" x="314" y="56" width="228" height="88"/>
               <text class="title" x="328" y="81">2. 追加平坦日志 (可选)</text>
               <text class="copy" x="328" y="103">开启时写 arena_ + index_</text>
-              <text class="copy" x="328" y="123">更新 retained_log_bytes_</text>
+              <text class="copy" x="328" y="123">更新 retained_log_bytes</text>
 
               <rect class="node-primary" x="596" y="56" width="226" height="88"/>
               <text class="title" x="610" y="81">3. 原子发布热根指针</text>
@@ -940,7 +940,7 @@
             <!-- Aligned vertical connectors (zero crossings!) -->
             <g id="ebr-connectors">
               <path class="async" d="M404 238V144"/>
-              <text class="edge" x="394" y="200" text-anchor="end">retained_log_bytes_ &gt; 0 才加锁</text>
+              <text class="edge" x="394" y="200" text-anchor="end">retained_log_bytes &gt; 0 才加锁</text>
 
               <path class="arrow-teal" d="M708 238V144"/>
               <text class="edge" x="698" y="200" text-anchor="end">EbrGuard + acquire 无锁读</text>
@@ -953,13 +953,13 @@
             <g id="ebr-read-reclaim">
               <rect class="node" x="24" y="238" width="414" height="126"/>
               <text class="title" x="40" y="264">主节点复制日志截取与裁剪</text>
-              <text class="copy technical" x="40" y="287">CopyLogsAfter / AckLogsThrough</text>
-              <text class="copy" x="40" y="309">先无锁读 retained_log_bytes_，空日志槽零锁跳过</text>
+              <text class="copy technical" x="40" y="287">CopySlotLogsAfter / AckSlotLogsThrough</text>
+              <text class="copy" x="40" y="309">先无锁读 retained_log_bytes，空日志槽零锁跳过</text>
               <text class="copy" x="40" y="331">BinlogBuffer 几何扩容并惰性压缩，空态释内存</text>
 
               <rect class="node-teal" x="462" y="238" width="348" height="126"/>
               <text class="title" x="478" y="264">完全无锁读 &amp; 零阻塞快照</text>
-              <text class="copy technical" x="478" y="287">GetBatchVisit / VisitCollection / Snapshot</text>
+              <text class="copy technical" x="478" y="287">GetBatchVisit / VisitCollection / SnapshotSlot</text>
               <text class="copy" x="478" y="309">Linux 非 TSan 读端零硬件屏障（配 SYS_membarrier）</text>
               <text class="copy" x="478" y="331">macOS / TSan 用成对 seq_cst；快照同捕获根与序号</text>
 
@@ -1056,7 +1056,7 @@
       <p class="refs">
         <a href="src/common/hash.h">src/common/hash.h</a>
         <a href="src/cache/cache_engine.h">src/cache/cache_engine.h</a>
-        <a href="src/cache/hash_slot.cpp">src/cache/hash_slot.cpp</a>
+        <a href="src/cache/cache_engine.cpp">src/cache/cache_engine.cpp</a>
         <a href="src/cache/slot_root.h">src/cache/slot_root.h</a>
         <a href="src/cache/ebr.h">src/cache/ebr.h</a>
         <a href="src/cache/ebr.cpp">src/cache/ebr.cpp</a>
@@ -1090,7 +1090,7 @@
             <li>
               <span class="step-num">WRITE</span>
               <strong>记录绝对截止时刻</strong>
-              <small><code>SET EX/PX/EXAT/PXAT</code> 与 <code>EXPIRE &gt; 0</code> 写入 <code>deadline_us</code>（<code>EXPIRE &lt;= 0</code> 直接走 <code>DEL</code>），同时更新引擎原子 <code>any_expiring_keys_</code> 与单槽原子 <code>min_deadline_us_</code>。</small>
+              <small><code>SET EX/PX/EXAT/PXAT</code> 与 <code>EXPIRE &gt; 0</code> 写入 <code>deadline_us</code>（<code>EXPIRE &lt;= 0</code> 直接走 <code>DEL</code>），同时更新引擎原子 <code>any_expiring_keys_</code> 与单槽原子 <code>min_deadline_us</code>。</small>
             </li>
             <li>
               <span class="step-num">READ</span>
@@ -1100,12 +1100,12 @@
             <li>
               <span class="step-num">SCAN</span>
               <strong>零锁提示轮转扫描</strong>
-              <small>主节点每 10 ms 触发 <code>ExpireSweeper::SweepOnce</code>：先查 <code>any_expiring_keys_</code>，再轮转 1,000 槽比对 <code>min_deadline_us_</code>；无到期候选零锁跳过，命中后在 <code>EbrGuard</code> 下收集最多 64 个候选键。</small>
+              <small>主节点每 10 ms 触发 <code>ExpireSweeper::SweepOnce</code>：先查 <code>any_expiring_keys_</code>，再轮转 1,000 槽比对 <code>min_deadline_us</code>；无到期候选零锁跳过，命中后在 <code>EbrGuard</code> 下收集最多 64 个候选键。</small>
             </li>
             <li class="active">
               <span class="step-num">COMMIT</span>
               <strong>写锁复查并发布 DEL</strong>
-              <small>逐键持 <code>write_mutex_</code> 复查对象仍已过期（已续期/删除则跳过），提交删除并追加单键 <code>DEL</code> 日志；未触及 64 上限时刷新 <code>min_deadline_us_</code>。副本重放 <code>DEL</code> 传 <code>now_us = 0</code> 确保物理清除。</small>
+              <small>逐键持 <code>write_mutex</code> 复查对象仍已过期（已续期/删除则跳过），提交删除并追加单键 <code>DEL</code> 日志；未触及 64 上限时刷新 <code>min_deadline_us</code>。副本重放 <code>DEL</code> 传 <code>now_us = 0</code> 确保物理清除。</small>
             </li>
           </ol>
         </div>
@@ -1156,7 +1156,7 @@
         <a href="src/main.cpp">src/main.cpp</a>
         <a href="src/common/time.h">src/common/time.h</a>
         <a href="src/expire/expire_sweeper.cpp">src/expire/expire_sweeper.cpp</a>
-        <a href="src/cache/hash_slot.cpp">src/cache/hash_slot.cpp</a>
+        <a href="src/cache/cache_engine.cpp">src/cache/cache_engine.cpp</a>
         <a href="src/command/key_cmd.cpp">src/command/key_cmd.cpp</a>
         <a href="tests/expire_test.cpp">tests/expire_test.cpp</a>
       </p>
@@ -1301,13 +1301,13 @@
         <div class="card accent-teal">
           <h3>时间确定性与快照语义</h3>
           <p>
-            增量 <code>LOG</code> 携带主节点写入时刻 <code>written_at_us</code> 与绝对截止时刻 <code>deadline_us</code>。副本重放时按 <code>written_at_us</code> 执行命令并经 <code>SetReplicaDeadline</code> 恢复精确截止时刻；读取时按副本本机当前时刻过滤。<code>SNAPSHOT</code> 保留尚未物理删除的过期对象，防止写与过期竞态导致重放丢前提，随后由读取过滤或主节点 <code>DEL</code> 日志清除。
+            增量 <code>LOG</code> 携带主节点写入时刻 <code>written_at_us</code> 与绝对截止时刻 <code>deadline_us</code>。副本重放时按 <code>written_at_us</code> 执行命令并经 <code>SetSlotReplicaDeadline</code> 恢复精确截止时刻；读取时按副本本机当前时刻过滤。<code>SNAPSHOT</code> 保留尚未物理删除的过期对象，防止写与过期竞态导致重放丢前提，随后由读取过滤或主节点 <code>DEL</code> 日志清除。
           </p>
         </div>
         <div class="card accent-amber">
           <h3>日志预算与 <code>--binlog-budget=0</code> 降级</h3>
           <p>
-            默认全局日志保留预算为 <code>64 MiB</code>。主节点每秒 <code>Maintain()</code> 先按全部已知副本的最小 <code>acked_seq</code> 回收日志，若总估算字节仍超预算，则按槽整槽裁剪并将滞后副本标记 <code>need_snapshot = true</code>。当 <code>--binlog-budget=0</code> 时，立即关闭全部 100,003 槽的 <code>log_writes_</code> 并清空缓冲、跳过后台扫描，副本完全经零阻塞槽快照收敛。
+            默认全局日志保留预算为 <code>64 MiB</code>。主节点每秒 <code>Maintain()</code> 先按全部已知副本的最小 <code>acked_seq</code> 回收日志，若总估算字节仍超预算，则按槽整槽裁剪并将滞后副本标记 <code>need_snapshot = true</code>。当 <code>--binlog-budget=0</code> 时，立即关闭全部 100,003 槽的 <code>log_writes</code> 并清空缓冲、跳过后台扫描，副本完全经零阻塞槽快照收敛。
           </p>
         </div>
       </div>

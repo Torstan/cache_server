@@ -31,7 +31,6 @@ std::size_t EstimateBinlogRecordBytes(const BinlogRecord& record);
 // std::vector<std::string> and per-arg heap allocations on the write hot path.
 class BinlogBuffer {
  public:
-  void Append(const BinlogRecord& record);
   void AppendViews(BinlogRecordMeta meta, std::span<const std::string_view> args);
 
   std::vector<BinlogRecord> CopyAfter(

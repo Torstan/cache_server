@@ -83,9 +83,8 @@ void ExecIntegerMutation(CommandArgsView args, cache::CacheEngine& engine, std::
   const char* error = nullptr;
   std::int64_t next_value = 0;
 
-  engine.MutateKey(
-      args[1],
-      [&](const cache::RedisObject* existing) -> cache::MutationResult {
+  MutateCommandKey(
+      engine, args, now_us, [&](const cache::RedisObject* existing) -> cache::MutationResult {
         std::int64_t current = 0;
         std::uint64_t deadline_us = 0;
         if (existing != nullptr) {
@@ -109,8 +108,7 @@ void ExecIntegerMutation(CommandArgsView args, cache::CacheEngine& engine, std::
         std::array<char, 32> buf;
         const std::string_view encoded = common::FormatInt64ToBuffer(next_value, buf);
         return {true, WithOptionalDeadline(cache::RedisObject::MakeString(encoded), deadline_us)};
-      },
-      [&]() { return MakeRecord(args); }, now_us);
+      });
 
   if (error != nullptr) {
     protocol::AppendErrorFast(error, out);
@@ -125,9 +123,8 @@ void ApplySet(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t no
   bool wrote = false;
   std::optional<std::string> old_value;
 
-  engine.MutateKey(
-      args[1],
-      [&](const cache::RedisObject* existing) -> cache::MutationResult {
+  MutateCommandKey(
+      engine, args, now_us, [&](const cache::RedisObject* existing) -> cache::MutationResult {
         const bool exists = existing != nullptr;
         if (options.get && exists) {
           const cache::PackedString* str = existing->StringValue();
@@ -145,8 +142,7 @@ void ApplySet(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t no
                                      : (options.keep_ttl && exists ? existing->DeadlineUs() : 0);
         wrote = true;
         return {true, WithOptionalDeadline(cache::RedisObject::MakeString(args[2]), deadline)};
-      },
-      [&]() { return MakeRecord(args); }, now_us);
+      });
 
   if (wrong_type) {
     protocol::AppendErrorFast(kWrongTypeError, out);
@@ -237,9 +233,8 @@ void ExecAppend(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t 
                 std::string* out) {
   bool wrong_type = false;
   std::int64_t length = 0;
-  engine.MutateKey(
-      args[1],
-      [&](const cache::RedisObject* existing) -> cache::MutationResult {
+  MutateCommandKey(
+      engine, args, now_us, [&](const cache::RedisObject* existing) -> cache::MutationResult {
         std::string next;
         std::uint64_t deadline_us = 0;
         if (existing != nullptr) {
@@ -255,8 +250,7 @@ void ExecAppend(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t 
         next.append(args[2]);
         length = static_cast<std::int64_t>(next.size());
         return {true, WithOptionalDeadline(cache::RedisObject::MakeString(next), deadline_us)};
-      },
-      [&]() { return MakeRecord(args); }, now_us);
+      });
 
   if (wrong_type) {
     protocol::AppendErrorFast(kWrongTypeError, out);

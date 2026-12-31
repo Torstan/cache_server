@@ -25,7 +25,7 @@ bool SlaveReplicator::EnqueueFrame(const Frame& frame) {
       for (std::size_t slot = 0; slot < slots_.size(); ++slot) {
         auto& st = slots_[slot];
         if (st.state != SlotState::kOffline || st.applied_seq != 0 || st.need_snapshot ||
-            engine_->SlotById(slot).PublishedSeq() != 0) {
+            engine_->SlotPublishedSeq(slot) != 0) {
           st = {};
           engine_->InstallSlotReplicaSnapshot(slot, {}, 0);
         }
@@ -92,7 +92,7 @@ bool SlaveReplicator::ApplyRecord(const cache::BinlogRecord& record, std::uint64
   dispatcher_.Execute(views, *engine_, record.written_at_us ? record.written_at_us : now, &reply);
   if (reply.empty() || reply[0] == '-') return false;
   if (record.written_at_us) {
-    engine_->SlotById(slot).SetReplicaDeadline(record.args[1], record.deadline_us);
+    engine_->SetSlotReplicaDeadline(slot, record.args[1], record.deadline_us);
   }
   return true;
 }

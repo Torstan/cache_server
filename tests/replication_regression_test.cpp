@@ -49,7 +49,7 @@ CACHE_TEST(SpopLogsTheMembersActuallyRemoved) {
   command::CommandDispatcher dispatcher;
   Run(dispatcher, engine, {"SADD", "s", "a", "b", "c"});
   auto removed = Run(dispatcher, engine, {"SPOP", "s"});
-  auto logs = engine.SlotForKey("s").CopyLogsAfter(1, 10);
+  auto logs = engine.CopySlotLogsAfter(common::SlotForKey("s"), 1, 10);
   test::Require(logs.size() == 1, "one committed removal");
   test::Require(logs[0].args == std::vector<std::string>{"SREM", "s", removed.text},
                 "replication removes the selected member without another random choice");
@@ -62,7 +62,7 @@ CACHE_TEST(HdelLastFieldCommitsOnce) {
   auto response = Run(dispatcher, engine, {"HDEL", "h", "f"});
   test::Require(response.integer == 1, "one field removed");
   test::Require(!test::GetObject(engine, "h", 1'000'000), "empty hash deleted");
-  test::Require(engine.SlotForKey("h").Snapshot().published_seq == 2,
+  test::Require(engine.SlotPublishedSeq(common::SlotForKey("h")) == 2,
                 "removal and deletion are a single atomic write");
 }
 
@@ -73,7 +73,7 @@ CACHE_TEST(DelayedReplicaReplayDoesNotRestartTtl) {
   Run(dispatcher, source, {"SET", "ttl", "v", "EX", "1"});
   const auto slot = common::SlotForKey("ttl");
   test::Require(replica.EnqueueFrame(repl::Frame::Begin("s", true)), "begin session");
-  for (const auto& record : source.SlotById(slot).CopyLogsAfter(0, 10)) {
+  for (const auto& record : source.CopySlotLogsAfter(slot, 0, 10)) {
     test::Require(replica.EnqueueFrame(repl::Frame::Log("s", slot, record)), "apply log");
   }
   test::Require(!test::GetObject(target, "ttl", 3'000'000),
@@ -87,7 +87,7 @@ CACHE_TEST(BudgetPressureActuallyReclaimsLogs) {
   repl::MasterReplicator master(&engine);
   master.SetGlobalBinlogBudget(1);
   master.Maintain();
-  test::Require(engine.SlotForKey("budget").RetainedLogBytes() <= 1,
+  test::Require(engine.SlotRetainedLogBytes(common::SlotForKey("budget")) <= 1,
                 "budget must reclaim bytes even with no replicas");
 }
 
@@ -160,7 +160,7 @@ CACHE_TEST(DelayedReplayPreservesExpiryExtensionAndDoesNotRelog) {
   auto reply = ReadReplica(replica, {"HLEN", "h"}, 3'000'000);
   test::Require(reply.type == test::ResponseType::kInteger && reply.integer == 2,
                 "replay uses primary write time even when old TTL has elapsed locally");
-  test::Require(target.SlotForKey("h").RetainedLogBytes() == 0,
+  test::Require(target.SlotRetainedLogBytes(common::SlotForKey("h")) == 0,
                 "replica never generates local logs");
 }
 
@@ -171,13 +171,13 @@ CACHE_TEST(PrimaryExpiryDeletionDoesNotResurrectReplicaValue) {
   repl::SlaveReplicator replica(&target);
   Run(dispatcher, source, {"SET", "ttl", "v", "EX", "1"});
   Poll(master, replica);
-  test::Require(source.SlotForKey("ttl").DeleteExpired(1, 3'000'000) == 1,
+  test::Require(source.DeleteExpiredInSlot(common::SlotForKey("ttl"), 1, 3'000'000) == 1,
                 "primary physically expires the value");
   Poll(master, replica);
   test::Require(
       ReadReplica(replica, {"GET", "ttl"}, 3'000'000).type == test::ResponseType::kNullBulkString,
       "expiry DEL must remove the replica value, not clear its TTL");
-  test::Require(target.SlotForKey("ttl").Snapshot().map.Size() == 0,
+  test::Require(target.SnapshotSlot(common::SlotForKey("ttl")).map.Size() == 0,
                 "primary expiry also releases replica storage");
 }
 
@@ -254,14 +254,7 @@ CACHE_TEST(ReplicationSnapshotBatchHasByteBudgetAndResumes) {
   for (int i = 0; keys.size() < 20; ++i) {
     const auto key = "batch:" + std::to_string(i);
     if (!slots.insert(common::SlotForKey(key)).second) continue;
-    cache::BinlogRecord record;
-    record.args = {"SET", key, value};
-    source.MutateKey(
-        key,
-        [&](const cache::RedisObject*) {
-          return cache::MutationResult{true, cache::RedisObject::MakeString(value)};
-        },
-        [&]() { return std::move(record); }, 1'000'000);
+    source.SetPlainString(key, value, 1'000'000);
     keys.push_back(key);
   }
   master.SetGlobalBinlogBudget(0);
@@ -303,14 +296,7 @@ CACHE_TEST(ReplicationLogBatchHasByteBudgetAndResumes) {
   repl::SlaveReplicator replica(&target);
   const std::string value(std::size_t{1024} * 1024, 'y');
   for (int i = 0; i < 20; ++i) {
-    cache::BinlogRecord record;
-    record.args = {"SET", "repeated", value};
-    source.MutateKey(
-        "repeated",
-        [&](const cache::RedisObject*) {
-          return cache::MutationResult{true, cache::RedisObject::MakeString(value)};
-        },
-        [&]() { return std::move(record); }, 1'000'000);
+    source.SetPlainString("repeated", value, 1'000'000);
   }
   auto hello = repl::Frame::Hello("replica", repl::kProtocolVersion, replica.CurrentSessionId(),
                                   replica.Positions());
@@ -385,11 +371,11 @@ CACHE_TEST(MasterZeroBinlogBudgetDisablesWriteLoggingImmediately) {
   repl::SlaveReplicator replica(&target);
 
   Run(dispatcher, source, {"SET", "k0", "initial"});
-  test::Require(source.SlotForKey("k0").RetainedLogBytes() > 0,
+  test::Require(source.SlotRetainedLogBytes(common::SlotForKey("k0")) > 0,
                 "default budget retains write logs before setting budget to zero");
 
   master.SetGlobalBinlogBudget(0);
-  test::Require(source.SlotForKey("k0").RetainedLogBytes() == 0,
+  test::Require(source.SlotRetainedLogBytes(common::SlotForKey("k0")) == 0,
                 "setting zero budget immediately clears existing binlog");
 
   // Writes under budget=0 must not allocate or retain binlog even without Maintain().
@@ -397,11 +383,11 @@ CACHE_TEST(MasterZeroBinlogBudgetDisablesWriteLoggingImmediately) {
   Run(dispatcher, source, {"HSET", "h1", "f1", "v1"});
   Run(dispatcher, source, {"SADD", "s1", "m1"});
   Run(dispatcher, source, {"EXPIRE", "k1", "60"});
-  test::Require(source.SlotForKey("k1").RetainedLogBytes() == 0 &&
-                    source.SlotForKey("h1").RetainedLogBytes() == 0 &&
-                    source.SlotForKey("s1").RetainedLogBytes() == 0,
+  test::Require(source.SlotRetainedLogBytes(common::SlotForKey("k1")) == 0 &&
+                    source.SlotRetainedLogBytes(common::SlotForKey("h1")) == 0 &&
+                    source.SlotRetainedLogBytes(common::SlotForKey("s1")) == 0,
                 "zero budget skips binlog construction on writes without Maintain()");
-  test::Require(source.SlotForKey("k1").Snapshot().published_seq > 0,
+  test::Require(source.SlotPublishedSeq(common::SlotForKey("k1")) > 0,
                 "published_seq still advances when binlog is disabled");
 
   // Replicas still converge via slot snapshots under budget=0.
@@ -421,7 +407,7 @@ CACHE_TEST(MasterZeroBinlogBudgetDisablesWriteLoggingImmediately) {
   // Restoring a positive budget re-enables incremental log generation.
   master.SetGlobalBinlogBudget(std::size_t{64} * 1024 * 1024);
   Run(dispatcher, source, {"SET", "k1", "value-two"});
-  test::Require(source.SlotForKey("k1").RetainedLogBytes() > 0,
+  test::Require(source.SlotRetainedLogBytes(common::SlotForKey("k1")) > 0,
                 "restoring positive budget resumes binlog retention");
   auto frames = master.Poll(repl::Frame::Hello("replica", repl::kProtocolVersion,
                                                replica.CurrentSessionId(), replica.Positions()),

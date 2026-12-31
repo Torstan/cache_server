@@ -11,6 +11,7 @@
 
 #include "cache/cache_engine.h"
 #include "command/command_dispatcher.h"
+#include "common/hash.h"
 #include "redis/resp.h"
 #include "repl/slave_replicator.h"
 #include "test_harness.h"
@@ -125,7 +126,7 @@ inline Response ReadReplica(repl::SlaveReplicator& replica,
 
 inline std::optional<cache::RedisObject> GetObject(const cache::CacheEngine& engine,
                                                    std::string_view key, std::uint64_t now_us) {
-  const auto snap = engine.SlotForKey(key).Snapshot();
+  const auto snap = engine.SnapshotSlot(common::SlotForKey(key));
   const cache::RedisObject* found = snap.map.FindAs(key);
   if (found == nullptr || found->IsExpired(now_us)) return std::nullopt;
   return *found;

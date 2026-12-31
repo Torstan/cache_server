@@ -1,6 +1,8 @@
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <random>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -46,9 +48,8 @@ void ExecSAdd(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t no
               std::string* out) {
   std::int64_t added = 0;
   bool wrong_type = false;
-  engine.MutateKey(
-      args[1],
-      [&](const cache::RedisObject* existing) -> cache::MutationResult {
+  MutateCommandKey(
+      engine, args, now_us, [&](const cache::RedisObject* existing) -> cache::MutationResult {
         std::uint64_t deadline_us = 0;
         const auto* current = CurrentOrEmpty(existing, &cache::RedisObject::Set, &deadline_us);
         if (current == nullptr) {
@@ -69,8 +70,7 @@ void ExecSAdd(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t no
         if (added == 0) return {false, std::nullopt};
         return {true,
                 WithOptionalDeadline(cache::RedisObject::MakeSet(std::move(next)), deadline_us)};
-      },
-      [&]() { return MakeRecord(args); }, now_us);
+      });
 
   if (wrong_type) {
     protocol::AppendErrorFast(kWrongTypeError, out);
@@ -136,6 +136,7 @@ void ExecSPop(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t no
   }
 
   bool wrong_type = false;
+  bool emptied = false;
   std::vector<std::string> picked;
 
   engine.MutateKey(
@@ -154,21 +155,27 @@ void ExecSPop(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t no
         picked.reserve(views.size());
         for (std::string_view m : views) picked.emplace_back(m);
         auto next = current->EraseBatch(views.begin(), views.end());
-        cache::BinlogRecord removal;
         if (next.Empty()) {
-          removal.args = {"DEL", std::string(args[1])};
-          return {true, std::nullopt, std::move(removal)};
+          emptied = true;
+          return {true, std::nullopt};
         }
-        removal.args.reserve(picked.size() + 2);
-        removal.args.push_back("SREM");
-        removal.args.emplace_back(args[1]);
-        for (const std::string& m : picked) removal.args.push_back(m);
-        return {true,
-                WithOptionalDeadline(cache::RedisObject::MakeSet(std::move(next)),
-                                     existing->DeadlineUs()),
-                std::move(removal)};
+        return {true, WithOptionalDeadline(cache::RedisObject::MakeSet(std::move(next)),
+                                           existing->DeadlineUs())};
       },
-      []() { return cache::BinlogRecord{}; }, now_us);
+      [&](auto&& emit) {
+        if (emptied) {
+          const std::array<std::string_view, 2> del_views = {"DEL", args[1]};
+          emit(del_views);
+          return;
+        }
+        std::vector<std::string_view> srem_views;
+        srem_views.reserve(picked.size() + 2);
+        srem_views.emplace_back("SREM");
+        srem_views.push_back(args[1]);
+        for (const std::string& m : picked) srem_views.emplace_back(m);
+        emit(srem_views);
+      },
+      now_us);
 
   if (wrong_type) {
     protocol::AppendErrorFast(kWrongTypeError, out);

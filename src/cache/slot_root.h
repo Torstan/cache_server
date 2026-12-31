@@ -43,7 +43,6 @@ struct SlotMutationOutcome {
   bool changed = false;
   std::uint64_t deadline_us = 0;
   UniqueSlotRoot next_root{};
-  std::optional<BinlogRecord> record = std::nullopt;
 };
 
 // Immutable slot root published atomically via a single pointer in CacheEngine's
@@ -59,7 +58,7 @@ struct SlotMutationOutcome {
 //      collections (HASH/SET/ZSET) or exceeding compact entry/byte ceilings.
 //
 // All dual-representation reads, immutable updates, and compact->tree promotions
-// are owned here so CacheEngine and HashSlot stay agnostic to root layout.
+// are owned here so CacheEngine stays agnostic to root layout.
 struct alignas(8) SlotRoot {
   static constexpr std::uint16_t kFlagCompact = 0x0001U;
   static constexpr std::uint16_t kFlagHasDeadlines = 0x0002U;
@@ -600,10 +599,8 @@ inline SlotMutationOutcome SlotRoot::TransformKey(const SlotRoot* current, std::
     }
     next_root.reset(new TreeSlotRoot(std::move(next_map), next_seq));
   }
-  return SlotMutationOutcome{.changed = true,
-                             .deadline_us = deadline_us,
-                             .next_root = std::move(next_root),
-                             .record = std::move(mutation.record)};
+  return SlotMutationOutcome{
+      .changed = true, .deadline_us = deadline_us, .next_root = std::move(next_root)};
 }
 
 inline UniqueSlotRoot SlotRoot::EraseLive(const SlotRoot* current, std::uint64_t next_seq,

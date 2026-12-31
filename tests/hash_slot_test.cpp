@@ -23,102 +23,89 @@
 
 #include "cache/binlog.h"
 #include "cache/cache_engine.h"
-#include "cache/hash_slot.h"
+#include "cache/slot_root.h"
 #include "command/command_dispatcher.h"
 #include "common/hash.h"
 #include "repl/snapshot_codec.h"
 #include "resp_test_utils.h"
-
-namespace {
-
-struct BoundSlotFixture {
-  // Destruction order (reverse): slot frees live root before root/ebr are destroyed.
-  cache::EbrDomain ebr;
-  std::atomic<const cache::SlotRoot*> root{nullptr};
-  cache::HashSlot slot;
-
-  BoundSlotFixture() { slot.Bind(&root, &ebr); }
-
-  std::optional<cache::RedisObject> Get(std::string_view key, std::uint64_t now_us) const {
-    const auto snap = slot.Snapshot();
-    const cache::RedisObject* found = snap.map.FindAs(key);
-    if (found == nullptr || found->IsExpired(now_us)) return std::nullopt;
-    return *found;
-  }
-};
-
-}  // namespace
 
 CACHE_TEST(Fnva64MatchesKnownVector) {
   test::Require(common::Fnva64("hello") == 0xa430d84680aabd0bULL, "FNV-1a hash vector for hello");
 }
 
 CACHE_TEST(HashSlotPublishesWriteAndBinlogAtomically) {
-  BoundSlotFixture fixture;
-  cache::HashSlot& slot = fixture.slot;
+  cache::CacheEngine engine;
+  const std::size_t slot_id = common::SlotForKey("key");
   const std::uint64_t now_us = 1000;
 
-  cache::BinlogRecord record;
-  record.args = {"SET", "key", "value"};
-
-  const bool changed = slot.MutateKey(
+  const bool changed = engine.MutateKey(
       "key",
       [](const cache::RedisObject*) {
         return cache::MutationResult{true, cache::RedisObject::MakeString("value")};
       },
-      [&]() { return std::move(record); }, now_us);
+      [](auto&& emit) {
+        const std::array<std::string_view, 3> views = {"SET", "key", "value"};
+        emit(views);
+      },
+      now_us);
   test::Require(changed, "SET changes slot");
-  test::Require(slot.PublishedSeq() == 1, "first write seq is 1");
+  test::Require(engine.SlotPublishedSeq(slot_id) == 1, "first write seq is 1");
 
-  auto read = fixture.Get("key", now_us);
+  auto read = test::GetObject(engine, "key", now_us);
   test::Require(read.has_value(), "string key exists");
   const cache::PackedString* value = read.value().StringValue();
   test::Require(value != nullptr, "string value exists");
   test::RequireEqual(value->ToString(), "value", "string value");
 
-  auto logs = slot.CopyLogsAfter(0, 10);
+  auto logs = engine.CopySlotLogsAfter(slot_id, 0, 10);
   test::Require(logs.size() == 1, "one log exists");
   test::Require(logs[0].seq == 1, "log seq matches published seq");
-  test::Require(slot.CopyLogsAfter(0, 0).empty(), "zero log limit returns none");
+  test::Require(engine.CopySlotLogsAfter(slot_id, 0, 0).empty(), "zero log limit returns none");
 
-  slot.AckLogsThrough(1);
-  test::Require(slot.CopyLogsAfter(0, 10).empty(), "acked log is removed");
+  engine.AckSlotLogsThrough(slot_id, 1);
+  test::Require(engine.CopySlotLogsAfter(slot_id, 0, 10).empty(), "acked log is removed");
 }
 
 CACHE_TEST(HashSlotInstallsReplicaSnapshotAndAdvancesSeq) {
-  BoundSlotFixture fixture;
-  cache::HashSlot& slot = fixture.slot;
+  cache::CacheEngine engine;
+  const std::size_t slot_id = common::SlotForKey("old");
   const std::uint64_t now_us = 1000;
 
-  cache::BinlogRecord initial;
-  initial.args = {"SET", "old", "value"};
-  slot.MutateKey(
+  engine.MutateKey(
       "old",
       [](const cache::RedisObject*) {
         return cache::MutationResult{true, cache::RedisObject::MakeString("value")};
       },
-      [&]() { return std::move(initial); }, now_us);
+      [](auto&& emit) {
+        const std::array<std::string_view, 3> views = {"SET", "old", "value"};
+        emit(views);
+      },
+      now_us);
 
   cache::ObjectMap snapshot_map;
   snapshot_map = snapshot_map.Set(cache::PackedString("fresh"),
                                   cache::RedisObject::MakeString("snapshot-value"));
 
-  slot.InstallReplicaSnapshot(std::move(snapshot_map), 42);
+  engine.InstallSlotReplicaSnapshot(slot_id, std::move(snapshot_map), 42);
 
-  test::Require(!fixture.Get("old", now_us).has_value(), "old value is replaced by snapshot");
-  auto fresh = fixture.Get("fresh", now_us);
-  test::Require(fresh.has_value(), "snapshot value exists");
-  const cache::PackedString* value = fresh.value().StringValue();
+  test::Require(!test::GetObject(engine, "old", now_us).has_value(),
+                "old value is replaced by snapshot");
+  const auto snap = engine.SnapshotSlot(slot_id);
+  const cache::RedisObject* fresh = snap.map.FindAs(std::string_view("fresh"));
+  test::Require(fresh != nullptr && !fresh->IsExpired(now_us), "snapshot value exists");
+  const cache::PackedString* value = fresh->StringValue();
   test::Require(value != nullptr, "snapshot string exists");
   test::RequireEqual(value->ToString(), "snapshot-value", "snapshot value");
-  test::Require(slot.Snapshot().published_seq == 42, "snapshot publishes base sequence");
-  test::Require(slot.CopyLogsAfter(0, 10).empty(),
+  test::Require(snap.published_seq == 42, "snapshot publishes base sequence");
+  test::Require(engine.CopySlotLogsAfter(slot_id, 0, 10).empty(),
                 "installing replica snapshot clears local binlog");
 
-  slot.MarkReplicaAppliedSeq(45);
-  test::Require(slot.Snapshot().published_seq == 45, "replica applied seq advances published seq");
-  slot.MarkReplicaAppliedSeq(44);
-  test::Require(slot.Snapshot().published_seq == 45, "replica applied seq never moves backwards");
+  engine.MarkSlotReplicaAppliedSeq(slot_id, 45);
+  test::Require(engine.SnapshotSlot(slot_id).published_seq == 45,
+                "replica applied seq advances published seq");
+  engine.MarkSlotReplicaAppliedSeq(slot_id, 44);
+  test::Require(engine.SnapshotSlot(slot_id).published_seq == 45,
+                "replica applied seq never moves backwards");
 }
 
 CACHE_TEST(CacheEngineInstallsReplicaSnapshotBySlot) {
@@ -134,8 +121,7 @@ CACHE_TEST(CacheEngineInstallsReplicaSnapshotBySlot) {
   test::Require(fresh.has_value() && fresh->StringValue() != nullptr,
                 "engine snapshot value exists");
   test::RequireEqual(fresh->StringValue()->ToString(), "from-engine", "engine snapshot value");
-  test::Require(engine.SlotById(slot_id).Snapshot().published_seq == 9,
-                "engine publishes snapshot seq");
+  test::Require(engine.SnapshotSlot(slot_id).published_seq == 9, "engine publishes snapshot seq");
 }
 
 CACHE_TEST(BinlogBufferTracksBytesAndTrimBoundaries) {
@@ -145,13 +131,15 @@ CACHE_TEST(BinlogBufferTracksBytesAndTrimBoundaries) {
   first.seq = 1;
   first.args = {"SET", "k", "v"};
   const std::size_t first_bytes = cache::EstimateBinlogRecordBytes(first);
-  buffer.Append(first);
+  const std::array<std::string_view, 3> first_views = {"SET", "k", "v"};
+  buffer.AppendViews(cache::BinlogRecordMeta{.seq = 1}, first_views);
 
   cache::BinlogRecord second;
   second.seq = 2;
   second.args = {"APPEND", "k", "tail"};
   const std::size_t second_bytes = cache::EstimateBinlogRecordBytes(second);
-  buffer.Append(second);
+  const std::array<std::string_view, 3> second_views = {"APPEND", "k", "tail"};
+  buffer.AppendViews(cache::BinlogRecordMeta{.seq = 2}, second_views);
 
   test::Require(buffer.RetainedBytes() == first_bytes + second_bytes,
                 "binlog retained bytes include both records");
@@ -169,53 +157,59 @@ CACHE_TEST(BinlogBufferTracksBytesAndTrimBoundaries) {
 }
 
 CACHE_TEST(HashSlotExposesRetainedLogStats) {
-  BoundSlotFixture fixture;
-  cache::HashSlot& slot = fixture.slot;
-  cache::BinlogRecord record;
-  record.args = {"SET", "k", "v"};
+  cache::CacheEngine engine;
+  const std::size_t slot_id = common::SlotForKey("k");
 
-  slot.MutateKey(
+  engine.MutateKey(
       "k",
       [](const cache::RedisObject*) {
         return cache::MutationResult{true, cache::RedisObject::MakeString("v")};
       },
-      [&]() { return std::move(record); }, 1000);
+      [](auto&& emit) {
+        const std::array<std::string_view, 3> views = {"SET", "k", "v"};
+        emit(views);
+      },
+      1000);
 
-  test::Require(slot.RetainedLogBytes() > 0, "slot reports retained bytes");
-  const auto [min_seq, max_seq] = slot.RetainedLogSeqRange();
+  test::Require(engine.SlotRetainedLogBytes(slot_id) > 0, "slot reports retained bytes");
+  const auto [min_seq, max_seq] = engine.SlotRetainedLogSeqRange(slot_id);
   test::Require(min_seq == 1, "slot reports min retained seq");
   test::Require(max_seq == 1, "slot reports max retained seq");
 
-  const std::size_t removed = slot.AckLogsThroughAndCountBytes(1);
+  const std::size_t removed = engine.AckSlotLogsThroughAndCountBytes(slot_id, 1);
   test::Require(removed > 0, "slot trim reports removed bytes");
-  test::Require(slot.RetainedLogBytes() == 0, "slot retained bytes reset");
+  test::Require(engine.SlotRetainedLogBytes(slot_id) == 0, "slot retained bytes reset");
 }
 
 CACHE_TEST(HashSlotSetOverwritingExpiredKeyTreatsExpiredAsMissing) {
-  BoundSlotFixture fixture;
-  cache::HashSlot& slot = fixture.slot;
-  cache::BinlogRecord r1;
-  r1.args = {"SET", "k", "v1"};
-  const bool first = slot.MutateKey(
+  cache::CacheEngine engine;
+  const std::size_t slot_id = common::SlotForKey("k");
+  const bool first = engine.MutateKey(
       "k",
       [](const cache::RedisObject* existing) {
         test::Require(existing == nullptr, "initial set sees no existing object");
         return cache::MutationResult{true, cache::RedisObject::MakeString("v1").WithDeadline(200)};
       },
-      [&]() { return std::move(r1); }, 100);
-  test::Require(first && slot.PublishedSeq() == 1, "initial set commits");
+      [](auto&& emit) {
+        const std::array<std::string_view, 3> views = {"SET", "k", "v1"};
+        emit(views);
+      },
+      100);
+  test::Require(first && engine.SlotPublishedSeq(slot_id) == 1, "initial set commits");
 
-  cache::BinlogRecord r2;
-  r2.args = {"SET", "k", "v2"};
-  const bool second = slot.MutateKey(
+  const bool second = engine.MutateKey(
       "k",
       [](const cache::RedisObject* existing) {
         test::Require(existing == nullptr, "overwriting expired key sees no live object");
         return cache::MutationResult{true, cache::RedisObject::MakeString("v2")};
       },
-      [&]() { return std::move(r2); }, 300);
-  test::Require(second && slot.PublishedSeq() == 2, "overwriting expired key commits");
-  const auto updated = fixture.Get("k", 300);
+      [](auto&& emit) {
+        const std::array<std::string_view, 3> views = {"SET", "k", "v2"};
+        emit(views);
+      },
+      300);
+  test::Require(second && engine.SlotPublishedSeq(slot_id) == 2, "overwriting expired key commits");
+  const auto updated = test::GetObject(engine, "k", 300);
   test::Require(updated.has_value() && updated->DeadlineUs() == 0 &&
                     updated->StringValue() != nullptr && updated->StringValue()->View() == "v2",
                 "overwritten key has new value without stale deadline");
@@ -234,11 +228,10 @@ CACHE_TEST(BinlogBufferReleasesBackingMemoryWhenEmptied) {
   const std::size_t baseline = live_heap_bytes();
 #endif
 
+  const std::string payload(2048, 'x');
+  const std::array<std::string_view, 3> r1_views = {"SET", "k", payload};
   for (auto& buffer : buffers) {
-    cache::BinlogRecord record;
-    record.seq = 1;
-    record.args = {"SET", "k", std::string(2048, 'x')};
-    buffer.Append(record);
+    buffer.AppendViews(cache::BinlogRecordMeta{.seq = 1}, r1_views);
   }
 
 #if defined(__APPLE__) && !defined(CACHE_HAS_SANITIZER_ALLOCATOR)
@@ -261,11 +254,9 @@ CACHE_TEST(BinlogBufferReleasesBackingMemoryWhenEmptied) {
                 "ack releases empty deque backing blocks");
 #endif
 
+  const std::array<std::string_view, 3> r2_views = {"SET", "k", "v2"};
   for (auto& buffer : buffers) {
-    cache::BinlogRecord record;
-    record.seq = 2;
-    record.args = {"SET", "k", "v2"};
-    buffer.Append(record);
+    buffer.AppendViews(cache::BinlogRecordMeta{.seq = 2}, r2_views);
   }
   test::Require(buffers[0].CopyAfter(0, 10).size() == 1 && buffers[0].CopyAfter(0, 10)[0].seq == 2,
                 "append works after ack releases storage");
@@ -282,14 +273,10 @@ CACHE_TEST(BinlogBufferReleasesBackingMemoryWhenEmptied) {
                 "clear releases empty deque backing blocks");
 #endif
 
-  cache::BinlogRecord r3;
-  r3.seq = 3;
-  r3.args = {"SET", "k", "v3"};
-  cache::BinlogRecord r4;
-  r4.seq = 4;
-  r4.args = {"SET", "k", "v4"};
-  buffers[0].Append(r3);
-  buffers[0].Append(r4);
+  const std::array<std::string_view, 3> r3_views = {"SET", "k", "v3"};
+  const std::array<std::string_view, 3> r4_views = {"SET", "k", "v4"};
+  buffers[0].AppendViews(cache::BinlogRecordMeta{.seq = 3}, r3_views);
+  buffers[0].AppendViews(cache::BinlogRecordMeta{.seq = 4}, r4_views);
   test::Require(buffers[0].AckThroughAndCountBytes(3) > 0, "partial ack removes first record");
   test::Require(buffers[0].MinSeq() == 4 && buffers[0].MaxSeq() == 4,
                 "partial ack preserves remaining record");
@@ -382,7 +369,7 @@ CACHE_TEST(LargeHashTrieHandlesConcurrentReadsWritesAndSnapshots) {
   std::thread snapshotter([&]() {
     int snaps = 0;
     while (!done.load() || snaps < 3) {
-      const auto snap = engine.SlotById(slot_id).Snapshot();
+      const auto snap = engine.SnapshotSlot(slot_id);
       const std::string payload = repl::EncodeSnapshotPayload(snap.map);
       const auto decoded = repl::DecodeSnapshotPayload(payload);
       if (!decoded) {
@@ -674,7 +661,7 @@ CACHE_TEST(CacheEngineConcurrentLockFreeReadsWritesAndSnapshots) {
     const std::size_t slot0 = common::SlotForKey(keys[0]);
     std::uint64_t last_seq = 0;
     while (!done.load(std::memory_order_acquire)) {
-      const auto snap = engine.SlotById(slot0).Snapshot();
+      const auto snap = engine.SnapshotSlot(slot0);
       if (snap.published_seq < last_seq) {
         failed.store(true, std::memory_order_relaxed);
       }
@@ -697,64 +684,144 @@ CACHE_TEST(CacheEngineConcurrentLockFreeReadsWritesAndSnapshots) {
 }
 
 CACHE_TEST(CompactSlotRootHandlesLifecyclePromotionAndSeqPreservation) {
-  BoundSlotFixture fixture;
-  cache::HashSlot& slot = fixture.slot;
   constexpr std::uint64_t t0 = 1'000'000;
-  auto require_string = [&](std::string_view key, std::string_view expected, std::string_view msg) {
-    const auto got = fixture.Get(key, t0);
-    test::Require(got.has_value() && got->StringValue() != nullptr, msg);
-    test::RequireEqual(got->StringValue()->ToString(), expected, msg);
+  auto require_root_string = [&](const cache::SlotRoot* root, std::string_view key,
+                                 std::uint64_t now_us, std::string_view expected,
+                                 std::string_view msg) {
+    std::string got;
+    const auto st =
+        cache::SlotRoot::VisitString(root, key, cache::SlotRoot::FingerprintForKey(key), now_us,
+                                     [&](std::string_view val) { got.assign(val); });
+    test::Require(st == cache::StringLookupStatus::kFound && got == expected, msg);
   };
 
-  // Single string write stays compact.
-  slot.SetPlainString("k1", "value-larger-than-14-bytes", t0);
-  test::Require(slot.PublishedSeq() == 1, "first compact string write advances seq");
-  require_string("k1", "value-larger-than-14-bytes", "first compact string write stores value");
-  test::Require(fixture.root.load()->IsCompact(), "single-key string slot uses CompactSlotRoot");
-  test::Require(!fixture.root.load()->HasDeadlines(), "no deadlines keeps compact header tight");
+  // 1. Direct SlotRoot storage-layout invariants (no EbrDomain / Bind plumbing).
+  cache::UniqueSlotRoot root = cache::SlotRoot::UpsertPlainString(
+      nullptr, 1, "k1", "value-larger-than-14-bytes", 0, cache::SlotRoot::FingerprintForKey("k1"));
+  test::Require(root != nullptr && root->published_seq == 1,
+                "first compact string write advances seq");
+  require_root_string(root.get(), "k1", t0, "value-larger-than-14-bytes",
+                      "first compact string write stores value");
+  test::Require(root->IsCompact(), "single-key string slot uses CompactSlotRoot");
+  test::Require(!root->HasDeadlines(), "no deadlines keeps compact header tight");
 
-  // Expire sets deadline on compact slot and updates HasExpiringKeys.
-  test::Require(slot.Expire("k1", 2, t0), "expire updates compact slot");
-  test::Require(fixture.root.load()->IsCompact() && fixture.root.load()->HasDeadlines(),
-                "compact slot tracks deadlines inline");
-  test::Require(!slot.HasExpiringKeys(t0 + 1'000'000), "not yet expiring");
-  test::Require(slot.HasExpiringKeys(t0 + 2'000'000), "expiring at deadline");
+  // Expire sets deadline inline on compact root.
+  auto exp_out = cache::SlotRoot::TransformKey(
+      root.get(), 2, "k1", t0, [&](const cache::RedisObject* live) -> cache::MutationResult {
+        test::Require(live != nullptr, "live object passed to expire transform");
+        return {true, live->WithDeadline(t0 + 2'000'000)};
+      });
+  test::Require(exp_out.changed && exp_out.next_root != nullptr, "expire updates compact root");
+  root = std::move(exp_out.next_root);
+  test::Require(root->IsCompact() && root->HasDeadlines(), "compact slot tracks deadlines inline");
+  test::Require(cache::SlotRoot::MinDeadline(root.get()) == t0 + 2'000'000,
+                "compact slot reports min deadline");
 
   // Delete last key preserves published_seq via empty CompactSlotRoot.
-  test::Require(slot.Del("k1", t0), "delete removes key");
-  test::Require(slot.PublishedSeq() == 3, "published_seq preserved after deleting last key");
-  test::Require(fixture.root.load() != nullptr && fixture.root.load()->IsCompact(),
-                "empty slot with seq > 0 remains compact");
-  test::Require(!fixture.Get("k1", t0).has_value(), "deleted key is gone");
+  root = cache::SlotRoot::EraseLive(root.get(), 3, "k1", t0);
+  test::Require(root != nullptr && root->published_seq == 3,
+                "published_seq preserved after deleting last key");
+  test::Require(root->IsCompact(), "empty slot with seq > 0 remains compact");
+  test::Require(
+      !cache::SlotRoot::IsLive(root.get(), "k1", cache::SlotRoot::FingerprintForKey("k1"), t0),
+      "deleted key is gone");
 
   // Oversized string (> 4096 B) promotes cleanly to TreeSlotRoot without losing prior keys.
-  slot.SetPlainString("small", "tiny", t0);
+  root = cache::SlotRoot::UpsertPlainString(root.get(), 4, "small", "tiny", 0,
+                                            cache::SlotRoot::FingerprintForKey("small"));
   const std::string huge(5000, 'H');
-  slot.SetPlainString("huge", huge, t0);
-  test::Require(!fixture.root.load()->IsCompact(), "oversized value promotes to TreeSlotRoot");
-  require_string("small", "tiny", "existing key preserved on promotion");
-  require_string("huge", huge, "oversized value readable after promotion");
+  root = cache::SlotRoot::UpsertPlainString(root.get(), 5, "huge", huge, 0,
+                                            cache::SlotRoot::FingerprintForKey("huge"));
+  test::Require(root != nullptr && !root->IsCompact(), "oversized value promotes to TreeSlotRoot");
+  require_root_string(root.get(), "small", t0, "tiny", "existing key preserved on promotion");
+  require_root_string(root.get(), "huge", t0, huge, "oversized value readable after promotion");
 
   // Replica snapshot of pure strings installs directly as CompactSlotRoot.
   cache::ObjectMap snap_map;
   snap_map = snap_map.Set(cache::PackedString("r1"), cache::RedisObject::MakeString("rv1"));
   snap_map = snap_map.Set(cache::PackedString("r2"),
                           cache::RedisObject::MakeString("rv2").WithDeadline(t0 + 5'000'000));
-  slot.InstallReplicaSnapshot(snap_map, 99);
-  test::Require(fixture.root.load()->IsCompact() && fixture.root.load()->HasDeadlines(),
+  root = cache::SlotRoot::FromObjectMap(snap_map, 99);
+  test::Require(root != nullptr && root->IsCompact() && root->HasDeadlines(),
                 "replica string snapshot installs compactly");
-  test::Require(slot.PublishedSeq() == 99, "replica snapshot seq preserved");
-  slot.MarkReplicaAppliedSeq(105);
-  test::Require(fixture.root.load()->IsCompact() && slot.PublishedSeq() == 105,
-                "MarkReplicaAppliedSeq clones compact slot cleanly");
-  slot.SetReplicaDeadline("r1", t0 + 3'000'000);
-  test::Require(fixture.Get("r1", t0)->DeadlineUs() == t0 + 3'000'000,
-                "SetReplicaDeadline updates compact slot deadline");
-  test::Require(slot.DeleteExpired(10, t0 + 4'000'000) == 1,
-                "DeleteExpired deletes expired key directly from compact slot");
-  test::Require(!fixture.Get("r1", t0 + 4'000'000).has_value() &&
-                    fixture.Get("r2", t0 + 4'000'000).has_value(),
+  test::Require(root->published_seq == 99, "replica snapshot seq preserved");
+  root = cache::SlotRoot::CloneWithSeq(root.get(), 105);
+  test::Require(root != nullptr && root->IsCompact() && root->published_seq == 105,
+                "CloneWithSeq clones compact slot cleanly");
+  root = cache::SlotRoot::UpdateDeadline(root.get(), "r1", t0 + 3'000'000);
+  test::Require(root != nullptr && root->IsCompact(), "UpdateDeadline keeps compact slot compact");
+  test::Require(
+      cache::SlotRoot::LookupMeta(root.get(), "r1", cache::SlotRoot::FingerprintForKey("r1"), t0)
+              .deadline_us == t0 + 3'000'000,
+      "UpdateDeadline updates compact slot deadline");
+  root = cache::SlotRoot::EraseExpired(root.get(), 106, cache::PackedString("r1"), t0 + 4'000'000);
+  test::Require(root != nullptr && root->IsCompact(),
+                "EraseExpired deletes expired key directly from compact slot");
+  test::Require(!cache::SlotRoot::IsLive(root.get(), "r1", cache::SlotRoot::FingerprintForKey("r1"),
+                                         t0 + 4'000'000) &&
+                    cache::SlotRoot::IsLive(
+                        root.get(), "r2", cache::SlotRoot::FingerprintForKey("r2"), t0 + 4'000'000),
                 "non-expired sibling key remains live after compact expiry");
+
+  // 2. Integrated CacheEngine verification of the same expiry/snapshot/deadline lifecycle.
+  cache::CacheEngine engine;
+  const std::size_t r1_slot = common::SlotForKey("r1");
+  engine.InstallSlotReplicaSnapshot(r1_slot, snap_map, 99);
+  test::Require(engine.SlotPublishedSeq(r1_slot) == 99, "engine replica snapshot seq preserved");
+  engine.MarkSlotReplicaAppliedSeq(r1_slot, 105);
+  test::Require(engine.SlotPublishedSeq(r1_slot) == 105, "engine applied seq advances");
+  engine.SetSlotReplicaDeadline(r1_slot, "r1", t0 + 3'000'000);
+  test::Require(engine.DeleteExpiredInSlot(r1_slot, 10, t0 + 2'000'000) == 0,
+                "not yet expiring before min deadline");
+  test::Require(engine.DeleteExpiredInSlot(r1_slot, 10, t0 + 4'000'000) == 1,
+                "engine deletes expired key from compact slot");
+  const auto remaining_snap = engine.SnapshotSlot(r1_slot);
+  test::Require(remaining_snap.map.FindAs(std::string_view("r1")) == nullptr &&
+                    remaining_snap.map.FindAs(std::string_view("r2")) != nullptr,
+                "non-expired sibling key survives engine compact expiry");
+}
+
+CACHE_TEST(MutateCommandKeyNormalizesBinlogViewsAcrossSmallWideAndSpop) {
+  cache::CacheEngine engine;
+  command::CommandDispatcher dispatcher;
+  constexpr std::uint64_t t0 = 1'000'000;
+
+  // Lowercase command name is uppercased into binlog without heap BinlogRecord round-trip.
+  (void)test::Exec(dispatcher, engine, t0, {"hset", "h_norm", "f1", "v1"});
+  auto hlogs = engine.CopySlotLogsAfter(common::SlotForKey("h_norm"), 0, 10);
+  test::Require(
+      hlogs.size() == 1 && hlogs[0].args == std::vector<std::string>{"HSET", "h_norm", "f1", "v1"},
+      "lowercase HSET logs uppercase command views");
+
+  // Wide command (> 16 args) exercises vector view path cleanly.
+  std::vector<std::string> wide = {"hset", "h_wide"};
+  for (int i = 0; i < 10; ++i) {
+    wide.push_back("f" + std::to_string(i));
+    wide.push_back("v" + std::to_string(i));
+  }
+  (void)test::Exec(dispatcher, engine, t0, wide);
+  auto wlogs = engine.CopySlotLogsAfter(common::SlotForKey("h_wide"), 0, 10);
+  test::Require(wlogs.size() == 1 && wlogs[0].args.size() == wide.size() &&
+                    wlogs[0].args[0] == "HSET" && wlogs[0].args.back() == "v9",
+                "wide >16-arg command logs exact uppercase views");
+
+  // Partial SPOP logs deterministic SREM for the popped members, and emptying SPOP logs DEL.
+  std::vector<std::string> sadd = {"SADD", "s_pop"};
+  for (int i = 0; i < 20; ++i) sadd.push_back("m" + std::to_string(i));
+  (void)test::Exec(dispatcher, engine, t0, sadd);
+  const auto popped16 = test::Exec(dispatcher, engine, t0, {"SPOP", "s_pop", "16"});
+  test::Require(popped16.type == test::ResponseType::kArray && popped16.elements.size() == 16,
+                "SPOP pops 16 members");
+  const auto popped_rest = test::Exec(dispatcher, engine, t0, {"SPOP", "s_pop", "10"});
+  test::Require(popped_rest.type == test::ResponseType::kArray && popped_rest.elements.size() == 4,
+                "SPOP pops remaining 4 members");
+  auto slogs = engine.CopySlotLogsAfter(common::SlotForKey("s_pop"), 1, 10);
+  test::Require(slogs.size() == 2, "two SPOP logs recorded");
+  test::Require(
+      slogs[0].args.size() == 18 && slogs[0].args[0] == "SREM" && slogs[0].args[1] == "s_pop",
+      "partial >14 SPOP logs deterministic SREM");
+  test::Require(slogs[1].args == std::vector<std::string>{"DEL", "s_pop"},
+                "emptying SPOP logs DEL");
 }
 
 CACHE_TEST(EbrDomainReclaimStepAdvancesOneEpochAndHandlesOrphans) {

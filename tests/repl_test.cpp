@@ -43,13 +43,7 @@ cache::BinlogRecord MakeRecord(std::uint64_t seq, std::vector<std::string> args,
 
 void WriteString(cache::CacheEngine& engine, std::string_view key, std::string_view value,
                  std::uint64_t now_us) {
-  engine.MutateKey(
-      key,
-      [value](const cache::RedisObject*) {
-        return cache::MutationResult{true, cache::RedisObject::MakeString(value)};
-      },
-      [key, value]() { return MakeRecord(0, {"SET", std::string(key), std::string(value)}); },
-      now_us);
+  engine.SetPlainString(key, value, now_us);
 }
 
 std::string FindKeyForSlotAtLeast(std::size_t min_slot) {
@@ -284,7 +278,7 @@ CACHE_TEST(SlaveApplyRejectsMalformedUnknownAndReadLogs) {
     test::Require(!slave.EnqueueFrame(*decoded), "invalid replay command is rejected");
     test::Require(slave.Positions()[slot].second == std::numeric_limits<std::uint64_t>::max(),
                   "rejected log marks slot for resnapshot");
-    test::Require(engine.SlotById(slot).PublishedSeq() == 0, "rejected log does not advance seq");
+    test::Require(engine.SlotPublishedSeq(slot) == 0, "rejected log does not advance seq");
     test::Require(!test::GetObject(engine, "k", now_us).has_value(),
                   "rejected log does not mutate data");
   }
@@ -306,7 +300,7 @@ CACHE_TEST(SlaveApplyAdvancesSeqForSuccessfulNoOpWriteCommand) {
 
   test::Require(slave.Positions()[slot].second == 2,
                 "successful write command advances seq even when response is 0");
-  test::Require(engine.SlotById(slot).PublishedSeq() == 2, "slot published seq tracks no-op write");
+  test::Require(engine.SlotPublishedSeq(slot) == 2, "slot published seq tracks no-op write");
   auto obj = test::GetObject(engine, "s", now_us);
   test::Require(obj.has_value() && obj->Type() == cache::RedisObjectType::kSet,
                 "set type is preserved");
@@ -363,7 +357,7 @@ CACHE_TEST(ReplEndToEndCommandAgnostic) {
 
   WriteString(master_engine, "key1", "value1", now_us);
 
-  auto logs = master_engine.SlotForKey("key1").CopyLogsAfter(0, 10);
+  auto logs = master_engine.CopySlotLogsAfter(common::SlotForKey("key1"), 0, 10);
   test::Require(logs.size() == 1, "one log entry");
 
   repl::Frame frame =
@@ -586,7 +580,7 @@ CACHE_TEST(MasterHelloSnapshotsWhenBacklogMissing) {
   cache::CacheEngine engine;
   WriteString(engine, "k", "v1", 100);
   const std::size_t slot = common::SlotForKey("k");
-  engine.SlotById(slot).AckLogsThrough(1);
+  engine.AckSlotLogsThrough(slot, 1);
 
   repl::MasterReplicator master(&engine);
   auto frames =
@@ -614,12 +608,11 @@ CACHE_TEST(MasterAckCleanupUsesSlowestReplica) {
 
   master.Poll(repl::Frame::Hello("fast", repl::kProtocolVersion, fast, {{slot, 2}}), 16);
   master.Maintain();
-  test::Require(!engine.SlotById(slot).CopyLogsAfter(0, 10).empty(),
-                "slow replica keeps logs retained");
+  test::Require(!engine.CopySlotLogsAfter(slot, 0, 10).empty(), "slow replica keeps logs retained");
 
   master.Poll(repl::Frame::Hello("slow", repl::kProtocolVersion, slow, {{slot, 2}}), 16);
   master.Maintain();
-  test::Require(engine.SlotById(slot).CopyLogsAfter(0, 10).empty(),
+  test::Require(engine.CopySlotLogsAfter(slot, 0, 10).empty(),
                 "all replicas acked logs are removed");
 }
 
@@ -757,7 +750,7 @@ CACHE_TEST(MasterResetClearsOmittedPreviouslySyncedSlots) {
   cache::CacheEngine master_engine;
   WriteString(master_engine, "k", "v1", 100);
   const std::size_t slot = common::SlotForKey("k");
-  master_engine.SlotById(slot).AckLogsThrough(1);
+  master_engine.AckSlotLogsThrough(slot, 1);
 
   repl::MasterReplicator master(&master_engine);
   const std::string s1 =

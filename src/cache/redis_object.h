@@ -7,7 +7,6 @@
 #include <utility>
 #include <variant>
 
-#include "cache/binlog.h"
 #include "cache/zset_value.h"
 #include "common/safety_annotations.h"
 #include "immutable_container/immutable_hash_trie.h"
@@ -101,8 +100,6 @@ static_assert(sizeof(RedisObject) == 32,
 struct MutationResult {
   bool changed = false;
   std::optional<RedisObject> object = std::nullopt;
-  // Operations such as SPOP determine the replay arguments inside the lock.
-  std::optional<BinlogRecord> record = std::nullopt;
 };
 
 using ObjectMap = ImtMap<PackedString, RedisObject, PackedStringLess, AtomicRefCount>;

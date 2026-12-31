@@ -180,14 +180,13 @@ const char* ParseZAddArgs(CommandArgsView args, ZAddOptions* options,
 }
 
 void IncrementZSetMember(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
-                         std::string_view key, double increment, std::string_view member,
-                         const ZAddOptions& options, std::string* out) {
+                         double increment, std::string_view member, const ZAddOptions& options,
+                         std::string* out) {
   const char* error = nullptr;
   bool prevented = false;
   double result_score = 0.0;
-  engine.MutateKey(
-      key,
-      [&](const cache::RedisObject* existing) -> cache::MutationResult {
+  MutateCommandKey(
+      engine, args, now_us, [&](const cache::RedisObject* existing) -> cache::MutationResult {
         std::uint64_t deadline_us = 0;
         const auto* current = CurrentOrEmpty(existing, &cache::RedisObject::ZSet, &deadline_us);
         if (current == nullptr) {
@@ -216,8 +215,7 @@ void IncrementZSetMember(CommandArgsView args, cache::CacheEngine& engine, std::
         return {true, WithOptionalDeadline(
                           cache::RedisObject::MakeZSet(current->SetView(member, next_score)),
                           deadline_us)};
-      },
-      [&]() { return MakeRecord(args); }, now_us);
+      });
 
   if (error != nullptr) {
     protocol::AppendErrorFast(error, out);
@@ -333,9 +331,8 @@ void ExecZAdd(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t no
       const char* error = nullptr;
       std::int64_t reply_count = 0;
       const std::string_view member = args[3];
-      engine.MutateKey(
-          args[1],
-          [&](const cache::RedisObject* existing) -> cache::MutationResult {
+      MutateCommandKey(
+          engine, args, now_us, [&](const cache::RedisObject* existing) -> cache::MutationResult {
             std::uint64_t deadline_us = 0;
             const auto* current = CurrentOrEmpty(existing, &cache::RedisObject::ZSet, &deadline_us);
             if (current == nullptr) {
@@ -351,8 +348,7 @@ void ExecZAdd(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t no
             return {true, WithOptionalDeadline(
                               cache::RedisObject::MakeZSet(current->SetView(member, score)),
                               deadline_us)};
-          },
-          [&]() { return MakeRecord(args); }, now_us);
+          });
       if (error != nullptr) {
         protocol::AppendErrorFast(error, out);
       } else {
@@ -369,8 +365,7 @@ void ExecZAdd(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t no
     return;
   }
   if (options.incr) {
-    IncrementZSetMember(args, engine, now_us, args[1], inputs[0].score, inputs[0].member, options,
-                        out);
+    IncrementZSetMember(args, engine, now_us, inputs[0].score, inputs[0].member, options, out);
     return;
   }
 
@@ -385,9 +380,8 @@ void ExecZAdd(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t no
   std::int64_t changed_count = 0;
   bool wrong_type = false;
 
-  engine.MutateKey(
-      args[1],
-      [&](const cache::RedisObject* existing) -> cache::MutationResult {
+  MutateCommandKey(
+      engine, args, now_us, [&](const cache::RedisObject* existing) -> cache::MutationResult {
         std::uint64_t deadline_us = 0;
         const auto* current = CurrentOrEmpty(existing, &cache::RedisObject::ZSet, &deadline_us);
         if (current == nullptr) {
@@ -437,8 +431,7 @@ void ExecZAdd(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t no
                 : current->SetBatchViews(updates.size(), [&](std::size_t i) { return updates[i]; });
         return {true,
                 WithOptionalDeadline(cache::RedisObject::MakeZSet(std::move(next)), deadline_us)};
-      },
-      [&]() { return MakeRecord(args); }, now_us);
+      });
 
   if (wrong_type) {
     protocol::AppendErrorFast(kWrongTypeError, out);
@@ -503,7 +496,7 @@ void ExecZIncrBy(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t
     protocol::AppendErrorFast(kInvalidFloatError, out);
     return;
   }
-  IncrementZSetMember(args, engine, now_us, args[1], increment, args[3], ZAddOptions{}, out);
+  IncrementZSetMember(args, engine, now_us, increment, args[3], ZAddOptions{}, out);
 }
 
 void ExecZRange(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,

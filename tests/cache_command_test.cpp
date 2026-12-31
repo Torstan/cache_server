@@ -73,7 +73,7 @@ bool ArrayHasBulkText(const test::Response& response, std::string_view expected)
 }
 
 bool SlotHasLogCommand(cache::CacheEngine& engine, std::string_view key, std::string_view command) {
-  auto records = engine.SlotForKey(key).CopyLogsAfter(0, 100);
+  auto records = engine.CopySlotLogsAfter(common::SlotForKey(key), 0, 100);
   return std::any_of(records.begin(), records.end(), [&](const cache::BinlogRecord& record) {
     return !record.args.empty() && record.args[0] == command;
   });
@@ -161,7 +161,7 @@ CACHE_TEST(ExpireUsesSaturatedTtlInBinlog) {
               "saturated EXPIRE keeps key readable before deadline");
   test::RequireEqual(get_response.text, "v", "saturated EXPIRE keeps value");
 
-  auto logs = engine.SlotForKey("overflow").CopyLogsAfter(0, 10);
+  auto logs = engine.CopySlotLogsAfter(common::SlotForKey("overflow"), 0, 10);
   test::Require(logs.size() == 2, "SET and EXPIRE logs are present");
   test::Require(logs[1].args[0] == "EXPIRE", "second log records EXPIRE");
   test::Require(logs[1].deadline_us == std::numeric_limits<std::uint64_t>::max(),
@@ -404,10 +404,10 @@ CACHE_TEST(ZSetCommandsMatchRedis62CoreSemantics) {
                                                          "4",    "four", "99", "two", "40", "four"};
   RequireInteger(Exec(dispatcher, engine, now_us, nx_batch), 1,
                  "ZADD NX CH counts a repeated new member once");
-  const auto nx_seq = engine.SlotForKey("z").Snapshot().published_seq;
+  const auto nx_seq = engine.SlotPublishedSeq(common::SlotForKey("z"));
   RequireInteger(Exec(dispatcher, engine, now_us, nx_batch), 0,
                  "retrying ZADD NX CH skips all existing members");
-  test::Require(engine.SlotForKey("z").Snapshot().published_seq == nx_seq,
+  test::Require(engine.SlotPublishedSeq(common::SlotForKey("z")) == nx_seq,
                 "retrying ZADD NX CH does not publish another log");
   RequireBulk(Exec(dispatcher, engine, now_us, {"ZSCORE", "z", "one"}), "1",
               "ZADD NX does not update existing member");
@@ -630,9 +630,9 @@ CACHE_TEST(CollectionCommandsPreserveDuplicatesAndByteOrderAcrossPromotion) {
   };
   require_unordered(run({"HKEYS", "h"}), {"10", "2", binary}, "promoted hash fields");
   RequireArrayTexts(run({"HMGET", "h", "2", "10"}), {large, "b"}, "last field values");
-  const auto hseq = engine.SlotForKey("h").Snapshot().published_seq;
+  const auto hseq = engine.SlotPublishedSeq(common::SlotForKey("h"));
   RequireInteger(run({"HSET", "h", "2", large, "10", "b"}), 0, "identical fields add nothing");
-  test::Require(engine.SlotForKey("h").Snapshot().published_seq == hseq + 1,
+  test::Require(engine.SlotPublishedSeq(common::SlotForKey("h")) == hseq + 1,
                 "identical HSET still publishes its log");
   RequireInteger(run({"HDEL", "h", "2", "10", binary, binary}), 3, "remove all fields once");
   RequireInteger(run({"EXISTS", "h"}), 0, "deleting the last field removes the hash");
@@ -642,9 +642,9 @@ CACHE_TEST(CollectionCommandsPreserveDuplicatesAndByteOrderAcrossPromotion) {
   RequireInteger(run({"SADD", "s", request_value, binary, "10", request_value}), 2,
                  "promoting set deduplicates");
   request_value.front() = 'x';
-  const auto seq = engine.SlotForKey("s").Snapshot().published_seq;
+  const auto seq = engine.SlotPublishedSeq(common::SlotForKey("s"));
   RequireInteger(run({"SADD", "s", large, "10", large}), 0, "duplicate batch is a no-op");
-  test::Require(engine.SlotForKey("s").Snapshot().published_seq == seq,
+  test::Require(engine.SlotPublishedSeq(common::SlotForKey("s")) == seq,
                 "no log for duplicate batch");
   require_unordered(run({"SMEMBERS", "s"}), {"10", "2", large, binary}, "promoted set members");
   RequireInteger(run({"SREM", "s", large, "10", "2", binary, binary}), 4,
@@ -653,17 +653,17 @@ CACHE_TEST(CollectionCommandsPreserveDuplicatesAndByteOrderAcrossPromotion) {
 
   RequireInteger(run({"ZADD", "z", "NX", "1", binary, "2", "other", "9", binary}), 2,
                  "NX keeps the first score for a repeated new member");
-  const auto zseq = engine.SlotForKey("z").Snapshot().published_seq;
+  const auto zseq = engine.SlotPublishedSeq(common::SlotForKey("z"));
   RequireInteger(run({"ZADD", "z", "CH", "3", binary, "2", "other", "1", binary}), 2,
                  "CH counts both accepted changes even when the score returns to its old value");
-  test::Require(engine.SlotForKey("z").Snapshot().published_seq == zseq + 1,
+  test::Require(engine.SlotPublishedSeq(common::SlotForKey("z")) == zseq + 1,
                 "restoring the original score in one command still publishes a log");
   RequireInteger(run({"ZADD", "z", "GT", "CH", "4", binary, "1", large, "3", binary}), 2,
                  "GT sees the preceding score for a repeated member during promotion");
   RequireBulk(run({"ZSCORE", "z", binary}), "4", "rejected trailing score leaves the prior update");
   RequireInteger(run({"ZADD", "z", "XX", "LT", "5", binary, "1", "missing"}), 0,
                  "all updates can be rejected on an existing tree");
-  test::Require(engine.SlotForKey("z").Snapshot().published_seq == zseq + 2,
+  test::Require(engine.SlotPublishedSeq(common::SlotForKey("z")) == zseq + 2,
                 "fully rejected batch does not advance the slot");
   // ZRANGE BYLEX must stay lexicographically ordered even after Hash-Trie promotion.
   RequireInteger(run({"ZADD", "z-lex", "0", large, "0", "b", "0", "a", "0", binary}), 4,
@@ -748,7 +748,7 @@ CACHE_TEST(SPopEmptyingSetLogsDelInsteadOfSrem) {
   auto res = run({"SPOP", "s", "5"});
   test::Require(res.type == test::ResponseType::kArray && res.elements.size() == 3,
                 "SPOP pops all members");
-  auto logs = engine.SlotForKey("s").CopyLogsAfter(1, 10);
+  auto logs = engine.CopySlotLogsAfter(common::SlotForKey("s"), 1, 10);
   test::Require(logs.size() == 1 && logs[0].args == std::vector<std::string>{"DEL", "s"},
                 "SPOP emptying set logs compact DEL instead of listing all members");
 }
@@ -991,7 +991,7 @@ CACHE_TEST(IndexedZSetMaintainsScoreBTreeParityAcrossChurnAndSnapshot) {
   verify_queries("after heavy deletion leaf merges (size=200)");
 
   // Snapshot round-trip must preserve index & identical query results.
-  const auto snap = engine.SlotForKey("book").Snapshot();
+  const auto snap = engine.SnapshotSlot(common::SlotForKey("book"));
   const std::string encoded = repl::EncodeSnapshotPayload(snap.map);
   const auto decoded = repl::DecodeSnapshotPayload(encoded);
   test::Require(decoded.has_value(), "snapshot decodes");

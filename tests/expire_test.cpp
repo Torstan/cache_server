@@ -1,8 +1,7 @@
+#include <array>
 #include <cstdint>
-#include <string>
-#include <utility>
+#include <string_view>
 
-#include "cache/binlog.h"
 #include "cache/cache_engine.h"
 #include "cache/redis_object.h"
 #include "common/hash.h"
@@ -14,14 +13,16 @@ CACHE_TEST(ExpireSweeperDeletesExpiredKeysViaWritePath) {
   cache::CacheEngine engine;
   const std::uint64_t now_us = 1'000'000;
 
-  cache::BinlogRecord record;
-  record.args = {"SET", "b7p", "v"};
   engine.MutateKey(
       "b7p",
       [](const cache::RedisObject*) {
         return cache::MutationResult{true, cache::RedisObject::MakeString("v")};
       },
-      [&]() { return std::move(record); }, now_us);
+      [](auto&& emit) {
+        const std::array<std::string_view, 3> views = {"SET", "b7p", "v"};
+        emit(views);
+      },
+      now_us);
 
   test::Require(engine.Expire("b7p", 1, now_us), "expire succeeds");
   test::Require(common::SlotForKey("b7p") == 0, "test key is in first slot");

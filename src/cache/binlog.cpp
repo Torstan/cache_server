@@ -48,21 +48,6 @@ std::size_t EstimateBinlogRecordBytes(const BinlogRecord& record) {
   return bytes;
 }
 
-void BinlogBuffer::Append(const BinlogRecord& record) {
-  const BinlogRecordMeta meta{
-      .seq = record.seq, .written_at_us = record.written_at_us, .deadline_us = record.deadline_us};
-  if (record.args.size() <= 16) {
-    std::array<std::string_view, 16> views;
-    for (std::size_t i = 0; i < record.args.size(); ++i) views[i] = record.args[i];
-    AppendViews(meta, std::span<const std::string_view>(views).first(record.args.size()));
-    return;
-  }
-  std::vector<std::string_view> views;
-  views.reserve(record.args.size());
-  for (const std::string& arg : record.args) views.emplace_back(arg);
-  AppendViews(meta, views);
-}
-
 void BinlogBuffer::AppendViews(BinlogRecordMeta meta, std::span<const std::string_view> args) {
   const auto argc_u32 = common::CheckedCast<std::uint32_t>(args.size());
   std::size_t payload_bytes = 0;
