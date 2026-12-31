@@ -101,15 +101,35 @@ void CollectionContains(std::span<const std::string_view> args, cache::CacheEngi
   });
 }
 
-template <typename Getter>
-auto CurrentOrEmpty(const cache::RedisObject* existing, Getter getter, std::uint64_t* deadline_us) {
-  using Value = std::remove_const_t<std::remove_pointer_t<decltype(((*existing).*getter)())>>;
+// Read-modify-write of a HASH/SET/ZSET that is created empty when the key is
+// missing and that `fn` never empties. fn(const Value&) returns the next
+// version, or std::nullopt for a no-op (no seq bump, no binlog). The existing
+// deadline is carried forward and the client args are logged. Returns false on
+// WRONGTYPE without calling `fn`.
+template <typename Getter, typename Maker, typename Fn>
+bool UpsertCollection(cache::CacheEngine& engine, std::span<const std::string_view> args,
+                      std::uint64_t now_us, Getter getter, Maker maker, Fn&& fn) {
+  using Value = std::remove_const_t<
+      std::remove_pointer_t<std::invoke_result_t<Getter, const cache::RedisObject&>>>;
   static const Value kEmpty;
-  if (existing == nullptr) return static_cast<const Value*>(&kEmpty);
-  const Value* current = ((*existing).*getter)();
-  if (current == nullptr) return static_cast<const Value*>(nullptr);
-  *deadline_us = existing->DeadlineUs();
-  return current;
+  bool wrong_type = false;
+  MutateCommandKey(engine, args, now_us,
+                   [&](const cache::RedisObject* existing) -> cache::MutationResult {
+                     const Value* current = &kEmpty;
+                     std::uint64_t deadline_us = 0;
+                     if (existing != nullptr) {
+                       current = ((*existing).*getter)();
+                       if (current == nullptr) {
+                         wrong_type = true;
+                         return {false, std::nullopt};
+                       }
+                       deadline_us = existing->DeadlineUs();
+                     }
+                     std::optional<Value> next = fn(*current);
+                     if (!next) return {false, std::nullopt};
+                     return {true, WithOptionalDeadline(maker(std::move(*next)), deadline_us)};
+                   });
+  return !wrong_type;
 }
 
 template <typename Getter, typename Maker>

@@ -47,32 +47,23 @@ void PickUniqueViews(std::vector<std::string_view>& views, std::size_t count) {
 void ExecSAdd(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
               std::string* out) {
   std::int64_t added = 0;
-  bool wrong_type = false;
-  MutateCommandKey(
-      engine, args, now_us, [&](const cache::RedisObject* existing) -> cache::MutationResult {
-        std::uint64_t deadline_us = 0;
-        const auto* current = CurrentOrEmpty(existing, &cache::RedisObject::Set, &deadline_us);
-        if (current == nullptr) {
-          wrong_type = true;
-          return {false, std::nullopt};
-        }
-        if (args.size() == 3) {
-          auto next = current->InsertView(args[2]);
-          if (!next) return {false, std::nullopt};
-          added = 1;
-          return {true,
-                  WithOptionalDeadline(cache::RedisObject::MakeSet(std::move(*next)), deadline_us)};
-        }
-        const std::size_t before = current->Size();
-        auto next =
-            current->InsertBatchViews(args.size() - 2, [&](std::size_t i) { return args[2 + i]; });
-        added = static_cast<std::int64_t>(next.Size() - before);
-        if (added == 0) return {false, std::nullopt};
-        return {true,
-                WithOptionalDeadline(cache::RedisObject::MakeSet(std::move(next)), deadline_us)};
-      });
+  const bool typed =
+      UpsertCollection(engine, args, now_us, &cache::RedisObject::Set, &cache::RedisObject::MakeSet,
+                       [&](const cache::SetValue& current) -> std::optional<cache::SetValue> {
+                         if (args.size() == 3) {
+                           auto next = current.InsertView(args[2]);
+                           if (next) added = 1;
+                           return next;
+                         }
+                         const std::size_t before = current.Size();
+                         auto next = current.InsertBatchViews(
+                             args.size() - 2, [&](std::size_t i) { return args[2 + i]; });
+                         added = static_cast<std::int64_t>(next.Size() - before);
+                         if (added == 0) return std::nullopt;
+                         return next;
+                       });
 
-  if (wrong_type) {
+  if (!typed) {
     protocol::AppendErrorFast(kWrongTypeError, out);
   } else {
     protocol::AppendIntegerFast(added, out);

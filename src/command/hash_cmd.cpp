@@ -14,27 +14,21 @@ namespace {
 void ExecHashSet(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t now_us,
                  bool return_ok, std::string* out) {
   std::int64_t added = 0;
-  bool wrong_type = false;
-  MutateCommandKey(
-      engine, args, now_us, [&](const cache::RedisObject* existing) -> cache::MutationResult {
-        std::uint64_t deadline_us = 0;
-        const auto* current = CurrentOrEmpty(existing, &cache::RedisObject::Hash, &deadline_us);
-        if (current == nullptr) {
-          wrong_type = true;
-          return {false, std::nullopt};
-        }
-        const std::size_t before = current->Size();
+  // HSET always counts as a write, even when every field keeps its value.
+  const bool typed = UpsertCollection(
+      engine, args, now_us, &cache::RedisObject::Hash, &cache::RedisObject::MakeHash,
+      [&](const cache::HashValue& current) -> std::optional<cache::HashValue> {
+        const std::size_t before = current.Size();
         cache::HashValue next =
-            args.size() == 4 ? current->SetView(args[2], args[3])
-                             : current->SetBatchViews((args.size() - 2) / 2, [&](std::size_t i) {
+            args.size() == 4 ? current.SetView(args[2], args[3])
+                             : current.SetBatchViews((args.size() - 2) / 2, [&](std::size_t i) {
                                  return std::pair{args[2 + 2 * i], args[3 + 2 * i]};
                                });
         added = static_cast<std::int64_t>(next.Size() - before);
-        return {true,
-                WithOptionalDeadline(cache::RedisObject::MakeHash(std::move(next)), deadline_us)};
+        return next;
       });
 
-  if (wrong_type) {
+  if (!typed) {
     protocol::AppendErrorFast(kWrongTypeError, out);
   } else if (return_ok) {
     protocol::AppendOkRun(1, out);
@@ -160,30 +154,24 @@ void ExecHIncrBy(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t
   const char* error = nullptr;
   std::int64_t result = 0;
 
-  MutateCommandKey(
-      engine, args, now_us, [&](const cache::RedisObject* existing) -> cache::MutationResult {
-        std::uint64_t deadline_us = 0;
-        const auto* current = CurrentOrEmpty(existing, &cache::RedisObject::Hash, &deadline_us);
-        if (current == nullptr) {
-          error = kWrongTypeError;
-          return {false, std::nullopt};
-        }
-        std::int64_t current_val = 0;
-        if (const auto found = current->FindView(args[2]);
-            found && !common::ParseInt64(*found, &current_val)) {
-          error = kIntegerError;
-          return {false, std::nullopt};
-        }
-        if (!common::TryCheckedAddInt64(current_val, increment, &result)) {
-          error = kOverflowError;
-          return {false, std::nullopt};
-        }
-        std::array<char, 32> buf;
-        const std::string_view encoded = common::FormatInt64ToBuffer(result, buf);
-        return {true,
-                WithOptionalDeadline(
-                    cache::RedisObject::MakeHash(current->SetView(args[2], encoded)), deadline_us)};
-      });
+  if (!UpsertCollection(engine, args, now_us, &cache::RedisObject::Hash,
+                        &cache::RedisObject::MakeHash,
+                        [&](const cache::HashValue& current) -> std::optional<cache::HashValue> {
+                          std::int64_t current_val = 0;
+                          if (const auto found = current.FindView(args[2]);
+                              found && !common::ParseInt64(*found, &current_val)) {
+                            error = kIntegerError;
+                            return std::nullopt;
+                          }
+                          if (!common::TryCheckedAddInt64(current_val, increment, &result)) {
+                            error = kOverflowError;
+                            return std::nullopt;
+                          }
+                          std::array<char, 32> buf;
+                          return current.SetView(args[2], common::FormatInt64ToBuffer(result, buf));
+                        })) {
+    error = kWrongTypeError;
+  }
 
   if (error != nullptr) {
     protocol::AppendErrorFast(error, out);

@@ -1,5 +1,6 @@
 #include <array>
 #include <atomic>
+#include <limits>
 #include <span>
 #include <string>
 #include <thread>
@@ -179,6 +180,65 @@ CACHE_TEST(HashSlotExposesRetainedLogStats) {
   const std::size_t removed = engine.AckSlotLogsThroughAndCountBytes(slot_id, 1);
   test::Require(removed > 0, "slot trim reports removed bytes");
   test::Require(engine.SlotRetainedLogBytes(slot_id) == 0, "slot retained bytes reset");
+}
+
+CACHE_TEST(ReadSlotBacklogReportsConsistentResumeView) {
+  constexpr std::size_t kNoByteLimit = std::numeric_limits<std::size_t>::max();
+  cache::CacheEngine engine;
+  const std::size_t slot_id = common::SlotForKey("k");
+  auto seqs = [](const cache::SlotBacklog& backlog) {
+    std::vector<std::uint64_t> out;
+    out.reserve(backlog.records.size());
+    for (const auto& record : backlog.records) out.push_back(record.seq);
+    return out;
+  };
+
+  auto empty = engine.ReadSlotBacklog(slot_id, 0, 10, kNoByteLimit);
+  test::Require(empty.published_seq == 0 && !empty.need_snapshot && empty.records.empty(),
+                "fresh slot is caught up at seq 0");
+
+  for (int i = 0; i < 3; ++i) engine.SetPlainString("k", "v" + std::to_string(i), 1000);
+
+  auto full = engine.ReadSlotBacklog(slot_id, 0, 10, kNoByteLimit);
+  test::Require(full.published_seq == 3 && !full.need_snapshot, "retained logs cover seq 1");
+  test::Require(seqs(full) == std::vector<std::uint64_t>{1, 2, 3}, "all retained logs returned");
+  test::RequireEqual(full.records[2].args[2], "v2", "record payload preserved");
+
+  auto limited = engine.ReadSlotBacklog(slot_id, 0, 2, kNoByteLimit);
+  test::Require(seqs(limited) == std::vector<std::uint64_t>{1, 2}, "record limit honored");
+  auto one_oversized = engine.ReadSlotBacklog(slot_id, 0, 10, 0);
+  test::Require(seqs(one_oversized) == std::vector<std::uint64_t>{1},
+                "zero byte budget still yields one record");
+  auto probe = engine.ReadSlotBacklog(slot_id, 0, 0, 0);
+  test::Require(probe.published_seq == 3 && !probe.need_snapshot && probe.records.empty(),
+                "zero limit only probes resumability");
+
+  auto caught_up = engine.ReadSlotBacklog(slot_id, 3, 10, kNoByteLimit);
+  test::Require(!caught_up.need_snapshot && caught_up.records.empty(), "caught-up replica");
+  auto ahead = engine.ReadSlotBacklog(slot_id, 5, 10, kNoByteLimit);
+  test::Require(ahead.published_seq == 3 && ahead.need_snapshot && ahead.records.empty(),
+                "replica ahead of primary needs snapshot");
+
+  engine.AckSlotLogsThrough(slot_id, 2);
+  auto trimmed = engine.ReadSlotBacklog(slot_id, 1, 10, kNoByteLimit);
+  test::Require(trimmed.need_snapshot && trimmed.records.empty(),
+                "resume point below retained range needs snapshot");
+  auto resumed = engine.ReadSlotBacklog(slot_id, 2, 10, kNoByteLimit);
+  test::Require(!resumed.need_snapshot && seqs(resumed) == std::vector<std::uint64_t>{3},
+                "resume point at retained head streams remaining logs");
+
+  engine.AckSlotLogsThrough(slot_id, 3);
+  auto drained = engine.ReadSlotBacklog(slot_id, 2, 10, kNoByteLimit);
+  test::Require(drained.need_snapshot && drained.records.empty(),
+                "empty buffer behind published seq needs snapshot");
+  auto drained_caught_up = engine.ReadSlotBacklog(slot_id, 3, 10, kNoByteLimit);
+  test::Require(!drained_caught_up.need_snapshot, "empty buffer at published seq is caught up");
+
+  engine.SetBinlogEnabled(false);
+  engine.SetPlainString("k", "unlogged", 1000);
+  auto unlogged = engine.ReadSlotBacklog(slot_id, 3, 10, kNoByteLimit);
+  test::Require(unlogged.published_seq == 4 && unlogged.need_snapshot && unlogged.records.empty(),
+                "write with binlog disabled forces snapshot");
 }
 
 CACHE_TEST(HashSlotSetOverwritingExpiredKeyTreatsExpiredAsMissing) {

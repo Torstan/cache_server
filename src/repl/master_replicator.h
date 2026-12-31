@@ -16,6 +16,12 @@ struct ReplicaSlotState {
   std::uint64_t acked_seq = 0;
   std::uint64_t sent_seq = 0;
   bool need_snapshot = false;
+
+  // Discards unacknowledged progress; the slot resumes from a snapshot.
+  void RequireSnapshot() noexcept {
+    need_snapshot = true;
+    sent_seq = acked_seq;
+  }
 };
 
 struct ReplicaSession {
@@ -41,7 +47,6 @@ class MasterReplicator {
       CACHE_REQUIRES(mutex_);
   ReplicaSession* FindReplica(const std::string& replica_id) CACHE_REQUIRES(mutex_);
   std::string NewSessionId(const std::string& replica_id) CACHE_REQUIRES(mutex_);
-  bool HasBacklog(std::size_t slot_id, std::uint64_t seq) const;
   Frame BuildSnapshotFrame(const ReplicaSession& replica, std::size_t slot_id) const;
   void CollectGarbage() CACHE_REQUIRES(mutex_);
   void EnforceBudget() CACHE_REQUIRES(mutex_);

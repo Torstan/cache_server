@@ -185,37 +185,32 @@ void IncrementZSetMember(CommandArgsView args, cache::CacheEngine& engine, std::
   const char* error = nullptr;
   bool prevented = false;
   double result_score = 0.0;
-  MutateCommandKey(
-      engine, args, now_us, [&](const cache::RedisObject* existing) -> cache::MutationResult {
-        std::uint64_t deadline_us = 0;
-        const auto* current = CurrentOrEmpty(existing, &cache::RedisObject::ZSet, &deadline_us);
-        if (current == nullptr) {
-          error = kWrongTypeError;
-          return {false, std::nullopt};
-        }
-        const double* found = current->FindAs(member);
-        const bool exists = found != nullptr;
-        if ((exists && options.nx) || (!exists && options.xx)) {
-          prevented = true;
-          return {false, std::nullopt};
-        }
-        const double old_score = exists ? *found : 0.0;
-        const double next_score = NormalizeZero(old_score + increment);
-        if (std::isnan(next_score)) {
-          error = kInvalidIncrementError;
-          return {false, std::nullopt};
-        }
-        if (exists && ((options.gt && !(next_score > old_score)) ||
-                       (options.lt && !(next_score < old_score)))) {
-          prevented = true;
-          return {false, std::nullopt};
-        }
-        result_score = next_score;
-        if (exists && next_score == old_score) return {false, std::nullopt};
-        return {true, WithOptionalDeadline(
-                          cache::RedisObject::MakeZSet(current->SetView(member, next_score)),
-                          deadline_us)};
-      });
+  if (!UpsertCollection(engine, args, now_us, &cache::RedisObject::ZSet,
+                        &cache::RedisObject::MakeZSet,
+                        [&](const cache::ZSetValue& current) -> std::optional<cache::ZSetValue> {
+                          const double* found = current.FindAs(member);
+                          const bool exists = found != nullptr;
+                          if ((exists && options.nx) || (!exists && options.xx)) {
+                            prevented = true;
+                            return std::nullopt;
+                          }
+                          const double old_score = exists ? *found : 0.0;
+                          const double next_score = NormalizeZero(old_score + increment);
+                          if (std::isnan(next_score)) {
+                            error = kInvalidIncrementError;
+                            return std::nullopt;
+                          }
+                          if (exists && ((options.gt && !(next_score > old_score)) ||
+                                         (options.lt && !(next_score < old_score)))) {
+                            prevented = true;
+                            return std::nullopt;
+                          }
+                          result_score = next_score;
+                          if (exists && next_score == old_score) return std::nullopt;
+                          return current.SetView(member, next_score);
+                        })) {
+    error = kWrongTypeError;
+  }
 
   if (error != nullptr) {
     protocol::AppendErrorFast(error, out);
@@ -328,29 +323,21 @@ void ExecZAdd(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t no
   if (args.size() == 4) {
     double score = 0.0;
     if (ParseScore(args[2], &score)) {
-      const char* error = nullptr;
       std::int64_t reply_count = 0;
       const std::string_view member = args[3];
-      MutateCommandKey(
-          engine, args, now_us, [&](const cache::RedisObject* existing) -> cache::MutationResult {
-            std::uint64_t deadline_us = 0;
-            const auto* current = CurrentOrEmpty(existing, &cache::RedisObject::ZSet, &deadline_us);
-            if (current == nullptr) {
-              error = kWrongTypeError;
-              return {false, std::nullopt};
-            }
-            const double* original = current->Empty() ? nullptr : current->FindAs(member);
+      const bool typed = UpsertCollection(
+          engine, args, now_us, &cache::RedisObject::ZSet, &cache::RedisObject::MakeZSet,
+          [&](const cache::ZSetValue& current) -> std::optional<cache::ZSetValue> {
+            const double* original = current.Empty() ? nullptr : current.FindAs(member);
             if (original == nullptr) {
               reply_count = 1;
             } else if (*original == score) {
-              return {false, std::nullopt};
+              return std::nullopt;
             }
-            return {true, WithOptionalDeadline(
-                              cache::RedisObject::MakeZSet(current->SetView(member, score)),
-                              deadline_us)};
+            return current.SetView(member, score);
           });
-      if (error != nullptr) {
-        protocol::AppendErrorFast(error, out);
+      if (!typed) {
+        protocol::AppendErrorFast(kWrongTypeError, out);
       } else {
         protocol::AppendIntegerFast(reply_count, out);
       }
@@ -378,22 +365,16 @@ void ExecZAdd(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t no
 
   std::int64_t added_count = 0;
   std::int64_t changed_count = 0;
-  bool wrong_type = false;
 
-  MutateCommandKey(
-      engine, args, now_us, [&](const cache::RedisObject* existing) -> cache::MutationResult {
-        std::uint64_t deadline_us = 0;
-        const auto* current = CurrentOrEmpty(existing, &cache::RedisObject::ZSet, &deadline_us);
-        if (current == nullptr) {
-          wrong_type = true;
-          return {false, std::nullopt};
-        }
+  const bool typed = UpsertCollection(
+      engine, args, now_us, &cache::RedisObject::ZSet, &cache::RedisObject::MakeZSet,
+      [&](const cache::ZSetValue& current) -> std::optional<cache::ZSetValue> {
         if (filter_existing) {
-          if (!current->Empty()) {
+          if (!current.Empty()) {
             const auto missing_end =
                 std::remove_if(inputs.begin(), inputs.end(),
-                               [&](const ZAddInput& in) { return current->ContainsAs(in.member); });
-            if (missing_end == inputs.begin()) return {false, std::nullopt};
+                               [&](const ZAddInput& in) { return current.ContainsAs(in.member); });
+            if (missing_end == inputs.begin()) return std::nullopt;
             inputs.erase(missing_end, inputs.end());
           }
           std::stable_sort(inputs.begin(), inputs.end(), by_member);
@@ -403,7 +384,7 @@ void ExecZAdd(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t no
         for (std::size_t i = 0; i < inputs.size();) {
           const std::string_view member = inputs[i].member;
           const double* original =
-              (filter_existing || current->Empty()) ? nullptr : current->FindAs(member);
+              (filter_existing || current.Empty()) ? nullptr : current.FindAs(member);
           const double* score = original;
           do {
             const double& next = inputs[i++].score;
@@ -424,16 +405,12 @@ void ExecZAdd(CommandArgsView args, cache::CacheEngine& engine, std::uint64_t no
           updates.emplace_back(member, *score);
         }
 
-        if (added_count == 0 && changed_count == 0) return {false, std::nullopt};
-        cache::ZSetValue next =
-            updates.size() == 1
-                ? current->SetView(updates[0].first, updates[0].second)
-                : current->SetBatchViews(updates.size(), [&](std::size_t i) { return updates[i]; });
-        return {true,
-                WithOptionalDeadline(cache::RedisObject::MakeZSet(std::move(next)), deadline_us)};
+        if (added_count == 0 && changed_count == 0) return std::nullopt;
+        if (updates.size() == 1) return current.SetView(updates[0].first, updates[0].second);
+        return current.SetBatchViews(updates.size(), [&](std::size_t i) { return updates[i]; });
       });
 
-  if (wrong_type) {
+  if (!typed) {
     protocol::AppendErrorFast(kWrongTypeError, out);
   } else {
     protocol::AppendIntegerFast(options.ch ? added_count + changed_count : added_count, out);

@@ -186,6 +186,36 @@ std::uint64_t CacheEngine::SlotPublishedSeq(std::size_t slot_id) const {
   return root != nullptr ? root->published_seq : 0;
 }
 
+SlotBacklog CacheEngine::ReadSlotBacklog(std::size_t slot_id, std::uint64_t after_seq,
+                                         std::size_t limit, std::size_t max_bytes) const {
+  const std::uint64_t observed = SlotPublishedSeq(slot_id);
+  if (after_seq == observed) {
+    return {.published_seq = observed, .need_snapshot = false, .records = {}};
+  }
+  const ColdSlot& slot = slots_[slot_id];
+  if (slot.retained_log_bytes.load(std::memory_order_acquire) == 0) {
+    return {.published_seq = observed, .need_snapshot = true, .records = {}};
+  }
+
+  common::MutexLock write_lock(slot.write_mutex);
+  // Roots are replaced (and retired) only under write_mutex, so the current root
+  // stays alive while it is held.
+  const SlotRoot* root = hot_roots_[slot_id].load(std::memory_order_relaxed);
+  SlotBacklog backlog{.published_seq = root != nullptr ? root->published_seq : 0,
+                      .need_snapshot = false,
+                      .records = {}};
+  if (after_seq == backlog.published_seq) return backlog;
+  const BinlogBuffer& buffer = slot.binlog_buffer;
+  const bool resumable = after_seq < backlog.published_seq && !buffer.Empty() &&
+                         after_seq + 1 >= buffer.MinSeq() && after_seq <= buffer.MaxSeq();
+  if (!resumable) {
+    backlog.need_snapshot = true;
+    return backlog;
+  }
+  backlog.records = buffer.CopyAfter(after_seq, limit, max_bytes);
+  return backlog;
+}
+
 std::vector<BinlogRecord> CacheEngine::CopySlotLogsAfter(std::size_t slot_id, std::uint64_t seq,
                                                          std::size_t limit,
                                                          std::size_t max_bytes) const {

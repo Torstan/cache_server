@@ -27,6 +27,15 @@ struct SlotSnapshot {
   std::uint64_t published_seq = 0;
 };
 
+// Consistent view of how a follower positioned at `after_seq` can catch up on a
+// slot: either stream `records` (contiguous from after_seq + 1, all <=
+// published_seq) or install a snapshot because the retained log cannot resume.
+struct SlotBacklog {
+  std::uint64_t published_seq = 0;
+  bool need_snapshot = false;
+  std::vector<BinlogRecord> records;
+};
+
 class CacheEngine {
  public:
   CacheEngine();
@@ -218,6 +227,11 @@ class CacheEngine {
 
   SlotSnapshot SnapshotSlot(std::size_t slot_id) const;
   std::uint64_t SlotPublishedSeq(std::size_t slot_id) const;
+  // Reads the published seq, resumability and up to `limit` records (bounded by
+  // `max_bytes`, always at least one record) under a single slot lock. Caught-up
+  // followers and slots without retained logs are answered lock-free.
+  SlotBacklog ReadSlotBacklog(std::size_t slot_id, std::uint64_t after_seq, std::size_t limit,
+                              std::size_t max_bytes) const;
   std::vector<BinlogRecord> CopySlotLogsAfter(
       std::size_t slot_id, std::uint64_t seq, std::size_t limit,
       std::size_t max_bytes = std::numeric_limits<std::size_t>::max()) const;
