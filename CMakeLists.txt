@@ -335,6 +335,12 @@ if(TARGET cache_server AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/replication
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/replication_fault_test.py"
                    "$<TARGET_FILE:cache_server>")
 endif()
+if(TARGET cache_server AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/replication_adversarial_test.py")
+  add_test(NAME replication_adversarial_test
+           COMMAND python3 -B
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/replication_adversarial_test.py"
+                   "$<TARGET_FILE:cache_server>")
+endif()
 if(_cache_is_base_build)
   add_test(NAME compare_cache_servers_test
            COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/compare_cache_servers_test.py")
@@ -344,7 +350,7 @@ if(CACHE_SERVER_SANITIZER STREQUAL "asan" OR CACHE_SERVER_SANITIZER STREQUAL "as
   # Pure C++ unit tests do not perform libco assembly stack switches and keep UAR detection enabled.
   set_tests_properties(cache_tests PROPERTIES
     ENVIRONMENT "ASAN_OPTIONS=halt_on_error=1:abort_on_error=0:detect_stack_use_after_return=1")
-  foreach(libco_test server_lifecycle_test redis_unit_tests server_io_test replication_integration replication_fault_test)
+  foreach(libco_test server_lifecycle_test redis_unit_tests server_io_test replication_integration replication_fault_test replication_adversarial_test)
     if(TEST ${libco_test})
       set_tests_properties(${libco_test} PROPERTIES
         ENVIRONMENT "ASAN_OPTIONS=halt_on_error=1:abort_on_error=0:detect_stack_use_after_return=0")

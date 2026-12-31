@@ -13,7 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <condition_variable>
+#include <chrono>
 #include <deque>
 #include <exception>
 #if defined(__APPLE__)
@@ -65,7 +65,9 @@ constexpr std::size_t kReadChunkBytes = std::size_t{32} * 1024;
 constexpr std::size_t kMaxFastGetBatch = 64;
 constexpr int kWritePollMaxTimeouts = 30;
 constexpr int kReplWritePollTimeoutMs = 200;
-constexpr int kReplWritePollMaxTimeouts = kWritePollMaxTimeouts * (1000 / kReplWritePollTimeoutMs);
+constexpr std::size_t kMaxActiveReplStreams = 32;
+constexpr std::size_t kReplWriteSliceBytes = std::size_t{256} * 1024;
+constexpr auto kReplWriteStallTimeout = std::chrono::seconds(10);
 
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
 constexpr std::size_t kWorkerCoroutineStackBytes = std::size_t{256} * 1024;
@@ -161,34 +163,9 @@ bool WriteAllWith(int fd, std::string_view bytes, WaitWritableFn&& wait_writable
   return true;
 }
 
-bool WriteAllBlockingPoll(int fd, std::string_view bytes, const std::atomic<bool>* stop = nullptr) {
-  return WriteAllWith(
-      fd, bytes,
-      [fd, stop](short* fatal_revents) {
-        if (stop != nullptr && stop->load(std::memory_order_acquire)) {
-          *fatal_revents = POLLERR;
-          return 1;
-        }
-        pollfd pfd{};
-        pfd.fd = fd;
-        pfd.events = POLLOUT;
-        const int prc = ::poll(&pfd, 1, kReplWritePollTimeoutMs);
-        if (stop != nullptr && stop->load(std::memory_order_acquire)) {
-          *fatal_revents = POLLERR;
-          return 1;
-        }
-        if (prc > 0) {
-          *fatal_revents =
-              static_cast<short>(static_cast<unsigned short>(pfd.revents) &
-                                 static_cast<unsigned short>(POLLERR | POLLHUP | POLLNVAL));
-        }
-        return prc;
-      },
-      kReplWritePollMaxTimeouts);
-}
-
-// Dedicated off-worker replication handler so MasterReplicator::Poll() and
-// multi-megabyte snapshot encoding/transmission never stall business workers.
+// Dedicated off-worker multiplexed replication handler so MasterReplicator::Poll()
+// and multi-megabyte snapshot transmission never stall business workers, and a
+// stalled slow replica never head-of-line blocks healthy replicas.
 class ReplicationWorker {
  public:
   explicit ReplicationWorker(repl::MasterReplicator* master_replicator)
@@ -198,7 +175,10 @@ class ReplicationWorker {
   ReplicationWorker(const ReplicationWorker&) = delete;
   ReplicationWorker& operator=(const ReplicationWorker&) = delete;
 
+  bool Valid() const { return notifier_.valid(); }
+
   void Start() {
+    if (!notifier_.valid()) return;
     thread_ = std::thread([this]() { Run(); });
   }
 
@@ -214,14 +194,14 @@ class ReplicationWorker {
     for (const Request& req : drained) {
       if (req.fd >= 0) ::close(req.fd);
     }
-    cv_.notify_one();
+    if (notifier_.valid()) (void)notifier_.notify();
     if (thread_.joinable()) thread_.join();
   }
 
   void Enqueue(int fd, repl::Frame hello, std::string pending_out) {
     {
       common::MutexLock lock(mutex_);
-      if (stopping_ || queue_.size() >= kPendingReplLimit) {
+      if (stopping_ || !notifier_.valid() || queue_.size() >= kPendingReplLimit) {
         ::close(fd);
         return;
       }
@@ -232,7 +212,7 @@ class ReplicationWorker {
         throw;
       }
     }
-    cv_.notify_one();
+    (void)notifier_.notify();
   }
 
  private:
@@ -242,37 +222,166 @@ class ReplicationWorker {
     std::string pending_out;
   };
 
-  void Run() {
-    for (;;) {
-      Request req;
-      {
-        common::UniqueMutexLock lock(mutex_);
-        lock.wait(
-            cv_, [this]() CACHE_NO_THREAD_SAFETY_ANALYSIS { return stopping_ || !queue_.empty(); });
-        if (stopping_ && queue_.empty()) return;
-        req = std::move(queue_.front());
-        queue_.pop_front();
-      }
-      try {
-        if (master_replicator_ != nullptr && !stop_flag_.load(std::memory_order_acquire)) {
-          auto frames = master_replicator_->Poll(req.hello, 4096);
-          bool ok =
-              req.pending_out.empty() || WriteAllBlockingPoll(req.fd, req.pending_out, &stop_flag_);
-          for (const repl::Frame& outbound : frames) {
-            if (!ok) break;
-            ok = WriteAllBlockingPoll(req.fd, repl::EncodeFrame(outbound), &stop_flag_);
-          }
+  struct ActiveStream {
+    int fd = -1;
+    std::vector<repl::Frame> frames;
+    std::size_t frame_idx = 0;
+    std::string cur_buf;
+    std::size_t cur_off = 0;
+    std::chrono::steady_clock::time_point last_progress_at{};
+  };
+
+  enum class FlushStatus : std::uint8_t { kPending, kDone, kError };
+
+  // Write up to kReplWriteSliceBytes non-blockingly so multiple replicas interleave fairly.
+  static FlushStatus FlushStream(ActiveStream* stream,
+                                 std::chrono::steady_clock::time_point now) noexcept {
+    std::size_t slice_written = 0;
+    while (slice_written < kReplWriteSliceBytes) {
+      while (stream->cur_off >= stream->cur_buf.size()) {
+        if (stream->frame_idx >= stream->frames.size()) return FlushStatus::kDone;
+        try {
+          stream->cur_buf = repl::EncodeFrame(stream->frames[stream->frame_idx]);
+          stream->frames[stream->frame_idx] = {};
+          ++stream->frame_idx;
+          stream->cur_off = 0;
+        } catch (const std::exception& ex) {
+          fprintf(stderr, "replication frame encode failed: %s\n", ex.what());
+          return FlushStatus::kError;
         }
-      } catch (const std::exception& ex) {
-        fprintf(stderr, "replication worker request failed: %s\n", ex.what());
       }
-      ::close(req.fd);
+      const std::size_t remain = stream->cur_buf.size() - stream->cur_off;
+      const std::size_t chunk = std::min(remain, kReplWriteSliceBytes - slice_written);
+      const ssize_t ret = RawWrite(stream->fd, stream->cur_buf.data() + stream->cur_off, chunk);
+      if (ret > 0) {
+        const auto n = static_cast<std::size_t>(ret);
+        stream->cur_off += n;
+        slice_written += n;
+        stream->last_progress_at = now;
+        continue;
+      }
+      if (ret < 0 && errno == EINTR) continue;
+      if (ret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return FlushStatus::kPending;
+      return FlushStatus::kError;
+    }
+    if (stream->cur_off >= stream->cur_buf.size() && stream->frame_idx >= stream->frames.size()) {
+      return FlushStatus::kDone;
+    }
+    return FlushStatus::kPending;
+  }
+
+  void CloseAndRemoveStream(std::vector<ActiveStream>* active, std::size_t idx) noexcept {
+    if ((*active)[idx].fd >= 0) ::close((*active)[idx].fd);
+    if (idx + 1 < active->size()) {
+      (*active)[idx] = std::move(active->back());
+    }
+    active->pop_back();
+  }
+
+  void Run() {
+    std::vector<ActiveStream> active;
+    active.reserve(kMaxActiveReplStreams);
+    std::vector<pollfd> pollfds;
+    pollfds.reserve(kMaxActiveReplStreams + 1);
+    std::deque<Request> batch;
+
+    for (;;) {
+      // Drain notifier before inspecting queue_ so no Enqueue/Stop notification is lost.
+      (void)notifier_.drain();
+
+      bool should_stop = false;
+      {
+        common::MutexLock lock(mutex_);
+        should_stop = stopping_;
+        while (!should_stop && !queue_.empty() &&
+               active.size() + batch.size() < kMaxActiveReplStreams) {
+          batch.push_back(std::move(queue_.front()));
+          queue_.pop_front();
+        }
+      }
+      if (should_stop || stop_flag_.load(std::memory_order_acquire)) break;
+
+      const auto now = std::chrono::steady_clock::now();
+      while (!batch.empty()) {
+        Request req = std::move(batch.front());
+        batch.pop_front();
+        if (master_replicator_ == nullptr || stop_flag_.load(std::memory_order_acquire)) {
+          ::close(req.fd);
+          continue;
+        }
+        try {
+          ActiveStream stream;
+          stream.fd = req.fd;
+          stream.frames = master_replicator_->Poll(req.hello, 4096);
+          stream.cur_buf = std::move(req.pending_out);
+          stream.last_progress_at = now;
+          if (FlushStream(&stream, now) == FlushStatus::kPending) {
+            active.push_back(std::move(stream));
+          } else {
+            ::close(stream.fd);
+          }
+        } catch (const std::exception& ex) {
+          fprintf(stderr, "replication worker request failed: %s\n", ex.what());
+          ::close(req.fd);
+        }
+      }
+
+      if (active.empty()) {
+        bool idle = false;
+        {
+          common::MutexLock lock(mutex_);
+          if (stopping_) break;
+          idle = queue_.empty();
+        }
+        if (!idle) continue;
+        pollfd notify_pfd{notifier_.readFd(), POLLIN, 0};
+        const int prc = ::poll(&notify_pfd, 1, -1);
+        if (prc < 0 && errno != EINTR) break;
+        continue;
+      }
+
+      pollfds.clear();
+      pollfds.push_back(pollfd{notifier_.readFd(), POLLIN, 0});
+      for (const ActiveStream& stream : active) {
+        pollfds.push_back(pollfd{stream.fd, POLLOUT, 0});
+      }
+
+      const int prc =
+          ::poll(pollfds.data(), static_cast<nfds_t>(pollfds.size()), kReplWritePollTimeoutMs);
+      if (prc < 0 && errno == EINTR) continue;
+      if (prc < 0 || stop_flag_.load(std::memory_order_acquire)) break;
+
+      const auto after_poll = std::chrono::steady_clock::now();
+      for (std::size_t i = active.size(); i > 0; --i) {
+        const std::size_t idx = i - 1;
+        const unsigned short revents = static_cast<unsigned short>(pollfds[idx + 1].revents);
+        const bool fatal =
+            (revents & static_cast<unsigned short>(POLLERR | POLLHUP | POLLNVAL)) != 0;
+        if (fatal) {
+          CloseAndRemoveStream(&active, idx);
+          continue;
+        }
+        if ((revents & static_cast<unsigned short>(POLLOUT)) != 0) {
+          if (FlushStream(&active[idx], after_poll) != FlushStatus::kPending) {
+            CloseAndRemoveStream(&active, idx);
+          }
+        } else if (after_poll - active[idx].last_progress_at >= kReplWriteStallTimeout) {
+          CloseAndRemoveStream(&active, idx);
+        }
+      }
+    }
+
+    for (const Request& req : batch) {
+      if (req.fd >= 0) ::close(req.fd);
+    }
+    for (const ActiveStream& stream : active) {
+      if (stream.fd >= 0) ::close(stream.fd);
     }
   }
 
   repl::MasterReplicator* master_replicator_;
+  conn_util::FdNotifier notifier_;
   common::Mutex mutex_;
-  std::condition_variable cv_;
   std::deque<Request> queue_ CACHE_GUARDED_BY(mutex_);
   bool stopping_ CACHE_GUARDED_BY(mutex_) = false;
   std::atomic<bool> stop_flag_{false};
@@ -809,6 +918,12 @@ int Server::Run() {
   std::unique_ptr<ReplicationWorker> repl_worker;
   if (config_.role == ServerRole::kMaster && master_replicator_ != nullptr) {
     repl_worker = std::make_unique<ReplicationWorker>(master_replicator_);
+    if (!repl_worker->Valid()) {
+      fprintf(stderr, "failed to initialize replication worker notifier\n");
+      bound_port_.store(0, std::memory_order_release);
+      ::close(listen_fd);
+      return 1;
+    }
   }
 
   std::vector<std::unique_ptr<Worker>> workers;

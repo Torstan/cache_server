@@ -101,7 +101,7 @@ make test
 
 `make test` 通过 [`scripts/run_test_gate.py`](scripts/run_test_gate.py) 按**快失败分层并发**强制执行以下全部提交前检查（先跑阶段 1 `test-fast`，通过后并发执行阶段 2 全部本机与 Linux 轨道；任一阶段失败即中止其余任务并输出根因日志，不静默跳过；可传 `TEST_SERIAL=1` 退回串行模式）：
 
-1. **`make test-fast`**（阶段 1 快失败门禁）：以严格编译器告警（`-Werror`，Clang 额外启用 `-Wthread-safety`、`-Wdangling`、`-Wdangling-gsl`、`-Wshorten-64-to-32` 及 `repl_frame.cpp`·`binlog.cpp`·`parse_utils.cpp`·`glob_match.cpp` `-Wunsafe-buffer-usage`，隔离 `thirdparty/`）与默认生产加固（`CACHE_SERVER_HARDEN=ON`）构建项目并生成 `build/compile_commands.json`，通过并发 CTest（`ctest -j`）运行全部 15 项用例（C++ 单测、`server_lifecycle_test`、Lint 自测、Redis 兼容用例、网络 I/O 与多 Worker/慢客户端回压用例、复制集成用例、黑盒复制故障与 `--binlog-budget=0` 快照同步用例、数据比对工具单测及已注册 libco 用例），随后运行 `scripts/lint.sh all build`（`.clang-format` 与带精确传递头文件内容哈希增量缓存的 `.clang-tidy`，含 `tests/formal/fuzz_public_contracts.cpp`；可传 `LINT_NO_CACHE=1` 强制全量重扫）。
+1. **`make test-fast`**（阶段 1 快失败门禁）：以严格编译器告警（`-Werror`，Clang 额外启用 `-Wthread-safety`、`-Wdangling`、`-Wdangling-gsl`、`-Wshorten-64-to-32` 及 `repl_frame.cpp`·`binlog.cpp`·`parse_utils.cpp`·`glob_match.cpp` `-Wunsafe-buffer-usage`，隔离 `thirdparty/`）与默认生产加固（`CACHE_SERVER_HARDEN=ON`）构建项目并生成 `build/compile_commands.json`，通过并发 CTest（`ctest -j`）运行全部 16 项用例（C++ 单测、`server_lifecycle_test`、Lint 自测、Redis 兼容用例、网络 I/O 与多 Worker/慢客户端回压用例、复制集成用例、黑盒复制故障与 `--binlog-budget=0` 快照同步用例、对抗式黑盒复制故障用例、数据比对工具单测及已注册 libco 用例），随后运行 `scripts/lint.sh all build`（`.clang-format` 与带精确传递头文件内容哈希增量缓存的 `.clang-tidy`，含 `tests/formal/fuzz_public_contracts.cpp`；可传 `LINT_NO_CACHE=1` 强制全量重扫）。
 2. **`make test-debug-stl`**：Debug STL 模式（`build-debug-stl`，libc++ DEBUG / libstdc++ `_GLIBCXX_DEBUG`）运行 `cache_tests`。
 3. **`make test-trap`**：`Release` + `CACHE_SERVER_HARDEN=ON` + `CACHE_SERVER_TRAP_UB=ON`（`build-trap`）并发运行全量二进制 CTest（与构建无关的脚本自测仅在 `test-fast` 执行）。
 4. **`make spec-proof`**：单文件 Lean 4 校验 `CACHE.REPL` 复制协议不变量（`0 sorry`）。
@@ -123,7 +123,7 @@ make install-hooks
 开发编码期需要快速自测时，可运行轻量入口或单独格式化/静态检查（不替代提交前的 `make test`）：
 
 ```sh
-make test-fast  # 仅 Release Hardened 15 项 CTest + lint（数秒级）
+make test-fast  # 仅 Release Hardened 16 项 CTest + lint（数秒级）
 make format
 make lint
 ```

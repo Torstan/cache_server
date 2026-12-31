@@ -38,6 +38,8 @@ bool SlaveReplicator::EnqueueFrame(const Frame& frame) {
   if (frame.subcmd == Subcmd::kDone) {
     for (const auto& item : frame.slot_positions) {
       if (item.first >= slots_.size()) return false;
+    }
+    for (const auto& item : frame.slot_positions) {
       auto& state = slots_[item.first];
       if (!state.need_snapshot) {
         state.state =

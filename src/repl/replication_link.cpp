@@ -5,7 +5,10 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
+#include <chrono>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -25,6 +28,31 @@ struct ScopedFd {
     if (fd >= 0) close(fd);
   }
 };
+
+constexpr int kIoStepTimeoutMs = 5000;
+constexpr auto kSendHelloTimeout = std::chrono::seconds(10);
+constexpr auto kFrameProgressTimeout = std::chrono::seconds(10);
+
+bool WaitSocketReady(int fd, short events, std::chrono::steady_clock::time_point deadline,
+                     bool fail_on_hup) {
+  for (;;) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) return false;
+    const auto remaining_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+    if (remaining_ms <= 0) return false;
+    const int wait_ms = static_cast<int>(std::min<std::int64_t>(kIoStepTimeoutMs, remaining_ms));
+    pollfd pfd{fd, events, 0};
+    const int prc = poll(&pfd, 1, wait_ms);
+    if (prc < 0 && errno == EINTR) continue;
+    if (prc <= 0) return false;
+    const unsigned short fatal_mask =
+        fail_on_hup ? static_cast<unsigned short>(POLLERR | POLLHUP | POLLNVAL)
+                    : static_cast<unsigned short>(POLLERR | POLLNVAL);
+    if ((static_cast<unsigned short>(pfd.revents) & fatal_mask) != 0) return false;
+    return true;
+  }
+}
 
 }  // namespace
 
@@ -65,7 +93,9 @@ bool PollReplicaOnce(const std::string& master_host, std::uint16_t master_port,
   timeval timeout{5, 0};
   setsockopt(sock.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
   setsockopt(sock.fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+  const auto hello_deadline = std::chrono::steady_clock::now() + kSendHelloTimeout;
   for (std::size_t sent = 0; sent < hello.size();) {
+    if (!WaitSocketReady(sock.fd, POLLOUT, hello_deadline, true)) return false;
     const ssize_t n = write(sock.fd, hello.data() + sent, hello.size() - sent);
     if (n < 0 && errno == EINTR) continue;
     if (n <= 0) return false;
@@ -77,7 +107,9 @@ bool PollReplicaOnce(const std::string& master_host, std::uint16_t master_port,
   CACHE_UNINITIALIZED char buffer[64 * 1024];
   std::vector<std::string_view> args;
   bool started = false;
+  auto frame_deadline = std::chrono::steady_clock::now() + kFrameProgressTimeout;
   for (;;) {
+    if (!WaitSocketReady(sock.fd, POLLIN, frame_deadline, false)) return false;
     const ssize_t n = read(sock.fd, buffer, sizeof(buffer));
     if (n < 0 && errno == EINTR) continue;
     if (n <= 0) return false;
@@ -94,6 +126,7 @@ bool PollReplicaOnce(const std::string& master_host, std::uint16_t master_port,
       const bool done = frame->subcmd == Subcmd::kDone;
       if (!slave->EnqueueFrame(*frame)) return false;
       if (done) return true;
+      frame_deadline = std::chrono::steady_clock::now() + kFrameProgressTimeout;
     }
     if (codec.HasProtocolError()) return false;
     codec.Compact();
