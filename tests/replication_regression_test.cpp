@@ -1,3 +1,4 @@
+#include <limits>
 #include <set>
 
 #include "cache/cache_engine.h"
@@ -53,6 +54,38 @@ CACHE_TEST(SpopLogsTheMembersActuallyRemoved) {
   test::Require(logs.size() == 1, "one committed removal");
   test::Require(logs[0].args == std::vector<std::string>{"SREM", "s", removed.text},
                 "replication removes the selected member without another random choice");
+}
+
+CACHE_TEST(ReplicaRejectsNonDeterministicSpopLogFrame) {
+  for (std::string_view spop_cmd : {"SPOP", "spop"}) {
+    cache::CacheEngine target;
+    repl::SlaveReplicator replica(&target);
+    const auto slot = common::SlotForKey("s");
+    test::Require(replica.EnqueueFrame(repl::Frame::Begin("sess", true)), "begin session");
+
+    cache::BinlogRecord sadd;
+    sadd.seq = 1;
+    sadd.written_at_us = 1'000'000;
+    sadd.args = {"SADD", "s", "a", "b", "c"};
+    test::Require(replica.EnqueueFrame(repl::Frame::Log("sess", slot, sadd)), "apply SADD log");
+    test::Require(replica.EnqueueFrame(repl::Frame::Done("sess", {{slot, 1}})), "slot online");
+
+    cache::BinlogRecord spop;
+    spop.seq = 2;
+    spop.written_at_us = 1'000'001;
+    spop.args = {std::string(spop_cmd), "s"};
+    test::Require(!replica.EnqueueFrame(repl::Frame::Log("sess", slot, spop)),
+                  "replica must reject non-deterministic SPOP log frames");
+
+    test::Require(ReadReplica(replica, {"SCARD", "s"}).type == test::ResponseType::kError,
+                  "rejected slot drops offline and refuses reads until resnapshot");
+    const auto positions = replica.Positions();
+    test::Require(positions[slot].second == std::numeric_limits<std::uint64_t>::max(),
+                  "rejected slot requests a snapshot");
+    const auto obj = test::GetObject(target, "s", 1'000'002);
+    test::Require(obj && obj->Set() && obj->Set()->Size() == 3,
+                  "rejected SPOP leaves replica set state untouched");
+  }
 }
 
 CACHE_TEST(HdelLastFieldCommitsOnce) {

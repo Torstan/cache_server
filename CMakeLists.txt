@@ -241,7 +241,6 @@ target_include_directories(cache_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 target_include_directories(cache_core SYSTEM PUBLIC
-  ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/cpp_util/redis/include
   ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/cpp_util/immutable_container/include
   ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/libco
 )
@@ -268,6 +267,9 @@ list(FILTER CACHE_TEST_SRCS EXCLUDE REGEX ".*/server_lifecycle_test\\.cpp$")
 add_executable(cache_tests tests/test_harness.cpp ${CACHE_TEST_SRCS})
 target_link_libraries(cache_tests PRIVATE cache_core cache_warnings cache_hardening)
 target_include_directories(cache_tests PRIVATE tests)
+target_include_directories(cache_tests SYSTEM PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/cpp_util/redis/include
+)
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/server_lifecycle_test.cpp")
   add_executable(server_lifecycle_test tests/server_lifecycle_test.cpp)
@@ -284,6 +286,9 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/formal/repl_expire_chaos_test.cpp")
     tests/formal/repl_expire_chaos_test.cpp)
   target_link_libraries(repl_expire_chaos_test PRIVATE cache_core cache_warnings cache_hardening)
   target_include_directories(repl_expire_chaos_test PRIVATE tests)
+  target_include_directories(repl_expire_chaos_test SYSTEM PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/cpp_util/redis/include
+  )
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/formal/fuzz_public_contracts.cpp")
@@ -292,6 +297,9 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/formal/fuzz_public_contracts.cpp")
   add_library(fuzz_public_contracts_obj OBJECT tests/formal/fuzz_public_contracts.cpp)
   target_link_libraries(fuzz_public_contracts_obj PRIVATE cache_core cache_warnings cache_hardening)
   target_include_directories(fuzz_public_contracts_obj PRIVATE tests)
+  target_include_directories(fuzz_public_contracts_obj SYSTEM PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/cpp_util/redis/include
+  )
 endif()
 
 enable_testing()

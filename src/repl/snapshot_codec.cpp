@@ -122,9 +122,8 @@ std::optional<cache::ObjectMap> DecodeSnapshotPayload(std::string_view payload) 
   const std::size_t max_elems = std::max<std::size_t>(kMaxSnapshotElements, payload.size() / 6);
   const auto parsed = protocol::UnpackBulkArray(
       payload, &elems,
-      redis::RespLimits{
-          .max_bulk_bytes = payload.size(), .max_array_elements = max_elems, .max_depth = 1});
-  if (parsed.status != redis::RespStatus::kOk || parsed.consumed != payload.size() ||
+      protocol::ParseLimits{.max_bulk_bytes = payload.size(), .max_array_elements = max_elems});
+  if (parsed.status != protocol::ParseStatus::kOk || parsed.consumed != payload.size() ||
       elems.size() < 2 || elems[0] != kMagic) {
     return std::nullopt;
   }

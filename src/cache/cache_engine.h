@@ -224,6 +224,7 @@ class CacheEngine {
   bool Del(std::string_view key, std::uint64_t now_us);
   bool Expire(std::string_view key, std::int64_t seconds, std::uint64_t now_us);
   std::size_t DeleteExpiredInSlot(std::size_t slot_id, std::size_t max_keys, std::uint64_t now_us);
+  std::size_t SweepExpiredSlots(std::size_t max_slots, std::uint64_t now_us);
 
   SlotSnapshot SnapshotSlot(std::size_t slot_id) const;
   std::uint64_t SlotPublishedSeq(std::size_t slot_id) const;
@@ -313,6 +314,7 @@ class CacheEngine {
   // pointer table, then ebr_ drains retired roots.
   mutable EbrDomain ebr_;
   std::atomic<bool> any_expiring_keys_{false};
+  std::atomic<std::size_t> expire_sweep_cursor_{0};
   std::unique_ptr<std::atomic<const SlotRoot*>[]> hot_roots_;
   std::unique_ptr<ColdSlot[]> slots_;
 };

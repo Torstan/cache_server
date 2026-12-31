@@ -74,8 +74,10 @@ bool SlaveReplicator::ApplyLog(std::size_t slot, const cache::BinlogRecord& reco
 
 bool SlaveReplicator::ApplyRecord(const cache::BinlogRecord& record, std::uint64_t now,
                                   std::size_t slot) {
+  // Primary logs SPOP deterministically as SREM or DEL; reject raw SPOP on replay.
   if (!engine_ || record.args.size() < 2 || common::SlotForKey(record.args[1]) != slot ||
-      !dispatcher_.IsWriteCommand(record.args[0]))
+      !dispatcher_.IsWriteCommand(record.args[0]) ||
+      common::EqualsIgnoreCaseAscii(record.args[0], "SPOP"))
     return false;
   // The primary emits one DEL per key; replay must never write another slot.
   if (common::EqualsIgnoreCaseAscii(record.args[0], "DEL")) {

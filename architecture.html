@@ -746,7 +746,7 @@
               <a href="#expiry" class="ov-item" data-paths="bg" aria-label="跳转到主从后台维护节奏与过期清理详图">
                 <rect class="node-side" x="724" y="404" width="372" height="94"/>
                 <text class="title" x="744" y="432">后台维护循环 (<tspan class="technical">BackgroundLoop</tspan>)</text>
-                <text class="copy" x="744" y="455">主: 2 ms EBR 回收 · 10 ms ExpireSweeper · 1 s Maintain</text>
+                <text class="copy" x="744" y="455">主: 2 ms EBR 回收 · 10 ms 过期清理 · 1 s Maintain</text>
                 <text class="copy" x="744" y="478">从: 1 s PollReplicaOnce + TryReclaim (推进至多 3 纪元)</text>
               </a>
             </g>
@@ -784,7 +784,7 @@
               <td>慢副本或断连不阻塞主业务线程与其他健康副本（<code>256 KiB</code> 分片 + <code>10 s</code> 无进展剔除）；副本停摆期间，已 <code>kOnline</code> 槽可能返回滞后值，未同步槽返回 <code>TRYAGAIN</code>；日志超 <code>--binlog-budget</code> 后主节点裁剪日志并要求滞后副本走快照。</td>
             </tr>
             <tr>
-              <td>后台过期清理<br><code>ExpireSweeper</code>（10 ms）</td>
+              <td>后台过期清理<br><code>SweepExpiredSlots</code>（10 ms）</td>
               <td>主请求<strong>不等待</strong>后台清理；无过期键时零锁跳过，仅在槽有到期候选时对候选键逐个持 <code>write_mutex</code> 复查删除并刷新 <code>min_deadline_us</code>。</td>
               <td>清理停摆<strong>不影响读取正确性</strong>（所有读路径按 <code>now_us &gt;= deadline_us</code> 实时过滤），但过期对象滞留内存且不产生后台 <code>DEL</code> 复制日志。</td>
             </tr>
@@ -1100,7 +1100,7 @@
             <li>
               <span class="step-num">SCAN</span>
               <strong>零锁提示轮转扫描</strong>
-              <small>主节点每 10 ms 触发 <code>ExpireSweeper::SweepOnce</code>：先查 <code>any_expiring_keys_</code>，再轮转 1,000 槽比对 <code>min_deadline_us</code>；无到期候选零锁跳过，命中后在 <code>EbrGuard</code> 下收集最多 64 个候选键。</small>
+              <small>主节点每 10 ms 触发 <code>CacheEngine::SweepExpiredSlots</code>：先查 <code>any_expiring_keys_</code>，再轮转 1,000 槽比对 <code>min_deadline_us</code>；无到期候选零锁跳过，命中后在 <code>EbrGuard</code> 下收集最多 64 个候选键。</small>
             </li>
             <li class="active">
               <span class="step-num">COMMIT</span>
@@ -1133,7 +1133,7 @@
             <tr>
               <td><span class="badge primary">Master</span></td>
               <td>每 <code>10 ms</code>（每 5 ticks）</td>
-              <td><code>ExpireSweeper::SweepOnce()</code></td>
+              <td><code>CacheEngine::SweepExpiredSlots()</code></td>
               <td>仅 <code>HasAnyExpiringKeys()</code> 为真时运行；每轮扫描 1,000 槽、单槽至多删 64 个过期键。</td>
             </tr>
             <tr>
@@ -1155,7 +1155,6 @@
       <p class="refs">
         <a href="src/main.cpp">src/main.cpp</a>
         <a href="src/common/time.h">src/common/time.h</a>
-        <a href="src/expire/expire_sweeper.cpp">src/expire/expire_sweeper.cpp</a>
         <a href="src/cache/cache_engine.cpp">src/cache/cache_engine.cpp</a>
         <a href="src/command/key_cmd.cpp">src/command/key_cmd.cpp</a>
         <a href="tests/expire_test.cpp">tests/expire_test.cpp</a>

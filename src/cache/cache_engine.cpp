@@ -171,6 +171,19 @@ std::size_t CacheEngine::DeleteExpiredInSlot(std::size_t slot_id, std::size_t ma
   return deleted;
 }
 
+std::size_t CacheEngine::SweepExpiredSlots(std::size_t max_slots, std::uint64_t now_us) {
+  constexpr std::size_t kMaxExpiredKeysPerSlot = 64;
+  if (max_slots == 0 || !HasAnyExpiringKeys()) return 0;
+
+  const std::size_t start = expire_sweep_cursor_.fetch_add(max_slots, std::memory_order_relaxed);
+  std::size_t deleted = 0;
+  for (std::size_t i = 0; i < max_slots; ++i) {
+    const std::size_t slot_id = (start + i) % common::kSlotCount;
+    deleted += DeleteExpiredInSlot(slot_id, kMaxExpiredKeysPerSlot, now_us);
+  }
+  return deleted;
+}
+
 SlotSnapshot CacheEngine::SnapshotSlot(std::size_t slot_id) const {
   CheckSlotId(slot_id);
   EbrGuard guard(ebr_);

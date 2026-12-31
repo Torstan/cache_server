@@ -4,6 +4,7 @@
 #include <cstring>
 #include <limits>
 
+#include "redis/resp.h"
 #include "test_harness.h"
 
 using protocol::RespCodec;

@@ -17,7 +17,6 @@
 #include "common/parse_utils.h"
 #include "common/time.h"
 #include "conn_util/endpoint.h"
-#include "expire/expire_sweeper.h"
 #include "net/server.h"
 #include "repl/master_replicator.h"
 #include "repl/replication_link.h"
@@ -122,22 +121,33 @@ int main(int argc, char** argv) {
     } else if (StripPrefix(arg, "--master=", &rest)) {
       std::string value(rest);
       conn_util::Endpoint endpoint;
-      if (conn_util::Endpoint::parse(value, &endpoint)) {
-        master_host = endpoint.host();
-        master_port = endpoint.port();
+      sockaddr_in addr{};
+      if (!conn_util::Endpoint::parse(value, &endpoint) || !endpoint.toSockAddr(&addr)) {
+        std::fprintf(stderr, "invalid --master '%s': expected <ipv4>:<port>\n", value.c_str());
+        return 2;
       }
+      master_host = endpoint.host();
+      master_port = endpoint.port();
     } else if (StripPrefix(arg, "--binlog-budget=", &rest)) {
-      std::int64_t bytes = 0;
-      if (!common::ParseInt64(rest, &bytes) || bytes < 0) return 2;
-      binlog_budget_bytes = static_cast<std::size_t>(bytes);
+      if (!ParseCliInt<std::size_t>(rest, 0, &binlog_budget_bytes)) {
+        std::fprintf(stderr, "invalid --binlog-budget in '%s': expected integer >= 0\n", argv[i]);
+        return 2;
+      }
     } else if (StripPrefix(arg, "--replica-id=", &rest)) {
       replica_id = std::string(rest);
     } else if (arg == "--pin-cores") {
       config.pin_cores = true;
     } else if (StripPrefix(arg, "--busy-poll-us=", &rest)) {
-      std::int64_t us = 0;
-      if (!common::ParseInt64(rest, &us) || us < 0 || us > 10'000) return 2;
-      config.busy_poll_us = static_cast<int>(us);
+      int us = 0;
+      if (!ParseCliInt<int>(rest, 0, &us) || us > 10'000) {
+        std::fprintf(stderr, "invalid --busy-poll-us in '%s': expected integer in [0, 10000]\n",
+                     argv[i]);
+        return 2;
+      }
+      config.busy_poll_us = us;
+    } else {
+      std::fprintf(stderr, "unknown option '%s'\n", argv[i]);
+      return 2;
     }
   }
 
@@ -153,12 +163,11 @@ int main(int argc, char** argv) {
     master = std::make_unique<repl::MasterReplicator>(&engine);
     master->SetGlobalBinlogBudget(binlog_budget_bytes);
     background.Start([&engine, master_ptr = master.get()](BackgroundLoop* loop) {
-      expire::ExpireSweeper sweeper(&engine, 1000);
       unsigned ticks = 0;
       while (!loop->StopRequested()) {
         engine.ReclaimStep();
         if (ticks % 5 == 0 && engine.HasAnyExpiringKeys()) {
-          sweeper.SweepOnce(common::NowMicros());
+          engine.SweepExpiredSlots(1000, common::NowMicros());
         }
         if (++ticks == 500) {
           master_ptr->Maintain();

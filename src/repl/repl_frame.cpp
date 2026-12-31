@@ -193,10 +193,9 @@ std::optional<Frame> DecodeFrame(std::string_view wire) {
   std::vector<std::string_view> args;
   const auto parsed =
       protocol::UnpackBulkArray(wire, &args,
-                                redis::RespLimits{.max_bulk_bytes = wire.size(),
-                                                  .max_array_elements = kMaxReplWireElements,
-                                                  .max_depth = 1});
-  if (parsed.status != redis::RespStatus::kOk || parsed.consumed != wire.size()) {
+                                protocol::ParseLimits{.max_bulk_bytes = wire.size(),
+                                                      .max_array_elements = kMaxReplWireElements});
+  if (parsed.status != protocol::ParseStatus::kOk || parsed.consumed != wire.size()) {
     return std::nullopt;
   }
   return DecodeFrame(args);

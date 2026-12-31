@@ -223,6 +223,12 @@ def test_cli_rejects_invalid_positional_args(server_bin: pathlib.Path) -> None:
       ["6399", "1", "0"],
       ["6399", "1", "-8"],
       ["6399", "1", "999999999999999"],
+      ["6399", "1", "16", "--unknown-flag"],
+      ["6399", "1", "16", "--master=bad"],
+      ["6399", "1", "16", "--master=not-an-ip:6399"],
+      ["6399", "1", "16", "--binlog-budget=-1"],
+      ["6399", "1", "16", "--busy-poll-us=-1"],
+      ["6399", "1", "16", "--busy-poll-us=10001"],
   ]
   for args in invalid_invocations:
     res = subprocess.run(
@@ -233,6 +239,7 @@ def test_cli_rejects_invalid_positional_args(server_bin: pathlib.Path) -> None:
         check=False,
     )
     assert res.returncode == 2, f"expected rc=2 for args {args!r}, got {res.returncode}"
+    assert res.stderr, f"expected diagnostic on stderr for args {args!r}"
 
 
 def test_slow_client_backpressure_does_not_block_healthy_clients(port: int) -> None:

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <span>
 #include <string>
@@ -7,12 +9,18 @@
 #include <vector>
 
 #include "common/safety_annotations.h"
-#include "redis/resp.h"
 
 namespace protocol {
 
+enum class ParseStatus : std::uint8_t { kOk, kNeedMore, kError };
+
+struct ParseLimits {
+  std::size_t max_bulk_bytes = std::size_t{64} * 1024 * 1024;
+  std::size_t max_array_elements = 1024;
+};
+
 struct BulkArrayResult {
-  redis::RespStatus status = redis::RespStatus::kError;
+  ParseStatus status = ParseStatus::kError;
   std::size_t consumed = 0;
   const char* error = "";
 };
@@ -28,7 +36,7 @@ struct FastCommand {
 // Unpacks one top-level RESP array of bulk strings into zero-copy views backed
 // by `input`.
 BulkArrayResult UnpackBulkArray(std::string_view input, std::vector<std::string_view>* out,
-                                redis::RespLimits limits);
+                                ParseLimits limits);
 
 class RespCodec {
  public:
@@ -74,7 +82,7 @@ class RespCodec {
   std::size_t stream_size_ = 0;
   std::size_t stream_cap_ = 0;
   std::size_t read_offset_ = 0;
-  redis::RespLimits limits_;
+  ParseLimits limits_;
   std::size_t max_stream_bytes_;
   bool protocol_error_ = false;
   std::string protocol_error_text_;
