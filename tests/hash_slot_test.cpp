@@ -707,8 +707,7 @@ CACHE_TEST(CompactSlotRootHandlesLifecyclePromotionAndSeqPreservation) {
   };
 
   // Single string write stays compact.
-  slot.SetPlainString("k1", "value-larger-than-14-bytes", t0,
-                      cache::compact_slot::FingerprintForKey("k1"));
+  slot.SetPlainString("k1", "value-larger-than-14-bytes", t0);
   test::Require(slot.PublishedSeq() == 1, "first compact string write advances seq");
   require_string("k1", "value-larger-than-14-bytes", "first compact string write stores value");
   test::Require(fixture.root.load()->IsCompact(), "single-key string slot uses CompactSlotRoot");
@@ -729,9 +728,9 @@ CACHE_TEST(CompactSlotRootHandlesLifecyclePromotionAndSeqPreservation) {
   test::Require(!fixture.Get("k1", t0).has_value(), "deleted key is gone");
 
   // Oversized string (> 4096 B) promotes cleanly to TreeSlotRoot without losing prior keys.
-  slot.SetPlainString("small", "tiny", t0, cache::compact_slot::FingerprintForKey("small"));
+  slot.SetPlainString("small", "tiny", t0);
   const std::string huge(5000, 'H');
-  slot.SetPlainString("huge", huge, t0, cache::compact_slot::FingerprintForKey("huge"));
+  slot.SetPlainString("huge", huge, t0);
   test::Require(!fixture.root.load()->IsCompact(), "oversized value promotes to TreeSlotRoot");
   require_string("small", "tiny", "existing key preserved on promotion");
   require_string("huge", huge, "oversized value readable after promotion");

@@ -102,8 +102,7 @@ bool PollReplicaOnce(const std::string& master_host, std::uint16_t master_port,
     sent += static_cast<std::size_t>(n);
   }
 
-  constexpr std::size_t kMaxReplStreamBytes = std::size_t{256} * 1024 * 1024;
-  protocol::RespCodec codec(kMaxReplStreamBytes, kMaxReplStreamBytes, kMaxReplStreamBytes / 6);
+  protocol::RespCodec codec(kMaxReplStreamBytes, kMaxReplStreamBytes, kMaxReplWireElements);
   CACHE_UNINITIALIZED char buffer[64 * 1024];
   std::vector<std::string_view> args;
   bool started = false;

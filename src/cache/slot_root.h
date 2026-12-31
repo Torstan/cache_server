@@ -5,17 +5,46 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <new>
 #include <optional>
 #include <span>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "cache/redis_object.h"
 #include "common/hash.h"
 #include "common/safety_annotations.h"
 
 namespace cache {
+
+enum class StringLookupStatus : std::uint8_t { kFound, kNotFound, kWrongType };
+
+struct SlotObjectMeta {
+  bool exists = false;
+  RedisObjectType type = RedisObjectType::kString;
+  std::uint64_t deadline_us = 0;
+};
+
+struct SlotRoot;
+
+inline void DeleteSlotRoot(void* ptr) noexcept;
+
+struct SlotRootDeleter {
+  void operator()(const SlotRoot* ptr) const noexcept {
+    DeleteSlotRoot(const_cast<SlotRoot*>(ptr));
+  }
+};
+
+using UniqueSlotRoot = std::unique_ptr<const SlotRoot, SlotRootDeleter>;
+
+struct SlotMutationOutcome {
+  bool changed = false;
+  std::uint64_t deadline_us = 0;
+  UniqueSlotRoot next_root{};
+  std::optional<BinlogRecord> record = std::nullopt;
+};
 
 // Immutable slot root published atomically via a single pointer in CacheEngine's
 // L2-resident hot_roots_ array and reclaimed via EbrDomain after unpublishing.
@@ -28,6 +57,9 @@ namespace cache {
 //      reduces small-slot string writes to a single allocation.
 //   2. TreeSlotRoot (flags == 0): wraps an immutable ObjectMap for slots holding
 //      collections (HASH/SET/ZSET) or exceeding compact entry/byte ceilings.
+//
+// All dual-representation reads, immutable updates, and compact->tree promotions
+// are owned here so CacheEngine and HashSlot stay agnostic to root layout.
 struct alignas(8) SlotRoot {
   static constexpr std::uint16_t kFlagCompact = 0x0001U;
   static constexpr std::uint16_t kFlagHasDeadlines = 0x0002U;
@@ -39,6 +71,62 @@ struct alignas(8) SlotRoot {
 
   bool IsCompact() const noexcept { return (flags & kFlagCompact) != 0; }
   bool HasDeadlines() const noexcept { return (flags & kFlagHasDeadlines) != 0; }
+
+  static std::uint8_t Fingerprint(std::uint64_t hash) noexcept {
+    return static_cast<std::uint8_t>(hash >> 56U);
+  }
+  static std::uint8_t FingerprintForKey(std::string_view key) noexcept {
+    return Fingerprint(common::Fnva64(key));
+  }
+
+  template <typename Fn>
+  static StringLookupStatus VisitString(const SlotRoot* root, std::string_view key, std::uint8_t fp,
+                                        std::uint64_t now_us, Fn&& fn);
+
+  template <typename Getter, typename Fn>
+  static decltype(auto) VisitCollection(const SlotRoot* root, std::string_view key, std::uint8_t fp,
+                                        std::uint64_t now_us, Getter getter, Fn&& fn);
+
+  static SlotObjectMeta LookupMeta(const SlotRoot* root, std::string_view key, std::uint8_t fp,
+                                   std::uint64_t now_us) noexcept;
+
+  static bool IsLive(const SlotRoot* root, std::string_view key, std::uint8_t fp,
+                     std::uint64_t now_us) noexcept;
+
+  // Visits live (key, type) pairs in-place for compact roots, or returns the
+  // pinned ObjectMap so callers can release EbrGuard before traversing a tree root.
+  template <typename Visitor>
+  static std::optional<ObjectMap> TryVisitCompactOrPinMap(const SlotRoot* root,
+                                                          std::uint64_t now_us, Visitor&& visitor);
+
+  static std::uint64_t MinDeadline(const SlotRoot* root) noexcept;
+
+  static void CollectExpiredKeys(const SlotRoot* root, std::size_t max_keys, std::uint64_t now_us,
+                                 std::vector<PackedString>* out);
+
+  static ObjectMap ToObjectMap(const SlotRoot* root);
+
+  static UniqueSlotRoot UpsertPlainString(const SlotRoot* current, std::uint64_t next_seq,
+                                          std::string_view key, std::string_view value,
+                                          std::uint64_t deadline_us, std::uint8_t fp);
+
+  template <typename Mutator>
+  static SlotMutationOutcome TransformKey(const SlotRoot* current, std::uint64_t next_seq,
+                                          std::string_view key, std::uint64_t now_us,
+                                          Mutator&& mutator);
+
+  static UniqueSlotRoot EraseLive(const SlotRoot* current, std::uint64_t next_seq,
+                                  std::string_view key, std::uint64_t now_us);
+
+  static UniqueSlotRoot EraseExpired(const SlotRoot* current, std::uint64_t next_seq,
+                                     const PackedString& packed_key, std::uint64_t now_us);
+
+  static UniqueSlotRoot UpdateDeadline(const SlotRoot* current, std::string_view key,
+                                       std::uint64_t deadline_us);
+
+  static UniqueSlotRoot FromObjectMap(ObjectMap map, std::uint64_t seq);
+
+  static UniqueSlotRoot CloneWithSeq(const SlotRoot* current, std::uint64_t seq);
 };
 static_assert(sizeof(SlotRoot) == 16, "SlotRoot header must remain 16 bytes");
 
@@ -49,18 +137,11 @@ struct TreeSlotRoot final : SlotRoot {
       : SlotRoot{seq, 0, 0, 0}, map(std::move(next_map)) {}
 };
 
-namespace compact_slot {
+namespace compact_slot_detail {
 
 inline constexpr std::size_t kMaxEntries = 32;
 inline constexpr std::size_t kMaxBytes = 4096;
-
-inline std::uint8_t Fingerprint(std::uint64_t hash) noexcept {
-  return static_cast<std::uint8_t>(hash >> 56U);
-}
-
-inline std::uint8_t FingerprintForKey(std::string_view key) noexcept {
-  return Fingerprint(common::Fnva64(key));
-}
+inline constexpr std::size_t kNotFoundIdx = std::numeric_limits<std::size_t>::max();
 
 inline std::size_t DeadlinesOffset() noexcept { return sizeof(SlotRoot); }
 
@@ -102,8 +183,6 @@ struct EntryView {
   std::uint8_t fp = 0;
 };
 
-inline std::size_t Count(const SlotRoot* root) noexcept { return root->compact_count; }
-
 inline std::span<const std::uint64_t> Deadlines(const SlotRoot* root CACHE_LIFETIMEBOUND) noexcept {
   if (!root->HasDeadlines()) return {};
   return {Region<std::uint64_t>(root, DeadlinesOffset()), root->compact_count};
@@ -136,9 +215,6 @@ inline EntryView EntryAt(const SlotRoot* root CACHE_LIFETIMEBOUND, std::size_t i
                    .deadline_us = dl,
                    .fp = Fingerprints(root)[i]};
 }
-
-// Returns matching index or `kNotFoundIdx` if absent.
-inline constexpr std::size_t kNotFoundIdx = std::numeric_limits<std::size_t>::max();
 
 inline std::size_t FindIndex(const SlotRoot* root, std::string_view key, std::uint8_t fp) noexcept {
   const std::size_t n = root->compact_count;
@@ -220,8 +296,6 @@ inline SlotRoot* CloneWithSeq(const SlotRoot* src, std::uint64_t seq) {
                   src->HasDeadlines());
 }
 
-// Attempts to build a new CompactSlotRoot with (key -> value, deadline_us) upserted.
-// Returns nullptr if the resulting slot exceeds compact limits (caller promotes to TreeSlotRoot).
 inline SlotRoot* TryUpsert(const SlotRoot* current, std::uint64_t seq, std::string_view key,
                            std::string_view value, std::uint64_t deadline_us, std::uint8_t fp) {
   std::array<EntryView, kMaxEntries> entries;
@@ -272,20 +346,6 @@ inline SlotRoot* EraseAt(const SlotRoot* current, std::uint64_t seq, std::size_t
                   has_deadlines);
 }
 
-inline ObjectMap ToObjectMap(const SlotRoot* root) {
-  ObjectMap map;
-  if (root == nullptr) return map;
-  if (!root->IsCompact()) return static_cast<const TreeSlotRoot*>(root)->map;
-  const std::size_t n = root->compact_count;
-  for (std::size_t i = 0; i < n; ++i) {
-    const EntryView e = EntryAt(root, i);
-    RedisObject obj = RedisObject::MakeString(e.value);
-    if (e.deadline_us != 0) obj = std::move(obj).WithDeadline(e.deadline_us);
-    map = map.SetAs(e.key, std::move(obj));
-  }
-  return map;
-}
-
 inline SlotRoot* TryFromObjectMap(const ObjectMap& map, std::uint64_t seq) {
   const std::size_t n = map.Size();
   if (n > kMaxEntries) return nullptr;
@@ -306,7 +366,7 @@ inline SlotRoot* TryFromObjectMap(const ObjectMap& map, std::uint64_t seq) {
     if (dl != 0) has_deadlines = true;
     arena_bytes += kv.size() + vv.size();
     entries[count++] =
-        EntryView{.key = kv, .value = vv, .deadline_us = dl, .fp = FingerprintForKey(kv)};
+        EntryView{.key = kv, .value = vv, .deadline_us = dl, .fp = SlotRoot::FingerprintForKey(kv)};
     return arena_bytes <= kMaxBytes;
   });
   if (!all_strings) return nullptr;
@@ -314,7 +374,7 @@ inline SlotRoot* TryFromObjectMap(const ObjectMap& map, std::uint64_t seq) {
                   has_deadlines);
 }
 
-}  // namespace compact_slot
+}  // namespace compact_slot_detail
 
 inline void DeleteSlotRoot(void* ptr) noexcept {
   if (ptr == nullptr) return;
@@ -324,6 +384,296 @@ inline void DeleteSlotRoot(void* ptr) noexcept {
   } else {
     delete static_cast<const TreeSlotRoot*>(root);
   }
+}
+
+template <typename Fn>
+inline StringLookupStatus SlotRoot::VisitString(const SlotRoot* root, std::string_view key,
+                                                std::uint8_t fp, std::uint64_t now_us, Fn&& fn) {
+  if (root == nullptr) return StringLookupStatus::kNotFound;
+  if (root->IsCompact()) {
+    const std::size_t idx = compact_slot_detail::FindLiveIndex(root, key, fp, now_us);
+    if (idx == compact_slot_detail::kNotFoundIdx) return StringLookupStatus::kNotFound;
+    const auto offs = compact_slot_detail::Offsets(root);
+    const char* arena = compact_slot_detail::Arena(root);
+    const std::uint16_t v0 = offs[2 * idx + 1];
+    const std::uint16_t v1 = offs[2 * idx + 2];
+    fn(std::string_view(arena + v0, static_cast<std::size_t>(v1 - v0)));
+    return StringLookupStatus::kFound;
+  }
+  const auto* tree = static_cast<const TreeSlotRoot*>(root);
+  const RedisObject* found = tree->map.FindAs(key);
+  if (found == nullptr || found->IsExpired(now_us)) return StringLookupStatus::kNotFound;
+  const PackedString* str = found->StringValue();
+  if (str == nullptr) return StringLookupStatus::kWrongType;
+  fn(str->View());
+  return StringLookupStatus::kFound;
+}
+
+template <typename Getter, typename Fn>
+inline decltype(auto) SlotRoot::VisitCollection(const SlotRoot* root, std::string_view key,
+                                                std::uint8_t fp, std::uint64_t now_us,
+                                                Getter getter, Fn&& fn) {
+  using Ptr = decltype((std::declval<const RedisObject&>().*getter)());
+  if (root == nullptr) return fn(static_cast<Ptr>(nullptr), false);
+  if (root->IsCompact()) {
+    const std::size_t idx = compact_slot_detail::FindLiveIndex(root, key, fp, now_us);
+    // Compact slots only hold strings, so any live match is WRONGTYPE.
+    return fn(static_cast<Ptr>(nullptr), idx != compact_slot_detail::kNotFoundIdx);
+  }
+  const RedisObject* found = static_cast<const TreeSlotRoot*>(root)->map.FindAs(key);
+  if (found == nullptr || found->IsExpired(now_us)) {
+    return fn(static_cast<Ptr>(nullptr), false);
+  }
+  const auto* value = ((*found).*getter)();
+  if (value == nullptr) return fn(static_cast<Ptr>(nullptr), true);
+  return fn(value, false);
+}
+
+inline SlotObjectMeta SlotRoot::LookupMeta(const SlotRoot* root, std::string_view key,
+                                           std::uint8_t fp, std::uint64_t now_us) noexcept {
+  if (root == nullptr) return {};
+  if (root->IsCompact()) {
+    const std::size_t idx = compact_slot_detail::FindLiveIndex(root, key, fp, now_us);
+    if (idx == compact_slot_detail::kNotFoundIdx) return {};
+    const std::uint64_t dl = root->HasDeadlines() ? compact_slot_detail::Deadlines(root)[idx] : 0;
+    return SlotObjectMeta{true, RedisObjectType::kString, dl};
+  }
+  const RedisObject* found = static_cast<const TreeSlotRoot*>(root)->map.FindAs(key);
+  if (found == nullptr || found->IsExpired(now_us)) return {};
+  return SlotObjectMeta{true, found->Type(), found->DeadlineUs()};
+}
+
+inline bool SlotRoot::IsLive(const SlotRoot* root, std::string_view key, std::uint8_t fp,
+                             std::uint64_t now_us) noexcept {
+  if (root == nullptr) return false;
+  if (root->IsCompact()) {
+    return compact_slot_detail::FindLiveIndex(root, key, fp, now_us) !=
+           compact_slot_detail::kNotFoundIdx;
+  }
+  const RedisObject* found = static_cast<const TreeSlotRoot*>(root)->map.FindAs(key);
+  return found != nullptr && !found->IsExpired(now_us);
+}
+
+template <typename Visitor>
+inline std::optional<ObjectMap> SlotRoot::TryVisitCompactOrPinMap(const SlotRoot* root,
+                                                                  std::uint64_t now_us,
+                                                                  Visitor&& visitor) {
+  if (root == nullptr) return std::nullopt;
+  if (root->IsCompact()) {
+    const std::size_t n = root->compact_count;
+    const auto dls = compact_slot_detail::Deadlines(root);
+    for (std::size_t i = 0; i < n; ++i) {
+      if (!dls.empty() && dls[i] != 0 && now_us >= dls[i]) continue;
+      visitor(compact_slot_detail::EntryAt(root, i).key, RedisObjectType::kString);
+    }
+    return std::nullopt;
+  }
+  return static_cast<const TreeSlotRoot*>(root)->map;
+}
+
+inline std::uint64_t SlotRoot::MinDeadline(const SlotRoot* root) noexcept {
+  std::uint64_t min_dl = 0;
+  if (root == nullptr) return min_dl;
+  if (root->IsCompact()) {
+    for (std::uint64_t dl : compact_slot_detail::Deadlines(root)) {
+      if (dl != 0 && (min_dl == 0 || dl < min_dl)) min_dl = dl;
+    }
+    return min_dl;
+  }
+  static_cast<const TreeSlotRoot*>(root)->map.ForEach(
+      [&](const PackedString&, const RedisObject& obj) {
+        const std::uint64_t dl = obj.DeadlineUs();
+        if (dl != 0 && (min_dl == 0 || dl < min_dl)) min_dl = dl;
+      });
+  return min_dl;
+}
+
+inline void SlotRoot::CollectExpiredKeys(const SlotRoot* root, std::size_t max_keys,
+                                         std::uint64_t now_us, std::vector<PackedString>* out) {
+  if (root == nullptr || out->size() >= max_keys) return;
+  if (root->IsCompact()) {
+    const auto dls = compact_slot_detail::Deadlines(root);
+    for (std::size_t i = 0; i < dls.size() && out->size() < max_keys; ++i) {
+      if (dls[i] != 0 && now_us >= dls[i]) {
+        out->emplace_back(compact_slot_detail::EntryAt(root, i).key);
+      }
+    }
+    return;
+  }
+  static_cast<const TreeSlotRoot*>(root)->map.ForEachUntil(
+      [&](const PackedString& key, const RedisObject& object) {
+        if (object.IsExpired(now_us)) {
+          out->push_back(key);
+          if (out->size() >= max_keys) return false;
+        }
+        return true;
+      });
+}
+
+inline ObjectMap SlotRoot::ToObjectMap(const SlotRoot* root) {
+  ObjectMap map;
+  if (root == nullptr) return map;
+  if (!root->IsCompact()) return static_cast<const TreeSlotRoot*>(root)->map;
+  const std::size_t n = root->compact_count;
+  for (std::size_t i = 0; i < n; ++i) {
+    const auto e = compact_slot_detail::EntryAt(root, i);
+    RedisObject obj = RedisObject::MakeString(e.value);
+    if (e.deadline_us != 0) obj = std::move(obj).WithDeadline(e.deadline_us);
+    map = map.SetAs(e.key, std::move(obj));
+  }
+  return map;
+}
+
+inline UniqueSlotRoot SlotRoot::UpsertPlainString(const SlotRoot* current, std::uint64_t next_seq,
+                                                  std::string_view key, std::string_view value,
+                                                  std::uint64_t deadline_us, std::uint8_t fp) {
+  if (current == nullptr || current->IsCompact()) {
+    if (SlotRoot* compact =
+            compact_slot_detail::TryUpsert(current, next_seq, key, value, deadline_us, fp);
+        compact != nullptr) {
+      return UniqueSlotRoot(compact);
+    }
+  }
+  RedisObject obj = RedisObject::MakeString(value);
+  if (deadline_us != 0) obj = std::move(obj).WithDeadline(deadline_us);
+  ObjectMap next_map = ToObjectMap(current).SetAs(key, std::move(obj));
+  return UniqueSlotRoot(new TreeSlotRoot(std::move(next_map), next_seq));
+}
+
+template <typename Mutator>
+inline SlotMutationOutcome SlotRoot::TransformKey(const SlotRoot* current, std::uint64_t next_seq,
+                                                  std::string_view key, std::uint64_t now_us,
+                                                  Mutator&& mutator) {
+  const bool is_compact = current == nullptr || current->IsCompact();
+  std::uint8_t fp = 0;
+  std::size_t compact_idx = compact_slot_detail::kNotFoundIdx;
+  std::optional<RedisObject> existing_obj;
+  const RedisObject* live = nullptr;
+
+  if (is_compact) {
+    fp = FingerprintForKey(key);
+    if (current != nullptr) {
+      compact_idx = compact_slot_detail::FindLiveIndex(current, key, fp, now_us);
+      if (compact_idx != compact_slot_detail::kNotFoundIdx) {
+        const auto entry = compact_slot_detail::EntryAt(current, compact_idx);
+        existing_obj = RedisObject::MakeString(entry.value);
+        if (entry.deadline_us != 0) {
+          existing_obj = std::move(*existing_obj).WithDeadline(entry.deadline_us);
+        }
+        live = &*existing_obj;
+      }
+    }
+  } else {
+    const RedisObject* found = static_cast<const TreeSlotRoot*>(current)->map.FindAs(key);
+    if (found != nullptr && !found->IsExpired(now_us)) live = found;
+  }
+
+  const bool had_existing = live != nullptr;
+  MutationResult mutation = mutator(live);
+  if (!mutation.changed) return {};
+
+  const std::uint64_t deadline_us = mutation.object ? mutation.object->DeadlineUs() : 0;
+  UniqueSlotRoot next_root;
+  if (is_compact) {
+    if (!mutation.object.has_value()) {
+      if (!had_existing) return {};
+      next_root.reset(compact_slot_detail::EraseAt(current, next_seq, compact_idx));
+    } else {
+      if (const PackedString* str = mutation.object->StringValue(); str != nullptr) {
+        next_root.reset(
+            compact_slot_detail::TryUpsert(current, next_seq, key, str->View(), deadline_us, fp));
+      }
+      if (next_root == nullptr) {
+        ObjectMap promoted = ToObjectMap(current).SetAs(key, std::move(*mutation.object));
+        next_root.reset(new TreeSlotRoot(std::move(promoted), next_seq));
+      }
+    }
+  } else {
+    const auto* tree = static_cast<const TreeSlotRoot*>(current);
+    ObjectMap next_map;
+    if (mutation.object.has_value()) {
+      next_map = tree->map.SetAs(key, std::move(*mutation.object));
+    } else {
+      auto erased = had_existing ? tree->map.EraseAs(key) : std::nullopt;
+      if (!erased) return {};
+      next_map = std::move(*erased);
+    }
+    next_root.reset(new TreeSlotRoot(std::move(next_map), next_seq));
+  }
+  return SlotMutationOutcome{.changed = true,
+                             .deadline_us = deadline_us,
+                             .next_root = std::move(next_root),
+                             .record = std::move(mutation.record)};
+}
+
+inline UniqueSlotRoot SlotRoot::EraseLive(const SlotRoot* current, std::uint64_t next_seq,
+                                          std::string_view key, std::uint64_t now_us) {
+  if (current == nullptr) return nullptr;
+  if (current->IsCompact()) {
+    const std::uint8_t fp = FingerprintForKey(key);
+    const std::size_t idx = compact_slot_detail::FindLiveIndex(current, key, fp, now_us);
+    if (idx == compact_slot_detail::kNotFoundIdx) return nullptr;
+    return UniqueSlotRoot(compact_slot_detail::EraseAt(current, next_seq, idx));
+  }
+  const auto* tree = static_cast<const TreeSlotRoot*>(current);
+  const RedisObject* found = tree->map.FindAs(key);
+  if (found == nullptr || found->IsExpired(now_us)) return nullptr;
+  auto erased = tree->map.EraseAs(key);
+  if (!erased) return nullptr;
+  return UniqueSlotRoot(new TreeSlotRoot(std::move(*erased), next_seq));
+}
+
+inline UniqueSlotRoot SlotRoot::EraseExpired(const SlotRoot* current, std::uint64_t next_seq,
+                                             const PackedString& packed_key, std::uint64_t now_us) {
+  if (current == nullptr) return nullptr;
+  if (current->IsCompact()) {
+    if (!current->HasDeadlines()) return nullptr;
+    const std::string_view key_view = packed_key.View();
+    const std::size_t idx =
+        compact_slot_detail::FindIndex(current, key_view, FingerprintForKey(key_view));
+    if (idx == compact_slot_detail::kNotFoundIdx) return nullptr;
+    const std::uint64_t dl = compact_slot_detail::Deadlines(current)[idx];
+    if (dl == 0 || now_us < dl) return nullptr;
+    return UniqueSlotRoot(compact_slot_detail::EraseAt(current, next_seq, idx));
+  }
+  const auto* tree = static_cast<const TreeSlotRoot*>(current);
+  const RedisObject* found = tree->map.Find(packed_key);
+  if (found == nullptr || !found->IsExpired(now_us)) return nullptr;
+  auto erased = tree->map.Erase(packed_key);
+  if (!erased) return nullptr;
+  return UniqueSlotRoot(new TreeSlotRoot(std::move(*erased), next_seq));
+}
+
+inline UniqueSlotRoot SlotRoot::UpdateDeadline(const SlotRoot* current, std::string_view key,
+                                               std::uint64_t deadline_us) {
+  if (current == nullptr) return nullptr;
+  if (current->IsCompact()) {
+    const std::uint8_t fp = FingerprintForKey(key);
+    const std::size_t idx = compact_slot_detail::FindIndex(current, key, fp);
+    if (idx == compact_slot_detail::kNotFoundIdx) return nullptr;
+    const auto entry = compact_slot_detail::EntryAt(current, idx);
+    if (entry.deadline_us == deadline_us) return nullptr;
+    return UpsertPlainString(current, current->published_seq, key, entry.value, deadline_us, fp);
+  }
+  const auto* tree = static_cast<const TreeSlotRoot*>(current);
+  const auto* object = tree->map.FindAs(key);
+  if (object == nullptr || object->DeadlineUs() == deadline_us) return nullptr;
+  ObjectMap next_map = tree->map.SetAs(key, object->WithDeadline(deadline_us));
+  return UniqueSlotRoot(new TreeSlotRoot(std::move(next_map), current->published_seq));
+}
+
+inline UniqueSlotRoot SlotRoot::FromObjectMap(ObjectMap map, std::uint64_t seq) {
+  if (map.Empty() && seq == 0) return nullptr;
+  UniqueSlotRoot next_root(compact_slot_detail::TryFromObjectMap(map, seq));
+  if (next_root != nullptr) return next_root;
+  return UniqueSlotRoot(new TreeSlotRoot(std::move(map), seq));
+}
+
+inline UniqueSlotRoot SlotRoot::CloneWithSeq(const SlotRoot* current, std::uint64_t seq) {
+  if (current == nullptr) return UniqueSlotRoot(compact_slot_detail::AllocateEmpty(seq));
+  if (current->IsCompact()) return UniqueSlotRoot(compact_slot_detail::CloneWithSeq(current, seq));
+  ObjectMap map = static_cast<const TreeSlotRoot*>(current)->map;
+  return UniqueSlotRoot(new TreeSlotRoot(std::move(map), seq));
 }
 
 }  // namespace cache

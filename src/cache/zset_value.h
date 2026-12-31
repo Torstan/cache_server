@@ -1,12 +1,14 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <new>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -699,6 +701,8 @@ class IndexedZSet {
                                                 immutable_container::PackedStringLess,
                                                 immutable_container::AtomicRefCount, Backend>;
 
+  using ScoreBound = ScoreBTree::ScoreBound;
+  using EntryView = ScoreBTree::EntryView;
   static constexpr std::size_t kIndexThreshold = 128;
 
  private:
@@ -729,6 +733,18 @@ class IndexedZSet {
     return IndexedZSet(StatePtr::Adopt(new State(std::move(members), std::move(by_score))));
   }
 
+  static void SortPrefix(std::span<EntryView> entries, std::size_t end, bool rev) noexcept {
+    const auto cmp = [rev](const EntryView& a, const EntryView& b) noexcept {
+      return rev ? ScoreBTree::Less(b.score, b.member, a.score, a.member)
+                 : ScoreBTree::Less(a.score, a.member, b.score, b.member);
+    };
+    if (end < entries.size()) {
+      std::ranges::partial_sort(entries, entries.begin() + static_cast<std::ptrdiff_t>(end), cmp);
+    } else {
+      std::ranges::sort(entries, cmp);
+    }
+  }
+
   explicit IndexedZSet(StatePtr state) noexcept : state_(std::move(state)) {}
 
   StatePtr state_;
@@ -740,7 +756,104 @@ class IndexedZSet {
   std::size_t Size() const noexcept { return state_ ? state_->members.Size() : 0; }
   bool IsCompact() const noexcept { return !state_ || state_->members.IsCompact(); }
   bool HasScoreIndex() const noexcept { return state_ && !state_->by_score.Empty(); }
-  const ScoreBTree& ScoreIndex() const noexcept CACHE_LIFETIMEBOUND { return state_->by_score; }
+  std::size_t ScoreIndexSize() const noexcept { return state_ ? state_->by_score.Size() : 0; }
+
+  std::optional<std::int64_t> Rank(std::string_view member, bool rev) const noexcept {
+    const double* target = FindAs(member);
+    if (target == nullptr) return std::nullopt;
+    const double score = *target;
+    if (!state_->by_score.Empty()) {
+      return state_->by_score.Rank(score, member, rev);
+    }
+    std::int64_t rank = 0;
+    state_->members.ForEachView([&](std::string_view m, double s) {
+      const bool before =
+          rev ? ScoreBTree::Less(score, member, s, m) : ScoreBTree::Less(s, m, score, member);
+      if (before) ++rank;
+    });
+    return rank;
+  }
+
+  std::int64_t CountByScore(const ScoreBound& lower, const ScoreBound& upper) const noexcept {
+    if (!state_ || ScoreBTree::IsEmptyRange(lower, upper)) return 0;
+    if (!state_->by_score.Empty()) {
+      return state_->by_score.CountByScore(lower, upper);
+    }
+    std::int64_t count = 0;
+    state_->members.ForEachView([&](std::string_view, double score) {
+      if (!ScoreBTree::BelowLower(score, lower) && !ScoreBTree::AboveUpper(score, upper)) {
+        ++count;
+      }
+    });
+    return count;
+  }
+
+  template <typename Fn>
+  void VisitByRank(std::size_t begin, std::size_t end, bool rev, Fn&& fn) const {
+    if (!state_ || begin >= end) return;
+    const std::size_t total = state_->members.Size();
+    if (begin >= total) return;
+    const std::size_t clamped_end = std::min(end, total);
+    if (!state_->by_score.Empty()) {
+      state_->by_score.VisitByRank(begin, clamped_end, rev, std::forward<Fn>(fn));
+      return;
+    }
+    std::array<EntryView, kIndexThreshold> entries;
+    std::size_t n = 0;
+    state_->members.ForEachView(
+        [&](std::string_view m, double s) { entries[n++] = EntryView{s, m}; });
+    SortPrefix(std::span<EntryView>(entries).first(n), clamped_end, rev);
+    for (std::size_t i = begin; i < clamped_end; ++i) {
+      fn(entries[i].member, entries[i].score);
+    }
+  }
+
+  template <typename Fn>
+  void CollectByScore(const ScoreBound& lower, const ScoreBound& upper, bool rev, std::size_t skip,
+                      std::size_t max_take, Fn&& fn) const {
+    if (!state_ || max_take == 0 || ScoreBTree::IsEmptyRange(lower, upper)) {
+      fn(std::span<const EntryView>{});
+      return;
+    }
+    if (!state_->by_score.Empty()) {
+      constexpr std::size_t kStackScoreRangeLimit = 64;
+      std::array<EntryView, kStackScoreRangeLimit> stack_buf;
+      std::vector<EntryView> heap_buf;
+      const bool use_stack = max_take <= kStackScoreRangeLimit;
+      std::size_t seen = 0;
+      std::size_t count = 0;
+      state_->by_score.VisitByScore(lower, upper, rev, [&](std::string_view m, double s) {
+        if (seen++ < skip) return true;
+        if (use_stack) {
+          stack_buf[count++] = EntryView{s, m};
+        } else {
+          heap_buf.push_back(EntryView{s, m});
+          ++count;
+        }
+        return count < max_take;
+      });
+      const std::span<const EntryView> result =
+          use_stack ? std::span<const EntryView>(stack_buf).first(count)
+                    : std::span<const EntryView>(heap_buf);
+      fn(result);
+      return;
+    }
+    std::array<EntryView, kIndexThreshold> entries;
+    std::size_t n = 0;
+    state_->members.ForEachView([&](std::string_view m, double s) {
+      if (!ScoreBTree::BelowLower(s, lower) && !ScoreBTree::AboveUpper(s, upper)) {
+        entries[n++] = EntryView{s, m};
+      }
+    });
+    if (skip >= n) {
+      fn(std::span<const EntryView>{});
+      return;
+    }
+    const std::size_t take = std::min(max_take, n - skip);
+    const auto span = std::span<EntryView>(entries).first(n);
+    SortPrefix(span, skip + take, rev);
+    fn(span.subspan(skip, take));
+  }
 
   const double* FindAs(std::string_view member) const noexcept CACHE_LIFETIMEBOUND {
     return state_ ? state_->members.FindAs(member) : nullptr;

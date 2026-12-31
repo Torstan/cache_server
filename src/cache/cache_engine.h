@@ -35,8 +35,7 @@ class CacheEngine {
     const std::uint64_t h = common::Fnva64(key);
     const SlotRoot* root = hot_roots_[static_cast<std::size_t>(h % common::kSlotCount)].load(
         std::memory_order_acquire);
-    return HashSlot::VisitStringInRoot(root, key, compact_slot::Fingerprint(h), now_us,
-                                       std::forward<Fn>(fn));
+    return SlotRoot::VisitString(root, key, SlotRoot::Fingerprint(h), now_us, std::forward<Fn>(fn));
   }
 
   // Zero-copy lock-free collection visit (Hash/Set/ZSet) under EbrGuard.
@@ -48,45 +47,18 @@ class CacheEngine {
     const std::uint64_t h = common::Fnva64(key);
     const SlotRoot* root = hot_roots_[static_cast<std::size_t>(h % common::kSlotCount)].load(
         std::memory_order_acquire);
-    using Ptr = decltype((std::declval<const RedisObject&>().*getter)());
-    if (root == nullptr) return fn(static_cast<Ptr>(nullptr), false);
-    if (root->IsCompact()) {
-      const std::size_t idx =
-          compact_slot::FindLiveIndex(root, key, compact_slot::Fingerprint(h), now_us);
-      // Compact slots only hold strings, so any live match is WRONGTYPE.
-      return fn(static_cast<Ptr>(nullptr), idx != compact_slot::kNotFoundIdx);
-    }
-    const RedisObject* found = static_cast<const TreeSlotRoot*>(root)->map.FindAs(key);
-    if (found == nullptr || found->IsExpired(now_us)) {
-      return fn(static_cast<Ptr>(nullptr), false);
-    }
-    const auto* value = ((*found).*getter)();
-    if (value == nullptr) return fn(static_cast<Ptr>(nullptr), true);
-    return fn(value, false);
+    return SlotRoot::VisitCollection(root, key, SlotRoot::Fingerprint(h), now_us, getter,
+                                     std::forward<Fn>(fn));
   }
 
-  struct ObjectMeta {
-    bool exists = false;
-    RedisObjectType type = RedisObjectType::kString;
-    std::uint64_t deadline_us = 0;
-  };
+  using ObjectMeta = SlotObjectMeta;
 
   ObjectMeta LookupMeta(std::string_view key, std::uint64_t now_us) const {
     EbrGuard guard(ebr_);
     const std::uint64_t h = common::Fnva64(key);
     const SlotRoot* root = hot_roots_[static_cast<std::size_t>(h % common::kSlotCount)].load(
         std::memory_order_acquire);
-    if (root == nullptr) return {};
-    if (root->IsCompact()) {
-      const std::size_t idx =
-          compact_slot::FindLiveIndex(root, key, compact_slot::Fingerprint(h), now_us);
-      if (idx == compact_slot::kNotFoundIdx) return {};
-      const std::uint64_t dl = root->HasDeadlines() ? compact_slot::Deadlines(root)[idx] : 0;
-      return ObjectMeta{true, RedisObjectType::kString, dl};
-    }
-    const RedisObject* found = static_cast<const TreeSlotRoot*>(root)->map.FindAs(key);
-    if (found == nullptr || found->IsExpired(now_us)) return {};
-    return ObjectMeta{true, found->Type(), found->DeadlineUs()};
+    return SlotRoot::LookupMeta(root, key, SlotRoot::Fingerprint(h), now_us);
   }
 
   // Single-guard existence check across multiple keys (used by EXISTS).
@@ -98,16 +70,7 @@ class CacheEngine {
       const std::uint64_t h = common::Fnva64(key);
       const SlotRoot* root = hot_roots_[static_cast<std::size_t>(h % common::kSlotCount)].load(
           std::memory_order_acquire);
-      if (root == nullptr) continue;
-      if (root->IsCompact()) {
-        if (compact_slot::FindLiveIndex(root, key, compact_slot::Fingerprint(h), now_us) !=
-            compact_slot::kNotFoundIdx) {
-          ++live;
-        }
-      } else {
-        const RedisObject* found = static_cast<const TreeSlotRoot*>(root)->map.FindAs(key);
-        if (found != nullptr && !found->IsExpired(now_us)) ++live;
-      }
+      if (SlotRoot::IsLive(root, key, SlotRoot::Fingerprint(h), now_us)) ++live;
     }
     return live;
   }
@@ -126,8 +89,8 @@ class CacheEngine {
       const std::uint64_t h = common::Fnva64(keys[0]);
       const SlotRoot* root = hot_roots_[static_cast<std::size_t>(h % common::kSlotCount)].load(
           std::memory_order_acquire);
-      const auto status = HashSlot::VisitStringInRoot(
-          root, keys[0], compact_slot::Fingerprint(h), now_us,
+      const auto status = SlotRoot::VisitString(
+          root, keys[0], SlotRoot::Fingerprint(h), now_us,
           [&](std::string_view val) { fn(std::size_t{0}, StringLookupStatus::kFound, val); });
       if (status != StringLookupStatus::kFound) [[unlikely]] {
         fn(std::size_t{0}, status, std::string_view{});
@@ -157,10 +120,10 @@ class CacheEngine {
         slot_ids[i + 1] = s1;
         slot_ids[i + 2] = s2;
         slot_ids[i + 3] = s3;
-        fps[i] = compact_slot::Fingerprint(h0);
-        fps[i + 1] = compact_slot::Fingerprint(h1);
-        fps[i + 2] = compact_slot::Fingerprint(h2);
-        fps[i + 3] = compact_slot::Fingerprint(h3);
+        fps[i] = SlotRoot::Fingerprint(h0);
+        fps[i + 1] = SlotRoot::Fingerprint(h1);
+        fps[i + 2] = SlotRoot::Fingerprint(h2);
+        fps[i + 3] = SlotRoot::Fingerprint(h3);
         __builtin_prefetch(&hot_roots_[s0], 0, 3);
         __builtin_prefetch(&hot_roots_[s1], 0, 3);
         __builtin_prefetch(&hot_roots_[s2], 0, 3);
@@ -170,7 +133,7 @@ class CacheEngine {
         const std::uint64_t h = common::Fnva64(keys[base + i]);
         const std::size_t s = static_cast<std::size_t>(h % common::kSlotCount);
         slot_ids[i] = s;
-        fps[i] = compact_slot::Fingerprint(h);
+        fps[i] = SlotRoot::Fingerprint(h);
         __builtin_prefetch(&hot_roots_[s], 0, 3);
       }
 
@@ -182,7 +145,7 @@ class CacheEngine {
 
       for (std::size_t j = 0; j < n; ++j) {
         const std::size_t idx = base + j;
-        const auto status = HashSlot::VisitStringInRoot(
+        const auto status = SlotRoot::VisitString(
             roots[j], keys[idx], fps[j], now_us,
             [&](std::string_view val) { fn(idx, StringLookupStatus::kFound, val); });
         if (status != StringLookupStatus::kFound) [[unlikely]] {
@@ -195,7 +158,7 @@ class CacheEngine {
   void SetPlainString(std::string_view key, std::string_view value, std::uint64_t now_us) {
     const std::uint64_t h = common::Fnva64(key);
     slots_[static_cast<std::size_t>(h % common::kSlotCount)].SetPlainString(
-        key, value, now_us, compact_slot::Fingerprint(h));
+        key, value, now_us, SlotRoot::Fingerprint(h));
   }
   template <typename Visitor>
   void ForEachLiveKeyTypeInSlot(std::size_t slot_id, std::uint64_t now_us,

@@ -14,6 +14,9 @@
 namespace repl {
 
 inline constexpr std::uint64_t kProtocolVersion = 2;
+inline constexpr std::size_t kMaxReplStreamBytes = std::size_t{256} * 1024 * 1024;
+inline constexpr std::size_t kMaxReplWireElements = kMaxReplStreamBytes / 6;
+inline constexpr std::size_t kMasterHelloMaxArrayElements = 1'000'000;
 enum class Subcmd : std::uint8_t { kHello, kSnapshot, kLog, kBegin, kDone };
 
 struct Frame {
@@ -39,6 +42,7 @@ struct Frame {
                     std::vector<std::pair<std::size_t, std::uint64_t>> slots);
 };
 
+bool IsReplCommand(std::span<const std::string_view> args) noexcept;
 void PackUintBulk(std::uint64_t value, std::string* out);
 std::string EncodeFrame(const Frame& frame);
 std::optional<Frame> DecodeFrame(std::string_view wire);

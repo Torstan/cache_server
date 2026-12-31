@@ -10,8 +10,6 @@
 namespace repl {
 namespace {
 
-constexpr std::size_t kMaxFrameElements = 256 * 1024 * 1024 / 6;
-
 void PackPositions(const std::vector<std::pair<std::size_t, std::uint64_t>>& slots,
                    std::string* out) {
   PackUintBulk(slots.size(), out);
@@ -50,6 +48,10 @@ bool ParsePositions(std::span<const std::string_view> args, std::size_t start,
 }
 
 }  // namespace
+
+bool IsReplCommand(std::span<const std::string_view> args) noexcept {
+  return !args.empty() && common::EqualsIgnoreCaseAscii(args[0], "CACHE.REPL");
+}
 
 void PackUintBulk(std::uint64_t value, std::string* out) {
   std::array<char, 32> buf{};
@@ -189,10 +191,11 @@ std::optional<Frame> DecodeFrame(std::span<const std::string_view> args) {
 
 std::optional<Frame> DecodeFrame(std::string_view wire) {
   std::vector<std::string_view> args;
-  const auto parsed = protocol::UnpackBulkArray(
-      wire, &args,
-      redis::RespLimits{
-          .max_bulk_bytes = wire.size(), .max_array_elements = kMaxFrameElements, .max_depth = 1});
+  const auto parsed =
+      protocol::UnpackBulkArray(wire, &args,
+                                redis::RespLimits{.max_bulk_bytes = wire.size(),
+                                                  .max_array_elements = kMaxReplWireElements,
+                                                  .max_depth = 1});
   if (parsed.status != redis::RespStatus::kOk || parsed.consumed != wire.size()) {
     return std::nullopt;
   }

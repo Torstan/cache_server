@@ -1027,10 +1027,13 @@ CACHE_TEST(IndexedZSetMaintainsScoreBTreeParityAcrossChurnAndSnapshot) {
   const std::pair<std::string_view, double> dup_updates[] = {
       {"m5", 500.0}, {"m5", 600.0}, {"mnew", 1.0}, {"mnew", 2.0}, {"m6", 99.0}, {"m6", 6.0}};
   dup_z = dup_z.SetBatchViews(6, [&](std::size_t i) { return dup_updates[i]; });
-  test::Require(dup_z.ScoreIndex().Size() == dup_z.Size(), "duplicate batch keeps index size");
-  test::Require(dup_z.ScoreIndex().Rank(600.0, "m5", false).has_value(), "m5 has final score 600");
-  test::Require(dup_z.ScoreIndex().Rank(2.0, "mnew", false).has_value(), "mnew has final score 2");
-  test::Require(dup_z.ScoreIndex().Rank(6.0, "m6", false).has_value(), "m6 restored to 6");
+  test::Require(dup_z.ScoreIndexSize() == dup_z.Size(), "duplicate batch keeps index size");
+  test::Require(dup_z.Rank("m5", false).has_value() && *dup_z.FindAs("m5") == 600.0,
+                "m5 has final score 600");
+  test::Require(dup_z.Rank("mnew", false).has_value() && *dup_z.FindAs("mnew") == 2.0,
+                "mnew has final score 2");
+  test::Require(dup_z.Rank("m6", false).has_value() && *dup_z.FindAs("m6") == 6.0,
+                "m6 restored to 6");
 
   // Exercise ZRANGE BYLEX on a >128-member ZSet (heap path, REV+LIMIT, and empty match).
   for (int i = 0; i < 150; ++i) {

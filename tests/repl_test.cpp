@@ -1,4 +1,10 @@
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include <array>
+#include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <limits>
 #include <map>
@@ -12,7 +18,10 @@
 #include "cache/redis_object.h"
 #include "command/command_dispatcher.h"
 #include "common/hash.h"
+#include "conn_util/socket_utils.h"
+#include "protocol/resp_codec.h"
 #include "redis/resp.h"
+#include "repl/master_replication_worker.h"
 #include "repl/master_replicator.h"
 #include "repl/repl_frame.h"
 #include "repl/slave_replicator.h"
@@ -764,4 +773,175 @@ CACHE_TEST(MasterResetClearsOmittedPreviouslySyncedSlots) {
     if (f.subcmd == repl::Subcmd::kSnapshot && f.slot_id == slot) saw_snapshot = true;
   }
   test::Require(saw_snapshot, "reset session resends snapshot for omitted previously-synced slot");
+}
+
+namespace {
+
+bool MakeNonBlockingSocketPair(int fds[2], int buf_bytes = 0) {
+  if (::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) return false;
+  if (conn_util::SetNonBlocking(fds[0]) != 0 || conn_util::SetNonBlocking(fds[1]) != 0) {
+    ::close(fds[0]);
+    ::close(fds[1]);
+    return false;
+  }
+  if (buf_bytes > 0) {
+    (void)::setsockopt(fds[0], SOL_SOCKET, SO_SNDBUF, &buf_bytes, sizeof(buf_bytes));
+    (void)::setsockopt(fds[1], SOL_SOCKET, SO_RCVBUF, &buf_bytes, sizeof(buf_bytes));
+  }
+  return true;
+}
+
+bool ReadAllUntilEof(int fd, std::chrono::milliseconds timeout, std::string* out) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  char buf[16 * 1024];
+  for (;;) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) return false;
+    const auto rem_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+    pollfd pfd{fd, POLLIN, 0};
+    const int prc = ::poll(&pfd, 1, static_cast<int>(std::max<std::int64_t>(1, rem_ms)));
+    if (prc < 0 && errno == EINTR) continue;
+    if (prc <= 0) return false;
+    for (;;) {
+      const ssize_t n = ::read(fd, buf, sizeof(buf));
+      if (n > 0) {
+        out->append(buf, static_cast<std::size_t>(n));
+        continue;
+      }
+      if (n == 0) return true;
+      if (errno == EINTR) continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+      return false;
+    }
+  }
+}
+
+bool WaitForPeerClose(int fd, std::chrono::milliseconds timeout) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  for (;;) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) return false;
+    const auto rem_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+    pollfd pfd{fd, POLLHUP, 0};
+    const int prc = ::poll(&pfd, 1, static_cast<int>(std::clamp<std::int64_t>(rem_ms, 1, 50)));
+    if (prc < 0 && errno == EINTR) continue;
+    if (prc < 0) return false;
+    if (prc > 0 && (static_cast<unsigned short>(pfd.revents) &
+                    static_cast<unsigned short>(POLLHUP | POLLERR)) != 0) {
+      return true;
+    }
+  }
+}
+
+}  // namespace
+
+CACHE_TEST(MasterReplicationWorkerIsolatesSlowReplicaAndEvictsOnStall) {
+  cache::CacheEngine master_engine;
+  const std::string big_val(std::size_t{512} * 1024, 'S');
+  WriteString(master_engine, "mw:big1", big_val, 100);
+  WriteString(master_engine, "mw:big2", big_val, 101);
+  WriteString(master_engine, "mw:big3", big_val, 102);
+  WriteString(master_engine, "mw:marker", "ready", 103);
+
+  repl::MasterReplicator master(&master_engine);
+  master.SetGlobalBinlogBudget(0);
+
+  repl::MasterReplicationWorker worker(&master,
+                                       repl::MasterReplicationWorker::Options{
+                                           .max_pending_requests = 8,
+                                           .max_active_streams = 4,
+                                           .max_poll_frames = 4096,
+                                           .write_slice_bytes = std::size_t{16} * 1024,
+                                           .write_poll_timeout_ms = 25,
+                                           .write_stall_timeout = std::chrono::milliseconds(250)});
+  test::Require(worker.Valid(), "MasterReplicationWorker initializes notifier");
+  worker.Start();
+
+  int slow_fds[2] = {-1, -1};
+  int fast_fds[2] = {-1, -1};
+  test::Require(MakeNonBlockingSocketPair(slow_fds, 8192), "create slow socketpair");
+  test::Require(MakeNonBlockingSocketPair(fast_fds), "create fast socketpair");
+
+  // Enqueue stalled replica that never reads from slow_fds[1].
+  worker.Enqueue(slow_fds[0], repl::Frame::Hello("slow-rep", repl::kProtocolVersion, "", {}),
+                 "+PONG\r\n");
+
+  // Enqueue healthy replica behind the stalled one with pending pipelined reply.
+  worker.Enqueue(fast_fds[0], repl::Frame::Hello("fast-rep", repl::kProtocolVersion, "", {}),
+                 "+OK\r\n");
+
+  std::string fast_wire;
+  const bool fast_done = ReadAllUntilEof(fast_fds[1], std::chrono::seconds(5), &fast_wire);
+  ::close(fast_fds[1]);
+  test::Require(fast_done, "healthy replica completes without HOL blocking by slow replica");
+  test::Require(fast_wire.starts_with("+OK\r\n"), "pending_out is flushed ahead of repl frames");
+
+  protocol::RespCodec codec(repl::kMaxReplStreamBytes, repl::kMaxReplStreamBytes,
+                            repl::kMaxReplWireElements);
+  test::Require(codec.AppendBytes(std::string_view(fast_wire).substr(5)), "feed repl wire frames");
+  cache::CacheEngine replica_engine;
+  repl::SlaveReplicator replica(&replica_engine);
+  std::vector<std::string_view> args;
+  bool saw_done = false;
+  while (codec.NextCommandViews(&args)) {
+    const auto frame = repl::DecodeFrame(args);
+    test::Require(frame.has_value(), "decode streamed repl frame");
+    if (frame->subcmd == repl::Subcmd::kDone) saw_done = true;
+    test::Require(replica.EnqueueFrame(*frame), "apply streamed repl frame");
+  }
+  test::Require(!codec.HasProtocolError() && saw_done, "fast replica received complete batch");
+  RequireString(replica_engine, "mw:marker", 200, "ready");
+
+  // Stalled replica must be evicted after write_stall_timeout without reading its receive buffer.
+  const bool evicted = WaitForPeerClose(slow_fds[1], std::chrono::seconds(5));
+  std::string slow_partial;
+  if (evicted) (void)ReadAllUntilEof(slow_fds[1], std::chrono::seconds(2), &slow_partial);
+  ::close(slow_fds[1]);
+  test::Require(evicted, "stalled replica stream is evicted after write_stall_timeout");
+  test::Require(slow_partial.size() < fast_wire.size(),
+                "evicted slow replica did not receive full payload");
+
+  worker.Stop();
+}
+
+CACHE_TEST(MasterReplicationWorkerEnforcesPendingLimitAndClosesFdsOnStop) {
+  cache::CacheEngine master_engine;
+  repl::MasterReplicator master(&master_engine);
+
+  // Do not call Start() so queued fds remain pending deterministically.
+  repl::MasterReplicationWorker worker(
+      &master, repl::MasterReplicationWorker::Options{.max_pending_requests = 1});
+  test::Require(worker.Valid(), "MasterReplicationWorker initializes notifier");
+
+  int queued_fds[2] = {-1, -1};
+  int overflow_fds[2] = {-1, -1};
+  int after_stop_fds[2] = {-1, -1};
+  test::Require(MakeNonBlockingSocketPair(queued_fds), "create queued socketpair");
+  test::Require(MakeNonBlockingSocketPair(overflow_fds), "create overflow socketpair");
+  test::Require(MakeNonBlockingSocketPair(after_stop_fds), "create after-stop socketpair");
+
+  worker.Enqueue(queued_fds[0], repl::Frame::Hello("r1", repl::kProtocolVersion, "", {}), "");
+  worker.Enqueue(overflow_fds[0], repl::Frame::Hello("r2", repl::kProtocolVersion, "", {}), "");
+
+  std::string drained;
+  const bool overflow_closed =
+      ReadAllUntilEof(overflow_fds[1], std::chrono::seconds(2), &drained) && drained.empty();
+  ::close(overflow_fds[1]);
+  test::Require(overflow_closed, "overflow Enqueue closes rejected fd immediately");
+
+  worker.Stop();
+  drained.clear();
+  const bool queued_closed =
+      ReadAllUntilEof(queued_fds[1], std::chrono::seconds(2), &drained) && drained.empty();
+  ::close(queued_fds[1]);
+  test::Require(queued_closed, "Stop() drains and closes queued fds");
+
+  worker.Enqueue(after_stop_fds[0], repl::Frame::Hello("r3", repl::kProtocolVersion, "", {}), "");
+  drained.clear();
+  const bool post_stop_closed =
+      ReadAllUntilEof(after_stop_fds[1], std::chrono::seconds(2), &drained) && drained.empty();
+  ::close(after_stop_fds[1]);
+  test::Require(post_stop_closed, "Enqueue after Stop() closes fd immediately");
 }
